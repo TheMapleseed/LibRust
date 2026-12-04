@@ -1,0 +1,12 @@
+[package]
+name = "pure-syscall"
+description = "Raw Linux system-call interface for purelibc: no C library, no libc crate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

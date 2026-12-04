@@ -1,0 +1,22 @@
+[package]
+name = "purelibc"
+description = "A C standard library written in Rust on raw Linux system calls: no glibc, no musl, no libc crate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Export the C ABI under its real symbol names (`write`, `malloc`, `memcpy`, ...).
+# Enable only in a final link that must not use any other C library. Never enable
+# it in a test binary: that would interpose the host libc's allocator and I/O.
+export-symbols = []
+# Provide the `_start` process entry point. It calls the program's C `main`.
+crt = []
+
+[dependencies]
+pure-syscall = { path = "../pure-syscall" }
+
+[lints]
+workspace = true

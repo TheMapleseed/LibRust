@@ -1,0 +1,21 @@
+[package]
+name = "freestanding-hello"
+description = "End-to-end proof: a Rust program linked against purelibc with no C runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "freestanding-hello"
+path = "src/main.rs"
+# A `no_std`/`no_main` binary has no test harness and no rustdoc output.
+test = false
+doc = false
+
+[dependencies]
+purelibc = { path = "../../crates/purelibc", features = ["export-symbols", "crt"] }
+
+[lints]
+workspace = true
