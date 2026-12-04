@@ -1,0 +1,472 @@
+//! Safe (`#![forbid(unsafe_code)]`) POSIX thread and synchronization constants,
+//! ABI-matched `#[repr(C)]` descriptors, and key registry.
+
+#![allow(non_camel_case_types)]
+
+use core::ffi::{c_int, c_uint, c_ulong};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+
+use crate::errno::{EAGAIN, EINVAL};
+
+/// Thread identifier (`pthread_t`).
+pub type pthread_t = c_ulong;
+/// Thread-specific data key (`pthread_key_t`).
+pub type pthread_key_t = c_uint;
+/// One-time initialization control (`pthread_once_t`).
+pub type pthread_once_t = c_int;
+/// Spinlock (`pthread_spinlock_t`).
+pub type pthread_spinlock_t = c_int;
+
+/// `clone(2)`: share virtual memory.
+pub const CLONE_VM: usize = 0x0000_0100;
+/// `clone(2)`: share filesystem info.
+pub const CLONE_FS: usize = 0x0000_0200;
+/// `clone(2)`: share file descriptor table.
+pub const CLONE_FILES: usize = 0x0000_0400;
+/// `clone(2)`: share signal handlers.
+pub const CLONE_SIGHAND: usize = 0x0000_0800;
+/// `clone(2)`: same thread group (POSIX thread).
+pub const CLONE_THREAD: usize = 0x0001_0000;
+/// `clone(2)`: share SysV semaphore undo.
+pub const CLONE_SYSVSEM: usize = 0x0004_0000;
+/// `clone(2)`: set TLS descriptor.
+pub const CLONE_SETTLS: usize = 0x0008_0000;
+/// `clone(2)`: write child TID into parent pointer.
+pub const CLONE_PARENT_SETTID: usize = 0x0010_0000;
+/// `clone(2)`: clear child TID and futex-wake on exit.
+pub const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+/// `clone(2)`: write child TID into child pointer.
+pub const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+
+/// Futex: wait if `*addr == val`.
+pub const FUTEX_WAIT: c_int = 0;
+/// Futex: wake up to `val` waiters.
+pub const FUTEX_WAKE: c_int = 1;
+/// Futex: wait with bitset / absolute timeout.
+pub const FUTEX_WAIT_BITSET: c_int = 9;
+/// Futex: wake with bitset.
+pub const FUTEX_WAKE_BITSET: c_int = 10;
+/// Futex: process-private optimization flag.
+pub const FUTEX_PRIVATE_FLAG: c_int = 128;
+/// Futex: interpret timeout against `CLOCK_REALTIME`.
+pub const FUTEX_CLOCK_REALTIME: c_int = 256;
+/// Futex bitmask matching any bit.
+pub const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
+
+/// Joinable thread detach state.
+pub const PTHREAD_CREATE_JOINABLE: c_int = 0;
+/// Detached thread detach state.
+pub const PTHREAD_CREATE_DETACHED: c_int = 1;
+
+/// Normal non-recursive mutex.
+pub const PTHREAD_MUTEX_NORMAL: c_int = 0;
+/// Recursive mutex (per-thread lock depth).
+pub const PTHREAD_MUTEX_RECURSIVE: c_int = 1;
+/// Error-checking mutex (detects self-deadlock and non-owner unlock).
+pub const PTHREAD_MUTEX_ERRORCHECK: c_int = 2;
+/// Default mutex type (`PTHREAD_MUTEX_NORMAL`).
+pub const PTHREAD_MUTEX_DEFAULT: c_int = PTHREAD_MUTEX_NORMAL;
+
+/// Process-private synchronization primitive.
+pub const PTHREAD_PROCESS_PRIVATE: c_int = 0;
+/// Process-shared synchronization primitive.
+pub const PTHREAD_PROCESS_SHARED: c_int = 1;
+
+/// Initial value for `pthread_once_t`.
+pub const PTHREAD_ONCE_INIT: pthread_once_t = 0;
+/// Returned by `pthread_barrier_wait` to one designated thread.
+pub const PTHREAD_BARRIER_SERIAL_THREAD: c_int = -1;
+/// Special return pointer for canceled threads (`(void *)-1`).
+pub const PTHREAD_CANCELED: usize = usize::MAX;
+/// Minimum thread stack size in bytes.
+pub const PTHREAD_STACK_MIN: usize = 16 * 1024;
+/// Default thread stack size (2 MiB).
+pub const PTHREAD_DEFAULT_STACK: usize = 2 * 1024 * 1024;
+/// Default thread guard page size (one 4 KiB page).
+pub const PTHREAD_DEFAULT_GUARD: usize = 4096;
+/// Maximum number of `pthread_key_t` keys.
+pub const PTHREAD_KEYS_MAX: usize = 128;
+/// Number of destructor passes on thread exit.
+pub const PTHREAD_DESTRUCTOR_ITERATIONS: usize = 4;
+
+/// Standard time-sharing scheduling policy.
+pub const SCHED_OTHER: c_int = 0;
+/// First-in first-out real-time policy.
+pub const SCHED_FIFO: c_int = 1;
+/// Round-robin real-time policy.
+pub const SCHED_RR: c_int = 2;
+/// Batch scheduling policy.
+pub const SCHED_BATCH: c_int = 3;
+/// Very low priority idle policy.
+pub const SCHED_IDLE: c_int = 5;
+
+/// Scheduling parameters (`struct sched_param`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct sched_param {
+    /// Scheduling priority.
+    pub sched_priority: c_int,
+}
+
+/// CPU affinity bitset (`cpu_set_t`, 1024 CPUs).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct cpu_set_t {
+    /// Bitmask words.
+    pub __bits: [c_ulong; 16],
+}
+
+/// Thread attributes (`pthread_attr_t`).
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_attr_t {
+    /// Opaque storage matching Linux x86_64 ABI (56 bytes).
+    pub __size: [u64; 7],
+}
+
+/// Thread attributes (`pthread_attr_t`).
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_attr_t {
+    /// Opaque storage matching Linux aarch64 ABI (64 bytes).
+    pub __size: [u64; 8],
+}
+
+/// POSIX mutex (`pthread_mutex_t`).
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_mutex_t {
+    /// Opaque storage matching Linux x86_64 ABI (40 bytes).
+    pub __size: [u64; 5],
+}
+
+/// POSIX mutex (`pthread_mutex_t`).
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_mutex_t {
+    /// Opaque storage matching Linux aarch64 ABI (48 bytes).
+    pub __size: [u64; 6],
+}
+
+/// Mutex attributes (`pthread_mutexattr_t`).
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_mutexattr_t {
+    /// Opaque storage matching Linux x86_64 ABI (4 bytes).
+    pub __size: [u32; 1],
+}
+
+/// Mutex attributes (`pthread_mutexattr_t`).
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_mutexattr_t {
+    /// Opaque storage matching Linux aarch64 ABI (8 bytes).
+    pub __size: [u64; 1],
+}
+
+/// POSIX condition variable (`pthread_cond_t`, 48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_cond_t {
+    /// Opaque storage matching Linux ABI (48 bytes).
+    pub __size: [u64; 6],
+}
+
+/// Condition variable attributes (`pthread_condattr_t`).
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_condattr_t {
+    /// Opaque storage matching Linux x86_64 ABI (4 bytes).
+    pub __size: [u32; 1],
+}
+
+/// Condition variable attributes (`pthread_condattr_t`).
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_condattr_t {
+    /// Opaque storage matching Linux aarch64 ABI (8 bytes).
+    pub __size: [u64; 1],
+}
+
+/// POSIX read-write lock (`pthread_rwlock_t`, 56 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_rwlock_t {
+    /// Opaque storage matching Linux ABI (56 bytes).
+    pub __size: [u64; 7],
+}
+
+/// Read-write lock attributes (`pthread_rwlockattr_t`, 8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_rwlockattr_t {
+    /// Opaque storage matching Linux ABI (8 bytes).
+    pub __size: [u64; 1],
+}
+
+/// POSIX barrier (`pthread_barrier_t`, 32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_barrier_t {
+    /// Opaque storage matching Linux ABI (32 bytes).
+    pub __size: [u64; 4],
+}
+
+/// Barrier attributes (`pthread_barrierattr_t`).
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_barrierattr_t {
+    /// Opaque storage matching Linux x86_64 ABI (4 bytes).
+    pub __size: [u32; 1],
+}
+
+/// Barrier attributes (`pthread_barrierattr_t`).
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct pthread_barrierattr_t {
+    /// Opaque storage matching Linux aarch64 ABI (8 bytes).
+    pub __size: [u64; 1],
+}
+
+/// Constant static initializer for `pthread_mutex_t`.
+pub const PTHREAD_MUTEX_INITIALIZER: pthread_mutex_t = pthread_mutex_t {
+    #[cfg(target_arch = "x86_64")]
+    __size: [0; 5],
+    #[cfg(target_arch = "aarch64")]
+    __size: [0; 6],
+};
+
+/// Constant static initializer for `pthread_cond_t`.
+pub const PTHREAD_COND_INITIALIZER: pthread_cond_t = pthread_cond_t { __size: [0; 6] };
+
+/// Constant static initializer for `pthread_rwlock_t`.
+pub const PTHREAD_RWLOCK_INITIALIZER: pthread_rwlock_t = pthread_rwlock_t { __size: [0; 7] };
+
+/// Unpacked attribute values stored inside `pthread_attr_t`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadAttr {
+    /// `PTHREAD_CREATE_JOINABLE` or `PTHREAD_CREATE_DETACHED`.
+    pub detachstate: c_int,
+    /// Requested stack size in bytes.
+    pub stacksize: usize,
+    /// Requested guard size in bytes.
+    pub guardsize: usize,
+}
+
+impl Default for ThreadAttr {
+    fn default() -> Self {
+        Self {
+            detachstate: PTHREAD_CREATE_JOINABLE,
+            stacksize: PTHREAD_DEFAULT_STACK,
+            guardsize: PTHREAD_DEFAULT_GUARD,
+        }
+    }
+}
+
+/// Encodes `ThreadAttr` into `pthread_attr_t.__size`.
+pub fn pack_attr(attr: &mut pthread_attr_t, cfg: ThreadAttr) {
+    attr.__size[0] = cfg.detachstate as u64;
+    attr.__size[1] = cfg.stacksize as u64;
+    attr.__size[2] = cfg.guardsize as u64;
+    attr.__size[3] = 0x5054_4154;
+}
+
+/// Decodes `ThreadAttr` from `pthread_attr_t.__size`, applying defaults if uninitialized.
+pub fn unpack_attr(attr: &pthread_attr_t) -> ThreadAttr {
+    if attr.__size[3] != 0x5054_4154 {
+        return ThreadAttr::default();
+    }
+    ThreadAttr {
+        detachstate: attr.__size[0] as c_int,
+        stacksize: (attr.__size[1] as usize).max(PTHREAD_STACK_MIN),
+        guardsize: attr.__size[2] as usize,
+    }
+}
+
+/// Safe atomic state layout overlaid on `pthread_mutex_t` (16 bytes <= 40 bytes).
+#[repr(C)]
+pub struct MutexRepr {
+    /// `0` = unlocked, `1` = locked uncontended, `2` = locked with potential waiters.
+    pub state: AtomicI32,
+    /// Owning thread TID (`0` when unlocked).
+    pub owner: AtomicI32,
+    /// Recursion count (for `PTHREAD_MUTEX_RECURSIVE`).
+    pub count: AtomicU32,
+    /// `PTHREAD_MUTEX_NORMAL` / `RECURSIVE` / `ERRORCHECK`.
+    pub kind: AtomicI32,
+}
+
+/// Safe atomic state layout overlaid on `pthread_cond_t` (12 bytes <= 48 bytes).
+#[repr(C)]
+pub struct CondRepr {
+    /// Sequence counter incremented on signal/broadcast.
+    pub seq: AtomicI32,
+    /// Approximate count of threads waiting.
+    pub waiters: AtomicI32,
+    /// Clock ID (`CLOCK_REALTIME` = 0 or `CLOCK_MONOTONIC` = 1).
+    pub clock_id: AtomicI32,
+}
+
+/// Safe atomic state layout overlaid on `pthread_rwlock_t` (12 bytes <= 56 bytes).
+#[repr(C)]
+pub struct RwlockRepr {
+    /// `0` = free, `> 0` = reader count, `-1` = writer locked.
+    pub state: AtomicI32,
+    /// Waiter flag / count.
+    pub waiters: AtomicI32,
+    /// Writer TID (`0` when not write-locked).
+    pub writer: AtomicI32,
+}
+
+/// Safe atomic state layout overlaid on `pthread_barrier_t` (16 bytes <= 32 bytes).
+#[repr(C)]
+pub struct BarrierRepr {
+    /// Total threshold (`0` if uninitialized).
+    pub count: AtomicU32,
+    /// Remaining threads needed in current generation.
+    pub remaining: AtomicU32,
+    /// Barrier generation counter.
+    pub generation: AtomicI32,
+    /// Padding / serial flag.
+    pub _pad: AtomicI32,
+}
+
+/// Metadata entry for a single `pthread_key_t` slot.
+pub struct KeySlot {
+    /// Generation tag (`odd` = active, `even` = free).
+    pub generation: AtomicU32,
+    /// Optional destructor address (`unsafe extern "C" fn(*mut c_void)`).
+    pub destructor: AtomicUsize,
+}
+
+impl KeySlot {
+    const fn new() -> Self {
+        Self {
+            generation: AtomicU32::new(0),
+            destructor: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Global registry of POSIX thread-specific keys (`PTHREAD_KEYS_MAX` = 128).
+pub static KEY_REGISTRY: [KeySlot; PTHREAD_KEYS_MAX] = [const { KeySlot::new() }; PTHREAD_KEYS_MAX];
+
+/// Allocates a POSIX TLS key and stores optional destructor address.
+pub fn alloc_key(destructor: usize) -> Result<pthread_key_t, c_int> {
+    for (idx, slot) in KEY_REGISTRY.iter().enumerate() {
+        let cur = slot.generation.load(Ordering::Acquire);
+        if cur.is_multiple_of(2)
+            && slot
+                .generation
+                .compare_exchange(
+                    cur,
+                    cur.wrapping_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            slot.destructor.store(destructor, Ordering::Release);
+            return Ok(idx as pthread_key_t);
+        }
+    }
+    Err(EAGAIN)
+}
+
+/// Deletes an active POSIX TLS key.
+pub fn free_key(key: pthread_key_t) -> c_int {
+    let Some(slot) = KEY_REGISTRY.get(key as usize) else {
+        return EINVAL;
+    };
+    let cur = slot.generation.load(Ordering::Acquire);
+    if cur.is_multiple_of(2) {
+        return EINVAL;
+    }
+    slot.destructor.store(0, Ordering::Release);
+    let _ = slot.generation.compare_exchange(
+        cur,
+        cur.wrapping_add(1),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    0
+}
+
+/// Returns the active generation tag for `key`, or `None` if deleted/invalid.
+#[inline]
+pub fn key_active_gen(key: pthread_key_t) -> Option<u32> {
+    let slot = KEY_REGISTRY.get(key as usize)?;
+    let g = slot.generation.load(Ordering::Acquire);
+    if g % 2 == 1 { Some(g) } else { None }
+}
+
+// Compile-time checks matching Linux ABI struct sizes.
+const _: () = {
+    use core::mem::size_of;
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(size_of::<pthread_attr_t>() == 56);
+        assert!(size_of::<pthread_mutex_t>() == 40);
+        assert!(size_of::<pthread_mutexattr_t>() == 4);
+        assert!(size_of::<pthread_condattr_t>() == 4);
+        assert!(size_of::<pthread_barrierattr_t>() == 4);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert!(size_of::<pthread_attr_t>() == 64);
+        assert!(size_of::<pthread_mutex_t>() == 48);
+        assert!(size_of::<pthread_mutexattr_t>() == 8);
+        assert!(size_of::<pthread_condattr_t>() == 8);
+        assert!(size_of::<pthread_barrierattr_t>() == 8);
+    }
+    assert!(size_of::<pthread_cond_t>() == 48);
+    assert!(size_of::<pthread_rwlock_t>() == 56);
+    assert!(size_of::<pthread_rwlockattr_t>() == 8);
+    assert!(size_of::<pthread_barrier_t>() == 32);
+    assert!(size_of::<MutexRepr>() <= size_of::<pthread_mutex_t>());
+    assert!(size_of::<CondRepr>() <= size_of::<pthread_cond_t>());
+    assert!(size_of::<RwlockRepr>() <= size_of::<pthread_rwlock_t>());
+    assert!(size_of::<BarrierRepr>() <= size_of::<pthread_barrier_t>());
+    assert!(size_of::<cpu_set_t>() == 128);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attr_pack_round_trips() {
+        let mut raw = pthread_attr_t::default();
+        assert_eq!(unpack_attr(&raw), ThreadAttr::default());
+        let custom = ThreadAttr {
+            detachstate: PTHREAD_CREATE_DETACHED,
+            stacksize: 1024 * 1024,
+            guardsize: 8192,
+        };
+        pack_attr(&mut raw, custom);
+        assert_eq!(unpack_attr(&raw), custom);
+    }
+
+    #[test]
+    fn key_alloc_and_free_advance_generation() {
+        let k = alloc_key(0x1234).expect("alloc key");
+        let g1 = key_active_gen(k).expect("active");
+        assert_eq!(free_key(k), 0);
+        assert!(key_active_gen(k).is_none());
+        let k2 = alloc_key(0).expect("realloc");
+        if k2 == k {
+            assert_ne!(key_active_gen(k2), Some(g1));
+        }
+        let _ = free_key(k2);
+    }
+}

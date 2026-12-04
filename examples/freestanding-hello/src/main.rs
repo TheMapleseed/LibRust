@@ -99,7 +99,7 @@ pub unsafe extern "C" fn main(
     // Over-aligned heap allocation through the forwarding-header path.
     let aligned = Box::new(OverAligned([7; 256]));
     let addr = core::ptr::from_ref(&*aligned).addr();
-    ok &= addr % 256 == 0 && aligned.0[255] == 7;
+    ok &= addr.is_multiple_of(256) && aligned.0[255] == 7;
 
     // Environment lookup. The variable may be absent, so only the call itself is checked.
     // SAFETY: the literal is NUL-terminated.

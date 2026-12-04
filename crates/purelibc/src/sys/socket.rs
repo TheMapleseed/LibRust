@@ -1,0 +1,478 @@
+//! Berkeley sockets API (`<sys/socket.h>`).
+
+use core::ffi::{c_int, c_void};
+
+use pure_syscall::{nr, syscall2, syscall3, syscall4, syscall5, syscall6};
+pub use purelibc_core::net::{
+    AF_INET, AF_INET6, AF_LOCAL, AF_NETLINK, AF_PACKET, AF_UNIX, AF_UNSPEC, MSG_CMSG_CLOEXEC,
+    MSG_CTRUNC, MSG_DONTROUTE, MSG_DONTWAIT, MSG_EOR, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK, MSG_TRUNC,
+    MSG_WAITALL, PF_INET, PF_INET6, PF_LOCAL, PF_NETLINK, PF_PACKET, PF_UNIX, PF_UNSPEC,
+    SCM_CREDENTIALS, SCM_RIGHTS, SHUT_RD, SHUT_RDWR, SHUT_WR, SO_BROADCAST, SO_DEBUG, SO_DONTROUTE,
+    SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE, SO_PEERCRED, SO_RCVBUF, SO_RCVTIMEO,
+    SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDTIMEO, SO_TYPE, SOCK_CLOEXEC, SOCK_DGRAM,
+    SOCK_NONBLOCK, SOCK_RAW, SOCK_RDM, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, cmsghdr, linger,
+    msghdr, sa_family_t, sockaddr, sockaddr_storage, ucred,
+};
+pub use purelibc_core::net::{
+    cmsg_align as CMSG_ALIGN, cmsg_len as CMSG_LEN, cmsg_space as CMSG_SPACE,
+};
+
+use crate::types::{size_t, socklen_t, ssize_t};
+
+/// Creates a communication endpoint (`socket(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn socket(domain: c_int, socket_type: c_int, protocol: c_int) -> c_int {
+    // SAFETY: `socket` takes no pointer arguments.
+    crate::ret_c_int(unsafe {
+        syscall3(
+            nr::SOCKET,
+            domain as usize,
+            socket_type as usize,
+            protocol as usize,
+        )
+    })
+}
+
+/// Creates a pair of connected sockets (`socketpair(2)`).
+///
+/// # Safety
+///
+/// `sv` must be writable for two `c_int` values.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn socketpair(
+    domain: c_int,
+    socket_type: c_int,
+    protocol: c_int,
+    sv: *mut c_int,
+) -> c_int {
+    // SAFETY: kernel validates `sv` for writing two descriptors.
+    let raw = unsafe {
+        syscall4(
+            nr::SOCKETPAIR,
+            domain as usize,
+            socket_type as usize,
+            protocol as usize,
+            sv as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
+/// Binds socket `sockfd` to `addr` (`bind(2)`).
+///
+/// # Safety
+///
+/// `addr` must be readable for `addrlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn bind(sockfd: c_int, addr: *const sockaddr, addrlen: socklen_t) -> c_int {
+    // SAFETY: kernel validates `addr` over `addrlen` bytes.
+    let raw = unsafe { syscall3(nr::BIND, sockfd as usize, addr as usize, addrlen as usize) };
+    crate::ret_c_int(raw)
+}
+
+/// Marks socket `sockfd` as passive listener (`listen(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn listen(sockfd: c_int, backlog: c_int) -> c_int {
+    // SAFETY: `listen` takes no pointer arguments.
+    crate::ret_c_int(unsafe { syscall2(nr::LISTEN, sockfd as usize, backlog as usize) })
+}
+
+/// Accepts a connection with socket flags (`accept4(2)`).
+///
+/// # Safety
+///
+/// When `addr` is non-null, `addrlen` must be non-null and hold the writable capacity of `addr`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn accept4(
+    sockfd: c_int,
+    addr: *mut sockaddr,
+    addrlen: *mut socklen_t,
+    flags: c_int,
+) -> c_int {
+    // SAFETY: kernel validates `addr` and `addrlen` pointers.
+    let raw = unsafe {
+        syscall4(
+            nr::ACCEPT4,
+            sockfd as usize,
+            addr as usize,
+            addrlen as usize,
+            flags as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
+/// Accepts a connection on listening socket `sockfd` (`accept(2)`).
+///
+/// # Safety
+///
+/// See [`accept4`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn accept(
+    sockfd: c_int,
+    addr: *mut sockaddr,
+    addrlen: *mut socklen_t,
+) -> c_int {
+    // SAFETY: `accept` forwards directly to `accept4` with `flags = 0`.
+    unsafe { accept4(sockfd, addr, addrlen, 0) }
+}
+
+/// Initiates a connection on `sockfd` (`connect(2)`).
+///
+/// # Safety
+///
+/// `addr` must be readable for `addrlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn connect(
+    sockfd: c_int,
+    addr: *const sockaddr,
+    addrlen: socklen_t,
+) -> c_int {
+    // SAFETY: kernel reads `addrlen` bytes from `addr`.
+    let raw = unsafe {
+        syscall3(
+            nr::CONNECT,
+            sockfd as usize,
+            addr as usize,
+            addrlen as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
+/// Retrieves local bound address of `sockfd` (`getsockname(2)`).
+///
+/// # Safety
+///
+/// `addr` must be writable for `*addrlen` bytes; `addrlen` must be readable and writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getsockname(
+    sockfd: c_int,
+    addr: *mut sockaddr,
+    addrlen: *mut socklen_t,
+) -> c_int {
+    // SAFETY: kernel validates `addr` and `addrlen`.
+    let raw = unsafe {
+        syscall3(
+            nr::GETSOCKNAME,
+            sockfd as usize,
+            addr as usize,
+            addrlen as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
+/// Retrieves connected peer address of `sockfd` (`getpeername(2)`).
+///
+/// # Safety
+///
+/// `addr` must be writable for `*addrlen` bytes; `addrlen` must be readable and writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getpeername(
+    sockfd: c_int,
+    addr: *mut sockaddr,
+    addrlen: *mut socklen_t,
+) -> c_int {
+    // SAFETY: kernel validates `addr` and `addrlen`.
+    let raw = unsafe {
+        syscall3(
+            nr::GETPEERNAME,
+            sockfd as usize,
+            addr as usize,
+            addrlen as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
+/// Sends bytes on `sockfd` with optional destination address (`sendto(2)`).
+///
+/// # Safety
+///
+/// `buf` must be readable for `len` bytes; `dest_addr`, if non-null, must be readable for `addrlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sendto(
+    sockfd: c_int,
+    buf: *const c_void,
+    len: size_t,
+    flags: c_int,
+    dest_addr: *const sockaddr,
+    addrlen: socklen_t,
+) -> ssize_t {
+    // SAFETY: kernel reads `buf` up to `len` and optional `dest_addr`.
+    let raw = unsafe {
+        syscall6(
+            nr::SENDTO,
+            sockfd as usize,
+            buf as usize,
+            len,
+            flags as usize,
+            dest_addr as usize,
+            addrlen as usize,
+        )
+    };
+    crate::ret_ssize(raw)
+}
+
+/// Sends bytes on connected socket `sockfd` (`send(2)`).
+///
+/// # Safety
+///
+/// `buf` must be readable for `len` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn send(
+    sockfd: c_int,
+    buf: *const c_void,
+    len: size_t,
+    flags: c_int,
+) -> ssize_t {
+    // SAFETY: forwarded to `sendto` with null destination.
+    unsafe { sendto(sockfd, buf, len, flags, core::ptr::null(), 0) }
+}
+
+/// Receives bytes on `sockfd` with optional peer address output (`recvfrom(2)`).
+///
+/// # Safety
+///
+/// `buf` must be writable for `len` bytes; non-null `src_addr`/`addrlen` must be valid.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn recvfrom(
+    sockfd: c_int,
+    buf: *mut c_void,
+    len: size_t,
+    flags: c_int,
+    src_addr: *mut sockaddr,
+    addrlen: *mut socklen_t,
+) -> ssize_t {
+    // SAFETY: kernel validates buffers and optional address outputs.
+    let raw = unsafe {
+        syscall6(
+            nr::RECVFROM,
+            sockfd as usize,
+            buf as usize,
+            len,
+            flags as usize,
+            src_addr as usize,
+            addrlen as usize,
+        )
+    };
+    crate::ret_ssize(raw)
+}
+
+/// Receives bytes on connected socket `sockfd` (`recv(2)`).
+///
+/// # Safety
+///
+/// `buf` must be writable for `len` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn recv(
+    sockfd: c_int,
+    buf: *mut c_void,
+    len: size_t,
+    flags: c_int,
+) -> ssize_t {
+    // SAFETY: forwarded to `recvfrom` with null source address outputs.
+    unsafe {
+        recvfrom(
+            sockfd,
+            buf,
+            len,
+            flags,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    }
+}
+
+/// Sends a scatter/gather message with optional ancillary data (`sendmsg(2)`).
+///
+/// # Safety
+///
+/// `msg` and its nested pointers must remain valid across the call.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int) -> ssize_t {
+    // SAFETY: kernel validates `msg` and referenced buffers.
+    let raw = unsafe { syscall3(nr::SENDMSG, sockfd as usize, msg as usize, flags as usize) };
+    crate::ret_ssize(raw)
+}
+
+/// Receives a scatter/gather message with optional ancillary data (`recvmsg(2)`).
+///
+/// # Safety
+///
+/// `msg` and its nested writable buffers must remain valid across the call.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t {
+    // SAFETY: kernel validates `msg` and referenced buffers.
+    let raw = unsafe { syscall3(nr::RECVMSG, sockfd as usize, msg as usize, flags as usize) };
+    crate::ret_ssize(raw)
+}
+
+/// Shuts down part or all of a full-duplex connection (`shutdown(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn shutdown(sockfd: c_int, how: c_int) -> c_int {
+    // SAFETY: `shutdown` takes no pointer arguments.
+    crate::ret_c_int(unsafe { syscall2(nr::SHUTDOWN, sockfd as usize, how as usize) })
+}
+
+/// Sets socket option (`setsockopt(2)`).
+///
+/// # Safety
+///
+/// `optval` must be readable for `optlen` bytes (when non-null).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn setsockopt(
+    sockfd: c_int,
+    level: c_int,
+    optname: c_int,
+    optval: *const c_void,
+    optlen: socklen_t,
+) -> c_int {
+    // SAFETY: kernel validates option buffer and length.
+    let raw = unsafe {
+        syscall5(
+            nr::SETSOCKOPT,
+            sockfd as usize,
+            level as usize,
+            optname as usize,
+            optval as usize,
+            optlen as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
+/// Gets socket option (`getsockopt(2)`).
+///
+/// # Safety
+///
+/// `optval` must be writable for `*optlen` bytes; `optlen` must be valid.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getsockopt(
+    sockfd: c_int,
+    level: c_int,
+    optname: c_int,
+    optval: *mut c_void,
+    optlen: *mut socklen_t,
+) -> c_int {
+    // SAFETY: kernel validates option output buffer and length pointer.
+    let raw = unsafe {
+        syscall5(
+            nr::GETSOCKOPT,
+            sockfd as usize,
+            level as usize,
+            optname as usize,
+            optval as usize,
+            optlen as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netinet::in_::{in_addr, sockaddr_in};
+    use crate::unistd::close;
+
+    #[test]
+    fn socketpair_transfers_unix_stream_bytes() {
+        let mut sv = [-1 as c_int; 2];
+        // SAFETY: `sv` holds 2 integers.
+        let sp = unsafe { socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv.as_mut_ptr()) };
+        assert_eq!(sp, 0);
+        let msg = b"unix-pair";
+        // SAFETY: `msg` has 9 readable bytes.
+        let sn = unsafe { send(sv[0], msg.as_ptr().cast(), msg.len(), 0) };
+        assert_eq!(sn, msg.len() as isize);
+        let mut out = [0u8; 16];
+        // SAFETY: `out` has 16 writable bytes.
+        let rn = unsafe { recv(sv[1], out.as_mut_ptr().cast(), out.len(), 0) };
+        assert_eq!(rn, msg.len() as isize);
+        assert_eq!(&out[..msg.len()], msg);
+        // SAFETY: descriptors opened above.
+        unsafe {
+            assert_eq!(close(sv[0]), 0);
+            assert_eq!(close(sv[1]), 0);
+        }
+    }
+
+    #[test]
+    fn loopback_tcp_round_trip_works() {
+        let srv = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        assert!(srv >= 0);
+
+        let one: c_int = 1;
+        // SAFETY: `one` is readable for 4 bytes.
+        let sso = unsafe {
+            setsockopt(
+                srv,
+                SOL_SOCKET,
+                SO_REUSEADDR,
+                (&raw const one).cast(),
+                core::mem::size_of::<c_int>() as socklen_t,
+            )
+        };
+        assert_eq!(sso, 0);
+
+        let addr = sockaddr_in {
+            sin_family: AF_INET as sa_family_t,
+            sin_port: 0,
+            sin_addr: in_addr {
+                s_addr: crate::arpa::inet::htonl(0x7f00_0001),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: `addr` is readable for `size_of::<sockaddr_in>()`.
+        let brc = unsafe {
+            bind(
+                srv,
+                (&raw const addr).cast(),
+                core::mem::size_of::<sockaddr_in>() as socklen_t,
+            )
+        };
+        assert_eq!(brc, 0);
+        assert_eq!(listen(srv, 4), 0);
+
+        let mut bound = sockaddr_in::default();
+        let mut blen = core::mem::size_of::<sockaddr_in>() as socklen_t;
+        // SAFETY: `bound` and `blen` are writable.
+        let gn = unsafe { getsockname(srv, (&raw mut bound).cast(), &mut blen) };
+        assert_eq!(gn, 0);
+        assert_ne!(bound.sin_port, 0);
+
+        let cli = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        assert!(cli >= 0);
+        // SAFETY: `bound` holds valid loopback server port.
+        let crc = unsafe { connect(cli, (&raw const bound).cast(), blen) };
+        assert_eq!(crc, 0);
+        // SAFETY: accepting pending connection with null peer address.
+        let acc = unsafe {
+            accept4(
+                srv,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                SOCK_CLOEXEC,
+            )
+        };
+        assert!(acc >= 0);
+
+        let ping = b"tcp-ok";
+        // SAFETY: `ping` is readable.
+        let sn = unsafe { send(cli, ping.as_ptr().cast(), ping.len(), 0) };
+        assert_eq!(sn, ping.len() as isize);
+        let mut pong = [0u8; 16];
+        // SAFETY: `pong` is writable.
+        let rn = unsafe { recv(acc, pong.as_mut_ptr().cast(), pong.len(), 0) };
+        assert_eq!(rn, ping.len() as isize);
+        assert_eq!(&pong[..ping.len()], ping);
+
+        // SAFETY: sockets were created above.
+        unsafe {
+            assert_eq!(close(acc), 0);
+            assert_eq!(close(cli), 0);
+            assert_eq!(close(srv), 0);
+        }
+    }
+}

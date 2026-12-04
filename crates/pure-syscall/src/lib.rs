@@ -93,6 +93,35 @@ pub unsafe fn syscall3(number: usize, a1: usize, a2: usize, a3: usize) -> isize 
     unsafe { syscall6(number, a1, a2, a3, 0, 0, 0) }
 }
 
+/// Performs a system call with four arguments.
+///
+/// # Safety
+///
+/// See [`syscall6`].
+#[inline(always)]
+pub unsafe fn syscall4(number: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    // SAFETY: forwarded to `syscall6`; the caller upholds its contract.
+    unsafe { syscall6(number, a1, a2, a3, a4, 0, 0) }
+}
+
+/// Performs a system call with five arguments.
+///
+/// # Safety
+///
+/// See [`syscall6`].
+#[inline(always)]
+pub unsafe fn syscall5(
+    number: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> isize {
+    // SAFETY: forwarded to `syscall6`; the caller upholds its contract.
+    unsafe { syscall6(number, a1, a2, a3, a4, a5, 0) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,7 +143,7 @@ mod tests {
     #[test]
     fn getpid_matches_the_host_process_id() {
         // SAFETY: getpid takes no pointer arguments.
-        let pid = unsafe { syscall6(nr::GETPID, 0, 0, 0, 0, 0, 0) };
+        let pid = unsafe { syscall0(nr::GETPID) };
         let pid = decode(pid).expect("getpid cannot fail");
         assert_eq!(pid as u32, std::process::id());
     }

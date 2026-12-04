@@ -1,0 +1,17 @@
+[package]
+name = "purelibc-archive"
+description = "Static C standard library archive (libpurelibc_c.a) built from purelibc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "purelibc_c"
+crate-type = ["staticlib"]
+
+[dependencies]
+purelibc = { path = "../purelibc", features = ["export-symbols", "crt"] }
+
+[lints]
+workspace = true

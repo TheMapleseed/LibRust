@@ -1,0 +1,210 @@
+//! Internet address manipulation (`<arpa/inet.h>`).
+
+use core::ffi::{c_char, c_int, c_void};
+use core::ptr::null_mut;
+
+use purelibc_core::net::{
+    AF_INET, AF_INET6, INADDR_NONE, format_ipv4, format_ipv6, htonl_u32, htons_u16, ntohl_u32,
+    ntohs_u16, parse_ipv4, parse_ipv4_aton, parse_ipv6,
+};
+
+use crate::errno::{EAFNOSUPPORT, ENOSPC, set_errno};
+use crate::ffi::{SyncCell, cstr};
+use crate::netinet::in_::{in_addr, in_addr_t};
+use crate::types::socklen_t;
+
+/// Converts 32-bit `hostlong` from host to network byte order (`htonl`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub const extern "C" fn htonl(hostlong: u32) -> u32 {
+    htonl_u32(hostlong)
+}
+
+/// Converts 16-bit `hostshort` from host to network byte order (`htons`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub const extern "C" fn htons(hostshort: u16) -> u16 {
+    htons_u16(hostshort)
+}
+
+/// Converts 32-bit `netlong` from network to host byte order (`ntohl`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub const extern "C" fn ntohl(netlong: u32) -> u32 {
+    ntohl_u32(netlong)
+}
+
+/// Converts 16-bit `netshort` from network to host byte order (`ntohs`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub const extern "C" fn ntohs(netshort: u16) -> u16 {
+    ntohs_u16(netshort)
+}
+
+/// Parses an IPv4 or IPv6 presentation address string into network byte order (`inet_pton(3)`).
+///
+/// # Safety
+///
+/// `src` must point to a NUL-terminated string; `dst` must be writable for `struct in_addr`
+/// (`AF_INET`) or `struct in6_addr` (`AF_INET6`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn inet_pton(af: c_int, src: *const c_char, dst: *mut c_void) -> c_int {
+    // SAFETY: `src` is null or NUL-terminated per caller contract.
+    let Some(bytes) = (unsafe { cstr(src) }) else {
+        return 0;
+    };
+    if dst.is_null() {
+        return 0;
+    }
+    match af {
+        AF_INET => {
+            let Some(octets) = parse_ipv4(bytes) else {
+                return 0;
+            };
+            // SAFETY: `dst` has 4 writable bytes for `in_addr`.
+            unsafe { core::ptr::copy_nonoverlapping(octets.as_ptr(), dst.cast::<u8>(), 4) };
+            1
+        }
+        AF_INET6 => {
+            let Some(octets) = parse_ipv6(bytes) else {
+                return 0;
+            };
+            // SAFETY: `dst` has 16 writable bytes for `in6_addr`.
+            unsafe { core::ptr::copy_nonoverlapping(octets.as_ptr(), dst.cast::<u8>(), 16) };
+            1
+        }
+        _ => {
+            set_errno(EAFNOSUPPORT);
+            -1
+        }
+    }
+}
+
+/// Formats a binary IPv4 or IPv6 address into presentation string `dst` (`inet_ntop(3)`).
+///
+/// # Safety
+///
+/// `src` must point to a valid `in_addr`/`in6_addr`; `dst` must be writable for `size` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn inet_ntop(
+    af: c_int,
+    src: *const c_void,
+    dst: *mut c_char,
+    size: socklen_t,
+) -> *const c_char {
+    if src.is_null() || dst.is_null() {
+        set_errno(ENOSPC);
+        return core::ptr::null();
+    }
+    let cap = size as usize;
+    // SAFETY: `dst` is writable for `cap` bytes.
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(dst.cast::<u8>(), cap) };
+    match af {
+        AF_INET => {
+            let mut octets = [0u8; 4];
+            // SAFETY: `src` holds 4 readable bytes for `in_addr`.
+            unsafe { core::ptr::copy_nonoverlapping(src.cast::<u8>(), octets.as_mut_ptr(), 4) };
+            if format_ipv4(octets, out_slice).is_none() {
+                set_errno(ENOSPC);
+                return core::ptr::null();
+            }
+            dst
+        }
+        AF_INET6 => {
+            let mut octets = [0u8; 16];
+            // SAFETY: `src` holds 16 readable bytes for `in6_addr`.
+            unsafe { core::ptr::copy_nonoverlapping(src.cast::<u8>(), octets.as_mut_ptr(), 16) };
+            if format_ipv6(&octets, out_slice).is_none() {
+                set_errno(ENOSPC);
+                return core::ptr::null();
+            }
+            dst
+        }
+        _ => {
+            set_errno(EAFNOSUPPORT);
+            core::ptr::null()
+        }
+    }
+}
+
+/// Parses permissive IPv4 notation into `*inp` (`inet_aton(3)`).
+///
+/// # Safety
+///
+/// `cp` must point to a NUL-terminated string; `inp` may be null or writable for `in_addr`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn inet_aton(cp: *const c_char, inp: *mut in_addr) -> c_int {
+    // SAFETY: `cp` is null or NUL-terminated per caller contract.
+    let Some(bytes) = (unsafe { cstr(cp) }) else {
+        return 0;
+    };
+    let Some(octets) = parse_ipv4_aton(bytes) else {
+        return 0;
+    };
+    if !inp.is_null() {
+        // SAFETY: `inp` is writable for `in_addr`.
+        unsafe { (*inp).s_addr = u32::from_ne_bytes(octets) };
+    }
+    1
+}
+
+/// Parses permissive IPv4 notation returning network-order address or `INADDR_NONE` (`inet_addr(3)`).
+///
+/// # Safety
+///
+/// `cp` must point to a NUL-terminated string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn inet_addr(cp: *const c_char) -> in_addr_t {
+    let mut out = in_addr { s_addr: 0 };
+    // SAFETY: `cp` contract matches `inet_aton`; `out` is valid on stack.
+    if unsafe { inet_aton(cp, &mut out) } == 0 {
+        INADDR_NONE
+    } else {
+        out.s_addr
+    }
+}
+
+/// Formats an IPv4 address into a static NUL-terminated buffer (`inet_ntoa(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn inet_ntoa(addr: in_addr) -> *mut c_char {
+    static NTOA_BUF: SyncCell<[u8; 32]> = SyncCell::new([0; 32]);
+    // SAFETY: `NTOA_BUF` is a 32-byte static buffer matching POSIX `inet_ntoa` semantics.
+    let buf = unsafe { &mut *NTOA_BUF.as_ptr() };
+    if format_ipv4(addr.s_addr.to_ne_bytes(), buf).is_none() {
+        return null_mut();
+    }
+    buf.as_mut_ptr().cast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::ffi::CStr;
+
+    #[test]
+    fn pton_ntop_and_byte_order_round_trip() {
+        assert_eq!(ntohl(htonl(0x1234_5678)), 0x1234_5678);
+        assert_eq!(ntohs(htons(0x1234)), 0x1234);
+
+        let mut addr4 = in_addr::default();
+        // SAFETY: `addr4` is writable and string is NUL-terminated.
+        let pton4 = unsafe { inet_pton(AF_INET, c"10.20.30.40".as_ptr(), (&raw mut addr4).cast()) };
+        assert_eq!(pton4, 1);
+        let mut out4 = [0 as c_char; 32];
+        // SAFETY: `out4` has 32 writable bytes.
+        let p4 = unsafe { inet_ntop(AF_INET, (&raw const addr4).cast(), out4.as_mut_ptr(), 32) };
+        assert!(!p4.is_null());
+        // SAFETY: `p4` is NUL-terminated.
+        let s4 = unsafe { CStr::from_ptr(p4) }.to_str().expect("utf8");
+        assert_eq!(s4, "10.20.30.40");
+
+        let mut addr6 = crate::netinet::in_::in6_addr::default();
+        // SAFETY: `addr6` is writable.
+        let pton6 =
+            unsafe { inet_pton(AF_INET6, c"2001:db8::1".as_ptr(), (&raw mut addr6).cast()) };
+        assert_eq!(pton6, 1);
+        let mut out6 = [0 as c_char; 64];
+        // SAFETY: `out6` has 64 writable bytes.
+        let p6 = unsafe { inet_ntop(AF_INET6, (&raw const addr6).cast(), out6.as_mut_ptr(), 64) };
+        assert!(!p6.is_null());
+        // SAFETY: `p6` is NUL-terminated.
+        let s6 = unsafe { CStr::from_ptr(p6) }.to_str().expect("utf8");
+        assert_eq!(s6, "2001:db8::1");
+    }
+}

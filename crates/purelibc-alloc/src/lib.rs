@@ -1,0 +1,20 @@
+//! Isolated synchronization primitives and dynamic heap allocator for [`purelibc`](../purelibc/index.html).
+//!
+//! All raw memory management (`mmap`/`munmap` regions, free lists, forwarding headers,
+//! and [`Malloc`] `GlobalAlloc`) and [`SpinLock`] live here so that allocator `unsafe`
+//! invariants are audited in one minimal, self-contained crate.
+
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
+
+pub mod heap;
+pub mod sync;
+
+pub use heap::{
+    Malloc, aligned_alloc, calloc, free, malloc, memalign, posix_memalign, purelibc_aligned_alloc,
+    purelibc_calloc, purelibc_free, purelibc_malloc, purelibc_memalign, purelibc_posix_memalign,
+    purelibc_realloc, purelibc_reallocarray, realloc, reallocarray,
+};
+pub use sync::{SpinGuard, SpinLock};

@@ -1,0 +1,18 @@
+[package]
+name = "purelibc-alloc"
+description = "Isolated SpinLock synchronization and heap allocator (malloc/GlobalAlloc) for purelibc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+export-symbols = []
+
+[dependencies]
+pure-syscall = { path = "../pure-syscall" }
+purelibc-core = { path = "../purelibc-core" }
+
+[lints]
+workspace = true

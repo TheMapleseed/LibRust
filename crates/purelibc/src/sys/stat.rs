@@ -1,114 +1,39 @@
-//! File status (`<sys/stat.h>`).
+//! File status and permissions (`<sys/stat.h>` and `<utime.h>`).
 
 #![allow(non_camel_case_types)]
 
-use core::ffi::c_int;
-#[cfg(target_arch = "x86_64")]
-use core::ffi::c_long;
-#[cfg(target_arch = "aarch64")]
-use core::ffi::c_uint;
+use core::ffi::{c_char, c_int};
 
-use pure_syscall::{nr, syscall6};
+use pure_syscall::{nr, syscall1, syscall2, syscall3, syscall4};
+pub use purelibc_core::types::{stat, utimbuf};
 
 use crate::errno::EFAULT;
-use crate::types::{
-    blkcnt_t, blksize_t, dev_t, gid_t, ino_t, mode_t, nlink_t, off_t, timespec, uid_t,
-};
+use crate::fcntl::{AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+use crate::types::{mode_t, timespec};
 
-/// File status buffer, laid out exactly as the kernel writes it.
-///
-/// On x86_64 the layout is 144 bytes. On aarch64 it uses the generic 128-byte
-/// layout. The offsets are checked at compile time below.
-#[cfg(target_arch = "x86_64")]
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct stat {
-    /// Device containing the file.
-    pub st_dev: dev_t,
-    /// Inode number.
-    pub st_ino: ino_t,
-    /// Number of hard links.
-    pub st_nlink: nlink_t,
-    /// File type and mode bits.
-    pub st_mode: mode_t,
-    /// Owner user id.
-    pub st_uid: uid_t,
-    /// Owner group id.
-    pub st_gid: gid_t,
-    __pad0: c_int,
-    /// Device id, for character and block devices.
-    pub st_rdev: dev_t,
-    /// Total size in bytes.
-    pub st_size: off_t,
-    /// Preferred block size for I/O.
-    pub st_blksize: blksize_t,
-    /// Number of 512-byte blocks allocated.
-    pub st_blocks: blkcnt_t,
-    /// Last access time.
-    pub st_atim: timespec,
-    /// Last data modification time.
-    pub st_mtim: timespec,
-    /// Last status change time.
-    pub st_ctim: timespec,
-    __unused: [c_long; 3],
-}
+/// File type bitmask (`S_IFMT`).
+pub const S_IFMT: mode_t = 0o170000;
+/// FIFO / named pipe.
+pub const S_IFIFO: mode_t = 0o010000;
+/// Character device.
+pub const S_IFCHR: mode_t = 0o020000;
+/// Directory.
+pub const S_IFDIR: mode_t = 0o040000;
+/// Block device.
+pub const S_IFBLK: mode_t = 0o060000;
+/// Regular file.
+pub const S_IFREG: mode_t = 0o100000;
+/// Symbolic link.
+pub const S_IFLNK: mode_t = 0o120000;
+/// Unix domain socket.
+pub const S_IFSOCK: mode_t = 0o140000;
 
-/// File status buffer, laid out exactly as the kernel writes it.
-#[cfg(target_arch = "aarch64")]
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct stat {
-    /// Device containing the file.
-    pub st_dev: dev_t,
-    /// Inode number.
-    pub st_ino: ino_t,
-    /// File type and mode bits.
-    pub st_mode: mode_t,
-    /// Number of hard links.
-    pub st_nlink: nlink_t,
-    /// Owner user id.
-    pub st_uid: uid_t,
-    /// Owner group id.
-    pub st_gid: gid_t,
-    /// Device id, for character and block devices.
-    pub st_rdev: dev_t,
-    __pad1: u64,
-    /// Total size in bytes.
-    pub st_size: off_t,
-    /// Preferred block size for I/O.
-    pub st_blksize: blksize_t,
-    __pad2: c_int,
-    /// Number of 512-byte blocks allocated.
-    pub st_blocks: blkcnt_t,
-    /// Last access time.
-    pub st_atim: timespec,
-    /// Last data modification time.
-    pub st_mtim: timespec,
-    /// Last status change time.
-    pub st_ctim: timespec,
-    __unused: [c_uint; 2],
-}
+/// Special `tv_nsec` value meaning "set timestamp to current time".
+pub const UTIME_NOW: i64 = (1 << 30) - 1;
+/// Special `tv_nsec` value meaning "leave timestamp unchanged".
+pub const UTIME_OMIT: i64 = (1 << 30) - 2;
 
-#[cfg(target_arch = "x86_64")]
-const _: () = {
-    use core::mem::{offset_of, size_of};
-    assert!(size_of::<stat>() == 144);
-    assert!(offset_of!(stat, st_mode) == 24);
-    assert!(offset_of!(stat, st_size) == 48);
-    assert!(offset_of!(stat, st_atim) == 72);
-};
-
-#[cfg(target_arch = "aarch64")]
-const _: () = {
-    use core::mem::{offset_of, size_of};
-    assert!(size_of::<stat>() == 128);
-    assert!(offset_of!(stat, st_mode) == 16);
-    assert!(offset_of!(stat, st_size) == 48);
-    assert!(offset_of!(stat, st_atim) == 72);
-};
-
-/// Stores status information for the open file `fd` in `buf`. Returns `0`, or `-1`
-/// with `errno` set.
+/// Stores status information for the open file `fd` in `buf`.
 ///
 /// # Safety
 ///
@@ -119,22 +44,269 @@ pub unsafe extern "C" fn fstat(fd: c_int, buf: *mut stat) -> c_int {
         crate::errno::set_errno(EFAULT);
         return -1;
     }
-    // SAFETY: `buf` is non-null and the caller guarantees it is writable for one
-    // `struct stat`. The kernel writes exactly `size_of::<stat>()` bytes, matching
-    // this definition, which the compile-time checks above keep in sync.
-    let raw = unsafe { syscall6(nr::FSTAT, fd as usize, buf as usize, 0, 0, 0, 0) };
+    // SAFETY: `buf` is non-null and caller guarantees it is writable for `size_of::<stat>()`.
+    let raw = unsafe { syscall2(nr::FSTAT, fd as usize, buf as usize) };
     crate::ret_c_int(raw)
+}
+
+/// 64-bit alias (`fstat64`).
+///
+/// # Safety
+///
+/// See [`fstat`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fstat64(fd: c_int, buf: *mut stat) -> c_int {
+    // SAFETY: `stat` already uses 64-bit `off_t`/`ino_t`.
+    unsafe { fstat(fd, buf) }
+}
+
+/// Stores status information for `pathname` relative to `dirfd`.
+///
+/// # Safety
+///
+/// `pathname` must be a readable NUL-terminated C string; `buf` must be writable for
+/// one `struct stat`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fstatat(
+    dirfd: c_int,
+    pathname: *const c_char,
+    buf: *mut stat,
+    flags: c_int,
+) -> c_int {
+    if buf.is_null() || pathname.is_null() {
+        crate::errno::set_errno(EFAULT);
+        return -1;
+    }
+    // SAFETY: caller guarantees `pathname` is readable C string and `buf` is writable.
+    let raw = unsafe {
+        syscall4(
+            nr::NEWFSTATAT,
+            dirfd as usize,
+            pathname as usize,
+            buf as usize,
+            flags as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
+/// 64-bit alias (`fstatat64`).
+///
+/// # Safety
+///
+/// See [`fstatat`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fstatat64(
+    dirfd: c_int,
+    pathname: *const c_char,
+    buf: *mut stat,
+    flags: c_int,
+) -> c_int {
+    // SAFETY: forwarded to `fstatat`.
+    unsafe { fstatat(dirfd, pathname, buf, flags) }
+}
+
+/// Stores status information for `pathname`, following symlinks.
+///
+/// # Safety
+///
+/// See [`fstatat`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn stat(pathname: *const c_char, buf: *mut stat) -> c_int {
+    // SAFETY: forwarded to `fstatat`.
+    unsafe { fstatat(AT_FDCWD, pathname, buf, 0) }
+}
+
+/// 64-bit alias (`stat64`).
+///
+/// # Safety
+///
+/// See [`stat`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn stat64(pathname: *const c_char, buf: *mut stat) -> c_int {
+    // SAFETY: forwarded to `stat`.
+    unsafe { stat(pathname, buf) }
+}
+
+/// Stores status information for `pathname`, not following the final symlink.
+///
+/// # Safety
+///
+/// See [`fstatat`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn lstat(pathname: *const c_char, buf: *mut stat) -> c_int {
+    // SAFETY: forwarded to `fstatat` with `AT_SYMLINK_NOFOLLOW`.
+    unsafe { fstatat(AT_FDCWD, pathname, buf, AT_SYMLINK_NOFOLLOW) }
+}
+
+/// 64-bit alias (`lstat64`).
+///
+/// # Safety
+///
+/// See [`lstat`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn lstat64(pathname: *const c_char, buf: *mut stat) -> c_int {
+    // SAFETY: forwarded to `lstat`.
+    unsafe { lstat(pathname, buf) }
+}
+
+/// Creates a directory relative to `dirfd`.
+///
+/// # Safety
+///
+/// `pathname` must be a readable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: mode_t) -> c_int {
+    // SAFETY: kernel validates `pathname` and returns `EFAULT` if invalid.
+    let raw = unsafe {
+        syscall3(
+            nr::MKDIRAT,
+            dirfd as usize,
+            pathname as usize,
+            mode as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
+/// Creates a directory at `pathname` with mode `mode`.
+///
+/// # Safety
+///
+/// `pathname` must be a readable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mkdir(pathname: *const c_char, mode: mode_t) -> c_int {
+    // SAFETY: forwarded to `mkdirat`.
+    unsafe { mkdirat(AT_FDCWD, pathname, mode) }
+}
+
+/// Changes permissions of `pathname` relative to `dirfd`.
+///
+/// # Safety
+///
+/// `pathname` must be a readable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fchmodat(
+    dirfd: c_int,
+    pathname: *const c_char,
+    mode: mode_t,
+    flags: c_int,
+) -> c_int {
+    // SAFETY: kernel validates arguments.
+    let raw = unsafe {
+        syscall4(
+            nr::FCHMODAT,
+            dirfd as usize,
+            pathname as usize,
+            mode as usize,
+            flags as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
+/// Changes permissions of `pathname`.
+///
+/// # Safety
+///
+/// `pathname` must be a readable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn chmod(pathname: *const c_char, mode: mode_t) -> c_int {
+    // SAFETY: forwarded to `fchmodat`.
+    unsafe { fchmodat(AT_FDCWD, pathname, mode, 0) }
+}
+
+/// Changes permissions of open descriptor `fd`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn fchmod(fd: c_int, mode: mode_t) -> c_int {
+    // SAFETY: `fchmod` takes no pointer arguments.
+    let raw = unsafe { syscall2(nr::FCHMOD, fd as usize, mode as usize) };
+    crate::ret_c_int(raw)
+}
+
+/// Sets the file mode creation mask and returns the previous mask.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn umask(mask: mode_t) -> mode_t {
+    // SAFETY: `umask` takes no pointers and always succeeds.
+    let raw = unsafe { syscall1(nr::UMASK, mask as usize) };
+    raw as mode_t
+}
+
+/// Sets access and modification timestamps on `pathname` relative to `dirfd`.
+///
+/// # Safety
+///
+/// `pathname` must be a NUL-terminated string (or null only when called internally for
+/// `futimens`), and `times`, if non-null, must point to two `timespec` values.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn utimensat(
+    dirfd: c_int,
+    pathname: *const c_char,
+    times: *const timespec,
+    flags: c_int,
+) -> c_int {
+    // SAFETY: kernel checks pointers and flags.
+    let raw = unsafe {
+        syscall4(
+            nr::UTIMENSAT,
+            dirfd as usize,
+            pathname as usize,
+            times as usize,
+            flags as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
+/// Sets access and modification timestamps on open descriptor `fd`.
+///
+/// # Safety
+///
+/// `times`, if non-null, must point to two readable `timespec` values.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn futimens(fd: c_int, times: *const timespec) -> c_int {
+    // SAFETY: Linux `utimensat` with NULL pathname operates on `fd`.
+    unsafe { utimensat(fd, core::ptr::null(), times, 0) }
+}
+
+/// Legacy `<utime.h>` function setting second-resolution timestamps on `filename`.
+///
+/// # Safety
+///
+/// `filename` must be a readable NUL-terminated string, and `times`, if non-null,
+/// must point to a readable `utimbuf`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn utime(filename: *const c_char, times: *const utimbuf) -> c_int {
+    if times.is_null() {
+        // SAFETY: forwarded with null `times` (sets both to current time).
+        return unsafe { utimensat(AT_FDCWD, filename, core::ptr::null(), 0) };
+    }
+    // SAFETY: caller guarantees `times` is readable.
+    let t = unsafe { *times };
+    let pair = [
+        timespec {
+            tv_sec: t.actime,
+            tv_nsec: 0,
+        },
+        timespec {
+            tv_sec: t.modtime,
+            tv_nsec: 0,
+        },
+    ];
+    // SAFETY: `pair` is a valid two-element array; `filename` contract matches `utimensat`.
+    unsafe { utimensat(AT_FDCWD, filename, pair.as_ptr(), 0) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
     use std::fs;
     use std::io::Write;
     use std::os::unix::fs::MetadataExt;
 
     #[test]
-    fn fstat_agrees_with_the_standard_library_on_the_same_file() {
+    fn fstat_and_stat_agree_with_the_standard_library_on_the_same_file() {
         let path = std::env::temp_dir().join(format!("purelibc-fstat-{}", std::process::id()));
         {
             let mut file = fs::File::create(&path).expect("create temp file");
@@ -147,10 +319,16 @@ mod tests {
         let mut buf: stat = unsafe { core::mem::zeroed() };
         use std::os::fd::AsRawFd;
         // SAFETY: `buf` is a live `stat` we own, and the descriptor is open.
-        let rc = unsafe { fstat(file.as_raw_fd(), &mut buf) };
-        assert_eq!(rc, 0);
+        assert_eq!(unsafe { fstat(file.as_raw_fd(), &mut buf) }, 0);
+
+        let c_path = CString::new(path.to_str().expect("utf8")).expect("nul");
+        // SAFETY: all-zero `stat` is valid.
+        let mut sbuf: stat = unsafe { core::mem::zeroed() };
+        // SAFETY: `c_path` is NUL-terminated and `sbuf` is writable.
+        assert_eq!(unsafe { stat(c_path.as_ptr(), &mut sbuf) }, 0);
 
         assert_eq!(buf.st_ino, expected.ino());
+        assert_eq!(sbuf.st_ino, expected.ino());
         assert_eq!(buf.st_dev, expected.dev());
         assert_eq!(buf.st_mode, expected.mode());
         assert_eq!(buf.st_size as u64, expected.size());

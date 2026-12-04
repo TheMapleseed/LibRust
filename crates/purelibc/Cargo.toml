@@ -11,12 +11,15 @@ default = []
 # Export the C ABI under its real symbol names (`write`, `malloc`, `memcpy`, ...).
 # Enable only in a final link that must not use any other C library. Never enable
 # it in a test binary: that would interpose the host libc's allocator and I/O.
-export-symbols = []
+export-symbols = ["purelibc-alloc/export-symbols", "purelibc-arch/export-symbols"]
 # Provide the `_start` process entry point. It calls the program's C `main`.
-crt = []
+crt = ["purelibc-arch/crt"]
 
 [dependencies]
 pure-syscall = { path = "../pure-syscall" }
+purelibc-alloc = { path = "../purelibc-alloc" }
+purelibc-arch = { path = "../purelibc-arch" }
+purelibc-core = { path = "../purelibc-core" }
 
 [lints]
 workspace = true

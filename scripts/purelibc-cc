@@ -1,0 +1,122 @@
+#!/bin/sh
+# Compiles and links C projects purely against purelibc (include/ and libpurelibc_c.a)
+# with zero glibc or musl headers, startup objects, or libraries.
+#
+# Environment variables:
+#   PURELIBC_CC_HOST  Host C compiler executable (defaults to $CC, else gcc/clang)
+#   CARGO_TARGET_DIR  Cargo target directory holding release/libpurelibc_c.a
+#   PURELIBC_REBUILD  Set to 1 to force rebuilding purelibc-archive before linking
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+ARCHIVE="$TARGET_DIR/release/libpurelibc_c.a"
+INCLUDE_DIR="$ROOT/include"
+SELF_BASE="$(basename "$0")"
+
+pick_cc() {
+    if [ -n "${PURELIBC_CC_HOST:-}" ]; then
+        printf '%s\n' "$PURELIBC_CC_HOST"
+        return
+    fi
+    if [ -n "${CC:-}" ]; then
+        cc_base="$(basename "$CC")"
+        if [ "$cc_base" != "$SELF_BASE" ] && [ "$CC" != "$0" ]; then
+            printf '%s\n' "$CC"
+            return
+        fi
+    fi
+    if command -v gcc >/dev/null 2>&1; then
+        printf 'gcc\n'
+    elif command -v clang >/dev/null 2>&1; then
+        printf 'clang\n'
+    else
+        echo "purelibc-cc: no host C compiler (gcc or clang) found" >&2
+        exit 1
+    fi
+}
+
+CC_BIN="$(pick_cc)"
+
+mode="link"
+has_inputs=0
+skip_next=0
+query_only=0
+
+for arg in "$@"; do
+    if [ "$skip_next" -eq 1 ]; then
+        skip_next=0
+        continue
+    fi
+    case "$arg" in
+        -o|-I|-isystem|-include|-imacros|-idirafter|-iprefix|-iwithprefix|-iwithprefixbefore|-L|-l|-D|-U|-MF|-MT|-MQ|-x|-T|-u|-e|-z)
+            skip_next=1
+            ;;
+        -c|-S|-E|-M|-MM)
+            mode="compile"
+            ;;
+        --version|-dumpversion|-dumpmachine|-dumpfullversion|-print-*)
+            query_only=1
+            ;;
+        -)
+            has_inputs=1
+            ;;
+        -*)
+            ;;
+        *)
+            has_inputs=1
+            ;;
+    esac
+done
+
+if [ "$query_only" -eq 1 ] || [ "$has_inputs" -eq 0 ]; then
+    exec "$CC_BIN" "$@"
+fi
+
+n=$#
+i=0
+while [ "$i" -lt "$n" ]; do
+    arg="$1"
+    shift
+    i=$((i + 1))
+    case "$arg" in
+        -lc|-lm|-lpthread|-lrt|-ldl|-pthread)
+            ;;
+        -l)
+            if [ "$i" -lt "$n" ]; then
+                next="$1"
+                case "$next" in
+                    c|m|pthread|rt|dl)
+                        shift
+                        i=$((i + 1))
+                        ;;
+                    *)
+                        set -- "$@" "$arg" "$next"
+                        shift
+                        i=$((i + 1))
+                        ;;
+                esac
+            else
+                set -- "$@" "$arg"
+            fi
+            ;;
+        -pie)
+            if [ "$mode" = "compile" ]; then
+                set -- "$@" "$arg"
+            fi
+            ;;
+        *)
+            set -- "$@" "$arg"
+            ;;
+    esac
+done
+
+if [ "$mode" = "compile" ]; then
+    exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" "$@"
+fi
+
+if [ ! -f "$ARCHIVE" ] || [ "${PURELIBC_REBUILD:-0}" = "1" ]; then
+    cargo build --manifest-path "$ROOT/Cargo.toml" -p purelibc-archive --release
+fi
+
+exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib -static -no-pie "$@" "$ARCHIVE"

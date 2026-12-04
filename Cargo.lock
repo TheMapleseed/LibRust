@@ -10,6 +10,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "libc"
+version = "0.2.180"
+dependencies = [
+ "pure-syscall",
+ "purelibc",
+]
+
+[[package]]
 name = "pure-syscall"
 version = "0.1.0"
 
@@ -18,4 +26,34 @@ name = "purelibc"
 version = "0.1.0"
 dependencies = [
  "pure-syscall",
+ "purelibc-alloc",
+ "purelibc-arch",
+ "purelibc-core",
 ]
+
+[[package]]
+name = "purelibc-alloc"
+version = "0.1.0"
+dependencies = [
+ "pure-syscall",
+ "purelibc-core",
+]
+
+[[package]]
+name = "purelibc-arch"
+version = "0.1.0"
+dependencies = [
+ "pure-syscall",
+ "purelibc-core",
+]
+
+[[package]]
+name = "purelibc-archive"
+version = "0.1.0"
+dependencies = [
+ "purelibc",
+]
+
+[[package]]
+name = "purelibc-core"
+version = "0.1.0"

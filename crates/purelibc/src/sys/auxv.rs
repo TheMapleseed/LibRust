@@ -11,12 +11,40 @@ use crate::errno::{ENOENT, set_errno};
 
 /// End of the auxiliary vector.
 pub const AT_NULL: c_ulong = 0;
+/// Program headers address (`AT_PHDR`).
+pub const AT_PHDR: c_ulong = 3;
+/// Size of one program header entry (`AT_PHENT`).
+pub const AT_PHENT: c_ulong = 4;
+/// Number of program headers (`AT_PHNUM`).
+pub const AT_PHNUM: c_ulong = 5;
 /// System page size.
 pub const AT_PAGESZ: c_ulong = 6;
+/// Base address of interpreter (`AT_BASE`).
+pub const AT_BASE: c_ulong = 7;
+/// Flags (`AT_FLAGS`).
+pub const AT_FLAGS: c_ulong = 8;
+/// Entry point of program (`AT_ENTRY`).
+pub const AT_ENTRY: c_ulong = 9;
+/// Real UID (`AT_UID`).
+pub const AT_UID: c_ulong = 11;
+/// Effective UID (`AT_EUID`).
+pub const AT_EUID: c_ulong = 12;
+/// Real GID (`AT_GID`).
+pub const AT_GID: c_ulong = 13;
+/// Effective GID (`AT_EGID`).
+pub const AT_EGID: c_ulong = 14;
 /// Architecture-dependent hardware capabilities (`AT_HWCAP`).
 pub const AT_HWCAP: c_ulong = 16;
+/// Frequency of `times()` (`AT_CLKTCK`).
+pub const AT_CLKTCK: c_ulong = 17;
+/// Boolean indicating setuid/setgid secure execution (`AT_SECURE`).
+pub const AT_SECURE: c_ulong = 23;
+/// Address of 16 random bytes from kernel (`AT_RANDOM`).
+pub const AT_RANDOM: c_ulong = 25;
 /// Second word of hardware capabilities (`AT_HWCAP2`).
 pub const AT_HWCAP2: c_ulong = 26;
+/// Filename of executed program (`AT_EXECFN`).
+pub const AT_EXECFN: c_ulong = 31;
 
 /// Upper bound on entries read, so a malformed vector cannot make `getauxval` run away.
 /// The Linux kernel provides well under this many entries.

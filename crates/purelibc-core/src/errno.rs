@@ -1,0 +1,521 @@
+//! Linux error number constants (`<errno.h>`), atomic `errno` storage, and message lookup.
+
+use core::ffi::c_int;
+use core::sync::atomic::{AtomicI32, Ordering};
+
+const ERRNO_SLOTS: usize = 4096;
+const ERRNO_MASK: usize = ERRNO_SLOTS - 1;
+const TOMBSTONE_TID: c_int = -1;
+
+struct ErrnoSlot {
+    tid: AtomicI32,
+    err: AtomicI32,
+}
+
+impl ErrnoSlot {
+    const fn new() -> Self {
+        Self {
+            tid: AtomicI32::new(0),
+            err: AtomicI32::new(0),
+        }
+    }
+}
+
+static MAIN_TID: AtomicI32 = AtomicI32::new(0);
+static MAIN_ERRNO: AtomicI32 = AtomicI32::new(0);
+static FALLBACK_ERRNO: AtomicI32 = AtomicI32::new(0);
+static ERRNO_TABLE: [ErrnoSlot; ERRNO_SLOTS] = [const { ErrnoSlot::new() }; ERRNO_SLOTS];
+
+#[inline]
+fn slot_for_tid(tid: c_int) -> &'static AtomicI32 {
+    if tid <= 0 {
+        return &MAIN_ERRNO;
+    }
+    let main = MAIN_TID.load(Ordering::Acquire);
+    if main == tid {
+        return &MAIN_ERRNO;
+    }
+    if main == 0
+        && MAIN_TID
+            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        return &MAIN_ERRNO;
+    }
+
+    let start = ((tid as u32).wrapping_mul(2_654_435_761) as usize) & ERRNO_MASK;
+    let mut first_reusable: Option<usize> = None;
+
+    for step in 0..ERRNO_SLOTS {
+        let idx = (start + step) & ERRNO_MASK;
+        let cur = ERRNO_TABLE[idx].tid.load(Ordering::Acquire);
+        if cur == tid {
+            return &ERRNO_TABLE[idx].err;
+        }
+        if cur == TOMBSTONE_TID && first_reusable.is_none() {
+            first_reusable = Some(idx);
+        } else if cur == 0 {
+            let target = first_reusable.unwrap_or(idx);
+            let expected = if first_reusable.is_some() {
+                TOMBSTONE_TID
+            } else {
+                0
+            };
+            if ERRNO_TABLE[target]
+                .tid
+                .compare_exchange(expected, tid, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                ERRNO_TABLE[target].err.store(0, Ordering::Release);
+                return &ERRNO_TABLE[target].err;
+            }
+            return claim_after_race(tid, start);
+        }
+    }
+
+    if let Some(idx) = first_reusable
+        && ERRNO_TABLE[idx]
+            .tid
+            .compare_exchange(TOMBSTONE_TID, tid, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        ERRNO_TABLE[idx].err.store(0, Ordering::Release);
+        return &ERRNO_TABLE[idx].err;
+    }
+
+    &FALLBACK_ERRNO
+}
+
+fn claim_after_race(tid: c_int, start: usize) -> &'static AtomicI32 {
+    for step in 0..ERRNO_SLOTS {
+        let idx = (start + step) & ERRNO_MASK;
+        let cur = ERRNO_TABLE[idx].tid.load(Ordering::Acquire);
+        if cur == tid {
+            return &ERRNO_TABLE[idx].err;
+        }
+        if (cur == 0 || cur == TOMBSTONE_TID)
+            && ERRNO_TABLE[idx]
+                .tid
+                .compare_exchange(cur, tid, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            ERRNO_TABLE[idx].err.store(0, Ordering::Release);
+            return &ERRNO_TABLE[idx].err;
+        }
+    }
+    &FALLBACK_ERRNO
+}
+
+/// Releases the thread-local `errno` slot owned by `tid` upon thread exit.
+pub fn release_errno_for(tid: c_int) {
+    if tid <= 0 || MAIN_TID.load(Ordering::Acquire) == tid {
+        return;
+    }
+    let start = ((tid as u32).wrapping_mul(2_654_435_761) as usize) & ERRNO_MASK;
+    for step in 0..ERRNO_SLOTS {
+        let idx = (start + step) & ERRNO_MASK;
+        let cur = ERRNO_TABLE[idx].tid.load(Ordering::Acquire);
+        if cur == 0 {
+            return;
+        }
+        if cur == tid {
+            ERRNO_TABLE[idx].err.store(0, Ordering::Release);
+            let next = (idx + 1) & ERRNO_MASK;
+            let replacement = if ERRNO_TABLE[next].tid.load(Ordering::Acquire) == 0 {
+                0
+            } else {
+                TOMBSTONE_TID
+            };
+            ERRNO_TABLE[idx].tid.store(replacement, Ordering::Release);
+            return;
+        }
+    }
+}
+
+/// Stores `value` as the error number for thread `tid`.
+#[inline]
+pub fn set_errno_for(tid: c_int, value: c_int) {
+    slot_for_tid(tid).store(value, Ordering::Relaxed);
+}
+
+/// Reads the current error number for thread `tid`.
+#[inline]
+pub fn get_errno_for(tid: c_int) -> c_int {
+    slot_for_tid(tid).load(Ordering::Relaxed)
+}
+
+/// Returns the mutable pointer to thread `tid`'s `errno` storage (`__errno_location`).
+#[inline]
+pub fn errno_ptr_for(tid: c_int) -> *mut c_int {
+    slot_for_tid(tid).as_ptr()
+}
+
+/// Stores `value` as the current error number (main/fallback slot).
+#[inline]
+pub fn set_errno(value: c_int) {
+    MAIN_ERRNO.store(value, Ordering::Relaxed);
+}
+
+/// Reads the current error number (main/fallback slot).
+#[inline]
+pub fn get_errno() -> c_int {
+    MAIN_ERRNO.load(Ordering::Relaxed)
+}
+
+/// Returns the mutable pointer to the main `errno` storage.
+#[inline]
+pub fn errno_ptr() -> *mut c_int {
+    MAIN_ERRNO.as_ptr()
+}
+
+/// Operation not permitted.
+pub const EPERM: c_int = 1;
+/// No such file or directory.
+pub const ENOENT: c_int = 2;
+/// No such process.
+pub const ESRCH: c_int = 3;
+/// Interrupted system call.
+pub const EINTR: c_int = 4;
+/// Input/output error.
+pub const EIO: c_int = 5;
+/// No such device or address.
+pub const ENXIO: c_int = 6;
+/// Argument list too long.
+pub const E2BIG: c_int = 7;
+/// Exec format error.
+pub const ENOEXEC: c_int = 8;
+/// Bad file descriptor.
+pub const EBADF: c_int = 9;
+/// No child processes.
+pub const ECHILD: c_int = 10;
+/// Resource temporarily unavailable.
+pub const EAGAIN: c_int = 11;
+/// Operation would block (alias of `EAGAIN` on Linux).
+pub const EWOULDBLOCK: c_int = EAGAIN;
+/// Cannot allocate memory.
+pub const ENOMEM: c_int = 12;
+/// Permission denied.
+pub const EACCES: c_int = 13;
+/// Bad address.
+pub const EFAULT: c_int = 14;
+/// Block device required.
+pub const ENOTBLK: c_int = 15;
+/// Device or resource busy.
+pub const EBUSY: c_int = 16;
+/// File exists.
+pub const EEXIST: c_int = 17;
+/// Cross-device link.
+pub const EXDEV: c_int = 18;
+/// No such device.
+pub const ENODEV: c_int = 19;
+/// Not a directory.
+pub const ENOTDIR: c_int = 20;
+/// Is a directory.
+pub const EISDIR: c_int = 21;
+/// Invalid argument.
+pub const EINVAL: c_int = 22;
+/// Too many open files in system.
+pub const ENFILE: c_int = 23;
+/// Too many open files.
+pub const EMFILE: c_int = 24;
+/// Inappropriate ioctl for device.
+pub const ENOTTY: c_int = 25;
+/// Text file busy.
+pub const ETXTBSY: c_int = 26;
+/// File too large.
+pub const EFBIG: c_int = 27;
+/// No space left on device.
+pub const ENOSPC: c_int = 28;
+/// Illegal seek.
+pub const ESPIPE: c_int = 29;
+/// Read-only file system.
+pub const EROFS: c_int = 30;
+/// Too many links.
+pub const EMLINK: c_int = 31;
+/// Broken pipe.
+pub const EPIPE: c_int = 32;
+/// Numerical argument out of domain.
+pub const EDOM: c_int = 33;
+/// Numerical result out of range.
+pub const ERANGE: c_int = 34;
+/// Resource deadlock avoided.
+pub const EDEADLK: c_int = 35;
+/// File name too long.
+pub const ENAMETOOLONG: c_int = 36;
+/// No locks available.
+pub const ENOLCK: c_int = 37;
+/// Function not implemented.
+pub const ENOSYS: c_int = 38;
+/// Directory not empty.
+pub const ENOTEMPTY: c_int = 39;
+/// Too many levels of symbolic links.
+pub const ELOOP: c_int = 40;
+/// No message of desired type.
+pub const ENOMSG: c_int = 42;
+/// Identifier removed.
+pub const EIDRM: c_int = 43;
+/// Channel number out of range.
+pub const ECHRNG: c_int = 44;
+/// Level 2 not synchronized.
+pub const EL2NSYNC: c_int = 45;
+/// Level 3 halted.
+pub const EL3HLT: c_int = 46;
+/// Level 3 reset.
+pub const EL3RST: c_int = 47;
+/// Link number out of range.
+pub const ELNRNG: c_int = 48;
+/// Protocol driver not attached.
+pub const EUNATCH: c_int = 49;
+/// No CSI structure available.
+pub const ENOCSI: c_int = 50;
+/// Level 2 halted.
+pub const EL2HLT: c_int = 51;
+/// Invalid exchange.
+pub const EBADE: c_int = 52;
+/// Invalid request descriptor.
+pub const EBADR: c_int = 53;
+/// Exchange full.
+pub const EXFULL: c_int = 54;
+/// No anode.
+pub const ENOANO: c_int = 55;
+/// Invalid request code.
+pub const EBADRQC: c_int = 56;
+/// Invalid slot.
+pub const EBADSLT: c_int = 57;
+/// Deadlock (alias of `EDEADLK`).
+pub const EDEADLOCK: c_int = EDEADLK;
+/// Bad font file format.
+pub const EBFONT: c_int = 59;
+/// Device not a stream.
+pub const ENOSTR: c_int = 60;
+/// No data available.
+pub const ENODATA: c_int = 61;
+/// Timer expired.
+pub const ETIME: c_int = 62;
+/// Out of streams resources.
+pub const ENOSR: c_int = 63;
+/// Machine is not on the network.
+pub const ENONET: c_int = 64;
+/// Package not installed.
+pub const ENOPKG: c_int = 65;
+/// Object is remote.
+pub const EREMOTE: c_int = 66;
+/// Link has been severed.
+pub const ENOLINK: c_int = 67;
+/// Advertise error.
+pub const EADV: c_int = 68;
+/// Srmount error.
+pub const ESRMNT: c_int = 69;
+/// Communication error on send.
+pub const ECOMM: c_int = 70;
+/// Protocol error.
+pub const EPROTO: c_int = 71;
+/// Multihop attempted.
+pub const EMULTIHOP: c_int = 72;
+/// RFS specific error.
+pub const EDOTDOT: c_int = 73;
+/// Bad message.
+pub const EBADMSG: c_int = 74;
+/// Value too large for defined data type.
+pub const EOVERFLOW: c_int = 75;
+/// Name not unique on network.
+pub const ENOTUNIQ: c_int = 76;
+/// File descriptor in bad state.
+pub const EBADFD: c_int = 77;
+/// Remote address changed.
+pub const EREMCHG: c_int = 78;
+/// Can not access a needed shared library.
+pub const ELIBACC: c_int = 79;
+/// Accessing a corrupted shared library.
+pub const ELIBBAD: c_int = 80;
+/// .lib section in a.out corrupted.
+pub const ELIBSCN: c_int = 81;
+/// Attempting to link in too many shared libraries.
+pub const ELIBMAX: c_int = 82;
+/// Cannot exec a shared library directly.
+pub const ELIBEXEC: c_int = 83;
+/// Illegal byte sequence.
+pub const EILSEQ: c_int = 84;
+/// Interrupted system call should be restarted.
+pub const ERESTART: c_int = 85;
+/// Streams pipe error.
+pub const ESTRPIPE: c_int = 86;
+/// Too many users.
+pub const EUSERS: c_int = 87;
+/// Socket operation on non-socket.
+pub const ENOTSOCK: c_int = 88;
+/// Destination address required.
+pub const EDESTADDRREQ: c_int = 89;
+/// Message too long.
+pub const EMSGSIZE: c_int = 90;
+/// Protocol wrong type for socket.
+pub const EPROTOTYPE: c_int = 91;
+/// Protocol not available.
+pub const ENOPROTOOPT: c_int = 92;
+/// Protocol not supported.
+pub const EPROTONOSUPPORT: c_int = 93;
+/// Socket type not supported.
+pub const ESOCKTNOSUPPORT: c_int = 94;
+/// Operation not supported.
+pub const EOPNOTSUPP: c_int = 95;
+/// Operation not supported (alias of `EOPNOTSUPP`).
+pub const ENOTSUP: c_int = EOPNOTSUPP;
+/// Protocol family not supported.
+pub const EPFNOSUPPORT: c_int = 96;
+/// Address family not supported by protocol.
+pub const EAFNOSUPPORT: c_int = 97;
+/// Address already in use.
+pub const EADDRINUSE: c_int = 98;
+/// Cannot assign requested address.
+pub const EADDRNOTAVAIL: c_int = 99;
+/// Network is down.
+pub const ENETDOWN: c_int = 100;
+/// Network is unreachable.
+pub const ENETUNREACH: c_int = 101;
+/// Network dropped connection on reset.
+pub const ENETRESET: c_int = 102;
+/// Software caused connection abort.
+pub const ECONNABORTED: c_int = 103;
+/// Connection reset by peer.
+pub const ECONNRESET: c_int = 104;
+/// No buffer space available.
+pub const ENOBUFS: c_int = 105;
+/// Transport endpoint is already connected.
+pub const EISCONN: c_int = 106;
+/// Transport endpoint is not connected.
+pub const ENOTCONN: c_int = 107;
+/// Cannot send after transport endpoint shutdown.
+pub const ESHUTDOWN: c_int = 108;
+/// Too many references: cannot splice.
+pub const ETOOMANYREFS: c_int = 109;
+/// Connection timed out.
+pub const ETIMEDOUT: c_int = 110;
+/// Connection refused.
+pub const ECONNREFUSED: c_int = 111;
+/// Host is down.
+pub const EHOSTDOWN: c_int = 112;
+/// No route to host.
+pub const EHOSTUNREACH: c_int = 113;
+/// Operation already in progress.
+pub const EALREADY: c_int = 114;
+/// Operation now in progress.
+pub const EINPROGRESS: c_int = 115;
+/// Stale file handle.
+pub const ESTALE: c_int = 116;
+/// Structure needs cleaning.
+pub const EUCLEAN: c_int = 117;
+/// Not a XENIX named type file.
+pub const ENOTNAM: c_int = 118;
+/// No XENIX semaphores available.
+pub const ENAVAIL: c_int = 119;
+/// Is a named type file.
+pub const EISNAM: c_int = 120;
+/// Remote I/O error.
+pub const EREMOTEIO: c_int = 121;
+/// Disk quota exceeded.
+pub const EDQUOT: c_int = 122;
+/// No medium found.
+pub const ENOMEDIUM: c_int = 123;
+/// Wrong medium type.
+pub const EMEDIUMTYPE: c_int = 124;
+/// Operation canceled.
+pub const ECANCELED: c_int = 125;
+/// Required key not available.
+pub const ENOKEY: c_int = 126;
+/// Key has expired.
+pub const EKEYEXPIRED: c_int = 127;
+/// Key has been revoked.
+pub const EKEYREVOKED: c_int = 128;
+/// Key was rejected by service.
+pub const EKEYREJECTED: c_int = 129;
+/// Owner died.
+pub const EOWNERDEAD: c_int = 130;
+/// State not recoverable.
+pub const ENOTRECOVERABLE: c_int = 131;
+/// Operation not possible due to RF-kill.
+pub const ERFKILL: c_int = 132;
+/// Memory page has hardware error.
+pub const EHWPOISON: c_int = 133;
+
+/// Returns a human-readable description string for `errnum` (without trailing NUL).
+pub fn error_message(errnum: c_int) -> Option<&'static [u8]> {
+    let msg: &'static [u8] = match errnum {
+        0 => b"No error information",
+        EPERM => b"Operation not permitted",
+        ENOENT => b"No such file or directory",
+        ESRCH => b"No such process",
+        EINTR => b"Interrupted system call",
+        EIO => b"I/O error",
+        ENXIO => b"No such device or address",
+        E2BIG => b"Argument list too long",
+        ENOEXEC => b"Exec format error",
+        EBADF => b"Bad file descriptor",
+        ECHILD => b"No child process",
+        EAGAIN => b"Resource temporarily unavailable",
+        ENOMEM => b"Out of memory",
+        EACCES => b"Permission denied",
+        EFAULT => b"Bad address",
+        ENOTBLK => b"Block device required",
+        EBUSY => b"Resource busy",
+        EEXIST => b"File exists",
+        EXDEV => b"Cross-device link",
+        ENODEV => b"No such device",
+        ENOTDIR => b"Not a directory",
+        EISDIR => b"Is a directory",
+        EINVAL => b"Invalid argument",
+        ENFILE => b"Too many open files in system",
+        EMFILE => b"No file descriptors available",
+        ENOTTY => b"Not a tty",
+        ETXTBSY => b"Text file busy",
+        EFBIG => b"File too large",
+        ENOSPC => b"No space left on device",
+        ESPIPE => b"Invalid seek",
+        EROFS => b"Read-only file system",
+        EMLINK => b"Too many links",
+        EPIPE => b"Broken pipe",
+        EDOM => b"Domain error",
+        ERANGE => b"Result not representable",
+        EDEADLK => b"Resource deadlock would occur",
+        ENAMETOOLONG => b"Filename too long",
+        ENOLCK => b"No locks available",
+        ENOSYS => b"Function not implemented",
+        ENOTEMPTY => b"Directory not empty",
+        ELOOP => b"Symbolic link loop",
+        ENOMSG => b"No message of desired type",
+        EIDRM => b"Identifier removed",
+        ETIME => b"Timer expired",
+        EPROTO => b"Protocol error",
+        EBADMSG => b"Bad message",
+        EOVERFLOW => b"Value too large for data type",
+        EILSEQ => b"Illegal byte sequence",
+        ENOTSOCK => b"Socket operation on non-socket",
+        EDESTADDRREQ => b"Destination address required",
+        EMSGSIZE => b"Message too large",
+        EPROTOTYPE => b"Protocol wrong type for socket",
+        ENOPROTOOPT => b"Protocol not available",
+        EPROTONOSUPPORT => b"Protocol not supported",
+        EOPNOTSUPP => b"Operation not supported",
+        EAFNOSUPPORT => b"Address family not supported by protocol",
+        EADDRINUSE => b"Address in use",
+        EADDRNOTAVAIL => b"Address not available",
+        ENETDOWN => b"Network is down",
+        ENETUNREACH => b"Network is unreachable",
+        ECONNABORTED => b"Connection aborted",
+        ECONNRESET => b"Connection reset by peer",
+        ENOBUFS => b"No buffer space available",
+        EISCONN => b"Socket is connected",
+        ENOTCONN => b"Socket not connected",
+        ETIMEDOUT => b"Operation timed out",
+        ECONNREFUSED => b"Connection refused",
+        EHOSTUNREACH => b"Host is unreachable",
+        EALREADY => b"Operation already in progress",
+        EINPROGRESS => b"Operation in progress",
+        ESTALE => b"Stale file handle",
+        EDQUOT => b"Quota exceeded",
+        ECANCELED => b"Operation canceled",
+        EOWNERDEAD => b"Previous owner died",
+        ENOTRECOVERABLE => b"State not recoverable",
+        _ => return None,
+    };
+    Some(msg)
+}

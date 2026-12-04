@@ -1,0 +1,12 @@
+[package]
+name = "purelibc-core"
+description = "100% safe (#![forbid(unsafe_code)]) core algorithms, types, math, formatting, and parsing for purelibc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

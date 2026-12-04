@@ -1,0 +1,19 @@
+[package]
+name = "purelibc-arch"
+description = "Isolated architecture-specific assembly, FPU/fenv, setjmp, long-double ABI, and CRT startup for purelibc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+export-symbols = []
+crt = []
+
+[dependencies]
+pure-syscall = { path = "../pure-syscall" }
+purelibc-core = { path = "../purelibc-core" }
+
+[lints]
+workspace = true

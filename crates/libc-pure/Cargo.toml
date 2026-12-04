@@ -1,0 +1,25 @@
+[package]
+name = "libc"
+version = "0.2.180"
+description = "Drop-in pure-Rust replacement for the `libc` crate backed by purelibc (Linux x86_64/aarch64)"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["std"]
+std = []
+align = []
+const-extern-fn = []
+extra_traits = []
+rustc-dep-of-std = []
+use_std = ["std"]
+export-symbols = ["purelibc/export-symbols"]
+crt = ["purelibc/crt"]
+
+[dependencies]
+pure-syscall = { path = "../pure-syscall" }
+purelibc = { path = "../purelibc" }
+
+[lints]
+workspace = true

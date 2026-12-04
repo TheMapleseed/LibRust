@@ -1,4 +1,4 @@
-//! A spin lock for process-wide state (heap, `atexit` table).
+//! A spin lock for process-wide state (heap, `atexit` table, stdio streams).
 //!
 //! Critical sections here are short and never block or re-enter the lock, so a
 //! spin lock fits. Once threads exist, the same lock protects the same data.
@@ -9,7 +9,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Mutual exclusion over a value of type `T`.
-pub(crate) struct SpinLock<T> {
+pub struct SpinLock<T> {
     locked: AtomicBool,
     value: UnsafeCell<T>,
 }
@@ -21,7 +21,7 @@ unsafe impl<T: Send> Sync for SpinLock<T> {}
 
 impl<T> SpinLock<T> {
     /// Creates an unlocked lock around `value`.
-    pub(crate) const fn new(value: T) -> Self {
+    pub const fn new(value: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
             value: UnsafeCell::new(value),
@@ -29,7 +29,7 @@ impl<T> SpinLock<T> {
     }
 
     /// Spins until the lock is acquired and returns a guard that releases it on drop.
-    pub(crate) fn lock(&self) -> SpinGuard<'_, T> {
+    pub fn lock(&self) -> SpinGuard<'_, T> {
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -44,7 +44,7 @@ impl<T> SpinLock<T> {
 }
 
 /// Exclusive access to the value inside a [`SpinLock`].
-pub(crate) struct SpinGuard<'a, T> {
+pub struct SpinGuard<'a, T> {
     lock: &'a SpinLock<T>,
 }
 
