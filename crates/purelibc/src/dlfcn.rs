@@ -10,6 +10,7 @@
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 use core::ffi::{CStr, c_char, c_int, c_void};
+use core::hint;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -91,10 +92,9 @@ const DT_INIT_ARRAYSZ: i64 = 27;
 const DT_GNU_HASH: i64 = 0x6fff_fef5;
 const DT_JMPREL: i64 = 23;
 const DT_PLTRELSZ: i64 = 2;
-const DT_TLSDESC_PLT: i64 = 0x6fff_fef6;
-const DT_TLSDESC_GOT: i64 = 0x6fff_fef7;
 
 const STB_LOCAL: u8 = 0;
+const STB_WEAK: u8 = 2;
 const STT_TLS: u8 = 6;
 
 #[cfg(target_arch = "x86_64")]
@@ -140,6 +140,9 @@ static DL_LOCK: SpinLock<()> = SpinLock::new(());
 static DL_LAST_ERR: SyncCell<*const c_char> = SyncCell::new(null());
 static MODULES: SyncCell<[*mut DlModule; MAX_MODULES]> = SyncCell::new([null_mut(); MAX_MODULES]);
 static MODULE_COUNT: AtomicUsize = AtomicUsize::new(2); // 0 unused, 1 = main, 2+ = dlopen
+/// `0` = uninitialized, `1` = building, `2` = ready. Avoids re-entering `DL_LOCK`
+/// when `ensure_main_module` runs from a load already holding the loader lock.
+static MAIN_MODULE_GATE: AtomicUsize = AtomicUsize::new(0);
 static DTV_GENERATION: AtomicUsize = AtomicUsize::new(1);
 
 #[repr(C)]
@@ -394,6 +397,15 @@ unsafe fn module_tls_block(modid: usize) -> *mut u8 {
     if modref.tls_memsz == 0 {
         return null_mut();
     }
+    // Module 1 is the main executable: alias the arch static TLS block so
+    // initial-exec and GD/TLSDESC see the same storage.
+    if modid == 1 {
+        let block = purelibc_arch::tls::current_static_tls_data();
+        if !block.is_null() {
+            unsafe { *dtv.add(modid) = block as usize };
+            return block;
+        }
+    }
     let align = modref.tls_align.max(1).next_power_of_two();
     let size = align_up(modref.tls_memsz, align);
     let block = memalign(align, size).cast::<u8>();
@@ -530,6 +542,10 @@ core::arch::global_asm!(
     ".globl purelibc_tlsdesc_entry",
     ".type purelibc_tlsdesc_entry,@function",
     "purelibc_tlsdesc_entry:",
+    // Entry: rsp ≡ 8 (mod 16). Align to 16 before movdqa / the C helper call.
+    "push rbp",
+    "mov rbp, rsp",
+    "and rsp, -16",
     "sub rsp, 320",
     "mov [rsp + 0], rdi",
     "mov [rsp + 8], rsi",
@@ -581,7 +597,8 @@ core::arch::global_asm!(
     "movdqa xmm13, [rsp + 272]",
     "movdqa xmm14, [rsp + 288]",
     "movdqa xmm15, [rsp + 304]",
-    "add rsp, 320",
+    "mov rsp, rbp",
+    "pop rbp",
     "ret",
 );
 
@@ -811,19 +828,22 @@ unsafe fn lookup_tls_symbol(m: &DlModule, name: &[u8]) -> Option<(usize, usize)>
     None
 }
 
-unsafe fn resolve_sym_value(m: &DlModule, sym_idx: u32) -> usize {
+/// Resolves a symbol for relocation. Returns `None` when a non-weak undefined
+/// symbol cannot be found (caller should fail the load).
+unsafe fn resolve_sym_value(m: &DlModule, sym_idx: u32) -> Option<usize> {
     if sym_idx == 0 || m.symtab.is_null() {
-        return 0;
+        return Some(0);
     }
     let sym = unsafe { *m.symtab.add(sym_idx as usize) };
+    let bind = sym.st_info >> 4;
     if sym.st_shndx == 0 {
         // Undefined: resolve against already-loaded global modules / self.
         if m.strtab.is_null() {
-            return 0;
+            return if bind == STB_WEAK { Some(0) } else { None };
         }
         let name = unsafe { cstr(m.strtab.add(sym.st_name as usize).cast()) }.unwrap_or(b"");
         if name == b"__tls_get_addr" {
-            return __tls_get_addr as *const () as usize;
+            return Some(__tls_get_addr as *const () as usize);
         }
         // Search globals (including the main executable dynsym).
         ensure_main_module();
@@ -838,15 +858,25 @@ unsafe fn resolve_sym_value(m: &DlModule, sym_idx: u32) -> usize {
                 continue;
             }
             if let Some(addr) = unsafe { lookup_symbol(other, name) } {
-                return addr as usize;
+                return Some(addr as usize);
             }
         }
-        return 0;
+        return if bind == STB_WEAK { Some(0) } else { None };
     }
     if (sym.st_info & 0xf) == STT_TLS {
-        return sym.st_value as usize;
+        return Some(sym.st_value as usize);
     }
-    m.load_bias + sym.st_value as usize
+    Some(m.load_bias + sym.st_value as usize)
+}
+
+fn reloc_target_in_module(m: &DlModule, where_: *mut usize) -> bool {
+    if m.map_base.is_null() || m.map_len < core::mem::size_of::<usize>() {
+        return false;
+    }
+    let addr = where_ as usize;
+    let base = m.map_base as usize;
+    let end = base + m.map_len;
+    addr >= base && addr <= end - core::mem::size_of::<usize>()
 }
 
 /// Resolves a TLS relocation to `(defining_modid, offset_within_module_tls)`.
@@ -896,19 +926,26 @@ unsafe fn apply_rela(m: &mut DlModule, rela: *const Elf64Rela, count: usize) -> 
         let typ = (r.r_info & 0xffff_ffff) as u32;
         let sym_idx = (r.r_info >> 32) as u32;
         let where_ = (m.load_bias + r.r_offset as usize) as *mut usize;
+        if !reloc_target_in_module(m, where_) {
+            return false;
+        }
         match typ {
             x if x == R_RELATIVE => {
                 unsafe { *where_ = m.load_bias.wrapping_add(r.r_addend as usize) };
             }
             #[cfg(target_arch = "x86_64")]
             x if x == R_64 || x == R_GLOB_DAT || x == R_JUMP_SLOT => {
-                let v = unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize);
-                unsafe { *where_ = v };
+                let Some(base) = (unsafe { resolve_sym_value(m, sym_idx) }) else {
+                    return false;
+                };
+                unsafe { *where_ = base.wrapping_add(r.r_addend as usize) };
             }
             #[cfg(target_arch = "aarch64")]
             x if x == R_ABS64 || x == R_GLOB_DAT || x == R_JUMP_SLOT => {
-                let v = unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize);
-                unsafe { *where_ = v };
+                let Some(base) = (unsafe { resolve_sym_value(m, sym_idx) }) else {
+                    return false;
+                };
+                unsafe { *where_ = base.wrapping_add(r.r_addend as usize) };
             }
             #[cfg(target_arch = "x86_64")]
             x if x == R_DTPMOD64 => {
@@ -1060,12 +1097,37 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         let dest = (load_bias + ph.p_vaddr as usize) as *mut u8;
         let fsz = ph.p_filesz as usize;
         let msz = ph.p_memsz as usize;
-        if ph.p_offset as usize + fsz > file_len {
+        let Some(file_end) = (ph.p_offset as usize).checked_add(fsz) else {
             unsafe {
                 munmap(map_base.cast(), map_len);
                 free(file.cast());
             }
-            set_dlerror_locked(Some(c"dlopen: truncated segment"));
+            set_dlerror_locked(Some(c"dlopen: segment offset overflow"));
+            return None;
+        };
+        if file_end > file_len || fsz > msz {
+            unsafe {
+                munmap(map_base.cast(), map_len);
+                free(file.cast());
+            }
+            set_dlerror_locked(Some(c"dlopen: truncated or oversized segment"));
+            return None;
+        }
+        let dest_off = (dest as usize).wrapping_sub(map_base as usize);
+        let Some(dest_end) = dest_off.checked_add(msz) else {
+            unsafe {
+                munmap(map_base.cast(), map_len);
+                free(file.cast());
+            }
+            set_dlerror_locked(Some(c"dlopen: segment outside map"));
+            return None;
+        };
+        if dest_off >= map_len || dest_end > map_len {
+            unsafe {
+                munmap(map_base.cast(), map_len);
+                free(file.cast());
+            }
+            set_dlerror_locked(Some(c"dlopen: segment outside map"));
             return None;
         }
         unsafe {
@@ -1239,8 +1301,6 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
             return None;
         }
     }
-    let _ = (DT_TLSDESC_PLT, DT_TLSDESC_GOT);
-
     // Apply final segment protections; fail closed if any segment cannot be locked down.
     for i in 0..phnum {
         let ph = unsafe { *phdrs.add(i) };
@@ -1268,10 +1328,10 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     }
     DTV_GENERATION.fetch_add(1, Ordering::AcqRel);
     // Allocate TLS for the calling thread eagerly so constructors see initialized TLS.
+    // Constructors themselves run after `DL_LOCK` is released (see `open_candidate`).
     if m.tls_memsz > 0 {
         let _ = unsafe { module_tls_block(modid) };
     }
-    unsafe { run_init(m) };
     unsafe { free(file.cast()) };
     Some(mod_mem)
 }
@@ -1467,8 +1527,25 @@ unsafe fn load_main_symtab_from_exe(m: &mut DlModule) -> bool {
 /// `RTLD_DEFAULT` can resolve exported symbols (e.g. `main`).
 fn ensure_main_module() {
     // SAFETY: MODULES[1] is published once and never freed.
-    let existing = unsafe { (*MODULES.as_ptr())[1] };
-    if !existing.is_null() {
+    if !unsafe { (*MODULES.as_ptr())[1] }.is_null() || MAIN_MODULE_GATE.load(Ordering::Acquire) == 2
+    {
+        return;
+    }
+    loop {
+        match MAIN_MODULE_GATE.compare_exchange_weak(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(2) => return,
+            Err(1) => {
+                while MAIN_MODULE_GATE.load(Ordering::Acquire) == 1 {
+                    hint::spin_loop();
+                }
+                return;
+            }
+            Err(_) => continue,
+        }
+    }
+    if !unsafe { (*MODULES.as_ptr())[1] }.is_null() {
+        MAIN_MODULE_GATE.store(2, Ordering::Release);
         return;
     }
     let phdr_addr = getauxval(AT_PHDR) as usize;
@@ -1477,6 +1554,7 @@ fn ensure_main_module() {
     let (load_bias, name_ptr) = main_load_bias_and_execfn();
     let mod_mem = malloc(core::mem::size_of::<DlModule>()).cast::<DlModule>();
     if mod_mem.is_null() {
+        MAIN_MODULE_GATE.store(0, Ordering::Release);
         return;
     }
     unsafe {
@@ -1534,11 +1612,13 @@ fn ensure_main_module() {
     }
     if !filled {
         unsafe { free(mod_mem.cast()) };
+        MAIN_MODULE_GATE.store(0, Ordering::Release);
         return;
     }
     unsafe {
         (*MODULES.as_ptr())[1] = mod_mem;
     }
+    MAIN_MODULE_GATE.store(2, Ordering::Release);
     DTV_GENERATION.fetch_add(1, Ordering::AcqRel);
     if m.tls_memsz > 0 {
         let _ = unsafe { module_tls_block(1) };
@@ -1547,6 +1627,7 @@ fn ensure_main_module() {
 
 fn search_global_symbol(name: &[u8]) -> Option<*mut c_void> {
     ensure_main_module();
+    let _g = DL_LOCK.lock();
     let count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
     for id in 1..count {
         let p = unsafe { (*MODULES.as_ptr())[id] };
@@ -1572,21 +1653,32 @@ fn open_candidate(path: &[u8], flags: c_int) -> *mut c_void {
     }
     buf[..path.len()].copy_from_slice(path);
     buf[path.len()] = 0;
-    // Hold the loader lock across the entire load so `MODULE_COUNT`, the module
-    // table, and `dlerror` stay consistent under concurrent `dlopen`.
-    let _g = DL_LOCK.lock();
-    if let Some(existing) = find_loaded(path) {
-        unsafe { (*existing).refcount += 1 };
-        if (flags & RTLD_GLOBAL) != 0 {
-            unsafe { (*existing).global = true };
-        }
-        set_dlerror_locked(None);
-        return existing.cast();
-    }
-    let global = (flags & RTLD_GLOBAL) != 0;
-    match unsafe { load_elf(buf.as_ptr().cast(), global) } {
-        Some(m) => {
+    // Hold the loader lock across mapping/reloc/publish so `MODULE_COUNT` and the
+    // module table stay consistent. Release before constructors so `DT_INIT` may
+    // safely call `dlsym`/`dlopen`/`dlerror` without self-deadlocking.
+    let loaded = {
+        let _g = DL_LOCK.lock();
+        if let Some(existing) = find_loaded(path) {
+            unsafe { (*existing).refcount += 1 };
+            if (flags & RTLD_GLOBAL) != 0 {
+                unsafe { (*existing).global = true };
+            }
             set_dlerror_locked(None);
+            return existing.cast();
+        }
+        let global = (flags & RTLD_GLOBAL) != 0;
+        match unsafe { load_elf(buf.as_ptr().cast(), global) } {
+            Some(m) => {
+                set_dlerror_locked(None);
+                Some(m)
+            }
+            None => None,
+        }
+    };
+    match loaded {
+        Some(m) => {
+            // SAFETY: module is published; constructors must not hold `DL_LOCK`.
+            unsafe { run_init(&*m) };
             m.cast()
         }
         None => null_mut(),
@@ -1737,14 +1829,68 @@ pub unsafe extern "C" fn dladdr(addr: *const c_void, info: *mut Dl_info) -> c_in
     if addr.is_null() || info.is_null() {
         return 0;
     }
-    let (load_bias, name_ptr) = main_load_bias_and_execfn();
+    ensure_main_module();
+    let addr_u = addr as usize;
+    let _g = DL_LOCK.lock();
+    let count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
+    let mut best: Option<&DlModule> = None;
+    for id in 1..count {
+        let p = unsafe { (*MODULES.as_ptr())[id] };
+        if p.is_null() {
+            continue;
+        }
+        let m = unsafe { &*p };
+        if m.map_base.is_null() || m.map_len == 0 {
+            // Main executable: accept any address for a best-effort main match later.
+            if id == 1 {
+                best = Some(m);
+            }
+            continue;
+        }
+        let base = m.map_base as usize;
+        if addr_u >= base && addr_u < base + m.map_len {
+            best = Some(m);
+            break;
+        }
+    }
+    let Some(m) = best else {
+        return 0;
+    };
+    let mut sname: *const c_char = null();
+    let mut saddr: *mut c_void = null_mut();
+    if !m.symtab.is_null() && !m.strtab.is_null() {
+        let limit = if m.symcount == 0 { 4096 } else { m.symcount };
+        let mut nearest = 0usize;
+        for i in 0..limit {
+            let sym = unsafe { *m.symtab.add(i) };
+            if sym.st_name == 0 || sym.st_shndx == 0 || (sym.st_info & 0xf) == STT_TLS {
+                continue;
+            }
+            let sym_addr = m.load_bias.wrapping_add(sym.st_value as usize);
+            if sym_addr <= addr_u && sym_addr >= nearest {
+                nearest = sym_addr;
+                sname = unsafe { m.strtab.add(sym.st_name as usize) }.cast();
+                saddr = sym_addr as *mut c_void;
+            }
+        }
+    }
+    let fname = if m.path[0] != 0 {
+        path_cstr(m)
+    } else {
+        main_load_bias_and_execfn().1
+    };
+    let fbase = if m.map_base.is_null() {
+        m.load_bias as *mut c_void
+    } else {
+        m.map_base.cast()
+    };
     // SAFETY: `info` is non-null and writable per caller contract.
     unsafe {
         *info = Dl_info {
-            dli_fname: name_ptr,
-            dli_fbase: load_bias as *mut c_void,
-            dli_sname: null(),
-            dli_saddr: null_mut(),
+            dli_fname: fname,
+            dli_fbase: fbase,
+            dli_sname: sname,
+            dli_saddr: saddr,
         };
     }
     1

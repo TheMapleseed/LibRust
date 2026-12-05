@@ -155,6 +155,15 @@ pub unsafe extern "C" fn mremap(
     flags: c_int,
     new_address: *mut c_void,
 ) -> *mut c_void {
+    // Growth must honor the same soft `RLIMIT_DATA` / Rosetta gates as `mmap`.
+    if new_size > old_size {
+        purelibc_alloc::prepare_anon_mmap_growth();
+        let extra = new_size - old_size;
+        if !purelibc_core::mman::anon_mmap_try_reserve(extra) {
+            set_errno(ENOMEM);
+            return MAP_FAILED;
+        }
+    }
     let dest = if (flags & MREMAP_FIXED) != 0 {
         new_address as usize
     } else {
@@ -175,6 +184,9 @@ pub unsafe extern "C" fn mremap(
     match decode(raw) {
         Ok(address) => address as *mut c_void,
         Err(error) => {
+            if new_size > old_size {
+                purelibc_core::mman::anon_mmap_release(new_size - old_size);
+            }
             set_errno(error.0);
             MAP_FAILED
         }
@@ -334,16 +346,19 @@ pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: mode_
         return fd;
     }
     let err = crate::errno::get_errno();
+    // Fallback lives in world-writable `/tmp`; require `O_EXCL` with `O_CREAT` so
+    // an existing predictable name cannot be opened for cross-user confusion.
     if (err == ENOENT || err == EACCES) && (oflag & O_CREAT) != 0 {
         let mut fallback = [0u8; 320];
         if format_shm_path(name, b"/tmp/.purelibc_shm_", &mut fallback).is_ok() {
+            let fb_flags = open_flags | crate::fcntl::O_EXCL;
             // SAFETY: `fallback` is NUL-terminated; `shm_open` must not act as a cancellation point.
             let ffd = crate::ret_c_int(unsafe {
                 syscall4(
                     nr::OPENAT,
                     AT_FDCWD as isize as usize,
                     fallback.as_ptr() as usize,
-                    open_flags as isize as usize,
+                    fb_flags as isize as usize,
                     mode as usize,
                 )
             });

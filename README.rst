@@ -350,17 +350,19 @@ Contributing / development loop
 Known gaps
 ==========
 
-Security and loader hardening reviews have identified follow-ups (concurrent
-``dlopen`` locking, TLSDESC register preservation on x86_64, unified
-``RLIMIT_DATA`` flags, main-module DTV wiring, etc.). Treat production use as
-**Linux static libc with an active hardening backlog**, not as a finished
-auditor-certified glibc substitute.
+- No dynamic ``libc.so`` / ELF interpreter as the primary product.
+- In-process ``dlopen`` is a static-image loader (no full unload;
+  ``RTLD_NEXT`` unsupported).
+- Rosetta / VirtualApple soft ``PROT_NONE`` / ``RLIMIT_DATA`` paths are
+  host-specific workarounds, not general Linux semantics.
+- Treat production use as a **Linux static libc under active review**, not as
+  an auditor-certified glibc substitute.
 
 License
 =======
 
-No ``LICENSE`` file is present in-tree yet. Confirm licensing with the
-maintainers before redistributing binaries or embedding LibRust in a product.
+LibRust is free software licensed under the **GNU General Public License
+version 3 or later** (``GPL-3.0-or-later``). See ``LICENSE`` for the full text.
 
 Links
 =====

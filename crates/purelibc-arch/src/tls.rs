@@ -182,6 +182,66 @@ pub fn main_tls_info() -> (usize, *mut c_void) {
     }
 }
 
+/// Returns this thread's static TLS image base for ELF module id 1, or null if
+/// the process has no `PT_TLS` / TP is unset.
+///
+/// Used by the dynamic loader so `__tls_get_addr` / TLSDESC for the main
+/// executable alias the same block as compiler-generated initial-exec accesses.
+#[must_use]
+pub fn current_static_tls_data() -> *mut u8 {
+    let memsz = TLS_MEMSZ.load(Ordering::Acquire);
+    if memsz == 0 {
+        return null_mut();
+    }
+    let tp = current_thread_pointer();
+    if tp == 0 {
+        return null_mut();
+    }
+    let raw_align = TLS_ALIGN.load(Ordering::Acquire).max(1);
+    let misalign = TLS_MISALIGN.load(Ordering::Acquire);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let gap = align_up(16, raw_align) + misalign;
+        (tp + gap) as *mut u8
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let tls_below_tp = align_up(memsz + misalign, raw_align);
+        (tp - tls_below_tp + misalign) as *mut u8
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = (tp, raw_align, misalign);
+        null_mut()
+    }
+}
+
+#[inline]
+fn current_thread_pointer() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let tp: usize;
+        // SAFETY: reads `%fs:0` (self pointer) installed for this thread's TCB.
+        unsafe {
+            core::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, preserves_flags));
+        }
+        tp
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let tp: usize;
+        // SAFETY: reads `tpidr_el0` installed for this thread's TCB.
+        unsafe {
+            core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nostack, preserves_flags));
+        }
+        tp
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        0
+    }
+}
+
 /// Discovers `PT_TLS` from the auxiliary vector, records `stack_guard`, and installs
 /// the initial thread's TLS + architecture thread pointer (`tpidr_el0` / `%fs`).
 ///

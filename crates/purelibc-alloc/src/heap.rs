@@ -129,12 +129,33 @@ fn class_for(size: usize) -> Option<u32> {
 /// Ensures the Rosetta soft-budget policy has been decided for this process.
 static ANON_BUDGET_POLICY_READY: AtomicBool = AtomicBool::new(false);
 
+/// After the first kernel `RLIMIT_DATA` probe (or a `notify_rlimit_data` call),
+/// skip further `PRLIMIT64` syscalls on the hot anonymous-growth path.
+static RLIMIT_DATA_SYNCED: AtomicBool = AtomicBool::new(false);
+
+/// Last observed `RLIMIT_DATA` hard limit (for soft-view `getrlimit`).
+static RLIMIT_DATA_MAX: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
 /// Records the soft `RLIMIT_DATA` value after a successful `setrlimit`/`prlimit`.
 ///
-/// Single source of truth lives in [`purelibc_core::mman`] so the allocator,
-/// `mmap` wrapper, and TLS paths cannot drift.
+/// Single source of truth for the exhausted flag lives in [`purelibc_core::mman`]
+/// so the allocator, `mmap` wrapper, and TLS paths cannot drift.
 pub fn notify_rlimit_data(cur: u64) {
     purelibc_core::mman::set_data_limit_exhausted(cur == 0);
+    RLIMIT_DATA_SYNCED.store(true, Ordering::Release);
+}
+
+/// Records both soft and hard `RLIMIT_DATA` after a successful `prlimit`.
+pub fn notify_rlimit_data_pair(cur: u64, max: u64) {
+    RLIMIT_DATA_MAX.store(max, Ordering::Release);
+    notify_rlimit_data(cur);
+}
+
+/// Soft-view hard limit for `getrlimit(RLIMIT_DATA)` when the soft-zero flag is set.
+#[must_use]
+pub fn cached_rlimit_data_max() -> u64 {
+    RLIMIT_DATA_MAX.load(Ordering::Acquire)
 }
 
 /// Enables the soft anonymous `PROT_NONE` budget on Rosetta / VirtualApple only.
@@ -153,10 +174,10 @@ pub fn ensure_anon_mmap_budget_policy() {
 }
 
 /// Prepares anonymous growth paths (heap / TLS / `mmap`) with soft-budget policy
-/// and a kernel `RLIMIT_DATA` sync when the soft-zero flag is not already set.
+/// and a one-time kernel `RLIMIT_DATA` sync (refreshed via [`notify_rlimit_data`]).
 pub fn prepare_anon_mmap_growth() {
     ensure_anon_mmap_budget_policy();
-    if purelibc_core::mman::data_limit_exhausted() {
+    if purelibc_core::mman::data_limit_exhausted() || RLIMIT_DATA_SYNCED.load(Ordering::Acquire) {
         return;
     }
     // `RLIMIT_DATA == 2` on Linux.
@@ -164,8 +185,10 @@ pub fn prepare_anon_mmap_growth() {
     let mut old = [0u64; 2];
     // SAFETY: null new-limit; `old` is a writable `rlimit` pair.
     let raw = unsafe { syscall4(nr::PRLIMIT64, 0, RLIMIT_DATA, 0, old.as_mut_ptr() as usize) };
-    if decode(raw).is_ok() && old[0] == 0 {
-        notify_rlimit_data(0);
+    if decode(raw).is_ok() {
+        notify_rlimit_data_pair(old[0], old[1]);
+    } else {
+        RLIMIT_DATA_SYNCED.store(true, Ordering::Release);
     }
 }
 

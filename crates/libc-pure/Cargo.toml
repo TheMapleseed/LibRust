@@ -5,6 +5,7 @@ description = "Drop-in pure-Rust replacement for the `libc` crate backed by pure
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [features]
 default = ["std"]

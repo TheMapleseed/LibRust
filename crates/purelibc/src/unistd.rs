@@ -1325,13 +1325,18 @@ pub unsafe extern "C" fn execvpe(
         return unsafe { execve(file, argv, envp) };
     }
 
-    // SAFETY: literal is NUL-terminated.
-    let path_ptr = unsafe { crate::stdlib::getenv(c"PATH".as_ptr()) };
-    let path_bytes = if path_ptr.is_null() {
-        b"/bin:/usr/bin".as_slice()
+    // Ignore attacker-controlled `PATH` under secure execution (setuid/AT_SECURE).
+    let path_bytes: &[u8] = if crate::sys::auxv::getauxval(crate::sys::auxv::AT_SECURE) != 0 {
+        b"/bin:/usr/bin"
     } else {
-        // SAFETY: `getenv` returns a NUL-terminated value.
-        unsafe { CStr::from_ptr(path_ptr) }.to_bytes()
+        // SAFETY: literal is NUL-terminated.
+        let path_ptr = unsafe { crate::stdlib::getenv(c"PATH".as_ptr()) };
+        if path_ptr.is_null() {
+            b"/bin:/usr/bin"
+        } else {
+            // SAFETY: `getenv` returns a NUL-terminated value.
+            unsafe { CStr::from_ptr(path_ptr) }.to_bytes()
+        }
     };
 
     let mut buf = [0u8; 4096];

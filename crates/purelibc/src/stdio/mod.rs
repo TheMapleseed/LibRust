@@ -2237,8 +2237,13 @@ pub unsafe extern "C" fn tmpnam(s: *mut c_char) -> *mut c_char {
 /// `dir` and `pfx`, if non-null, must point to NUL-terminated C strings.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn tempnam(dir: *const c_char, pfx: *const c_char) -> *mut c_char {
-    // SAFETY: static `"TMPDIR"` literal.
-    let env_dir = unsafe { crate::stdlib::getenv(c"TMPDIR".as_ptr()) };
+    // Ignore attacker-controlled `TMPDIR` under secure execution (setuid/AT_SECURE).
+    let env_dir = if crate::sys::auxv::getauxval(crate::sys::auxv::AT_SECURE) != 0 {
+        core::ptr::null()
+    } else {
+        // SAFETY: static `"TMPDIR"` literal.
+        unsafe { crate::stdlib::getenv(c"TMPDIR".as_ptr()) }
+    };
     // SAFETY: `env_dir` and `dir` are null or NUL-terminated per contract.
     let chosen_dir = if let Some(ed) = unsafe { cstr(env_dir) }
         && !ed.is_empty()

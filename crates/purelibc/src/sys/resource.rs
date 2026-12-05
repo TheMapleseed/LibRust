@@ -87,7 +87,7 @@ pub unsafe extern "C" fn prlimit(
                     (*old_limit).rlim_max = RLIM_INFINITY;
                 }
             }
-            purelibc_alloc::notify_rlimit_data(0);
+            purelibc_alloc::notify_rlimit_data_pair(0, RLIM_INFINITY);
             return 0;
         }
     }
@@ -105,10 +105,10 @@ pub unsafe extern "C" fn prlimit(
     let rc = crate::ret_c_int(raw);
     if rc == 0 && !new_limit.is_null() && resource == RLIMIT_DATA {
         // SAFETY: `new_limit` is non-null and was accepted by the kernel.
-        let cur = unsafe { (*new_limit).rlim_cur };
-        // Notify the allocator in-process (same static) so OOM probes that zero
-        // `RLIMIT_DATA` fail soft before Rosetta traps on anonymous mmap.
-        purelibc_alloc::notify_rlimit_data(cur);
+        let lim = unsafe { &*new_limit };
+        // Notify the allocator in-process so OOM probes that zero `RLIMIT_DATA`
+        // fail soft before Rosetta traps on anonymous mmap.
+        purelibc_alloc::notify_rlimit_data_pair(lim.rlim_cur, lim.rlim_max);
     }
     rc
 }
@@ -129,7 +129,7 @@ pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut rlimit) -> c_int 
         // SAFETY: `rlim` is non-null and writable per caller's contract.
         unsafe {
             (*rlim).rlim_cur = 0;
-            (*rlim).rlim_max = RLIM_INFINITY;
+            (*rlim).rlim_max = purelibc_alloc::cached_rlimit_data_max();
         }
         return 0;
     }

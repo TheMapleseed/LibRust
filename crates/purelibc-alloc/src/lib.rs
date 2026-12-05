@@ -13,9 +13,10 @@ pub mod heap;
 pub mod sync;
 
 pub use heap::{
-    Malloc, aligned_alloc, calloc, ensure_anon_mmap_budget_policy, free, malloc, memalign,
-    notify_rlimit_data, posix_memalign, prepare_anon_mmap_growth, purelibc_aligned_alloc,
-    purelibc_calloc, purelibc_free, purelibc_malloc, purelibc_memalign, purelibc_posix_memalign,
-    purelibc_realloc, purelibc_reallocarray, realloc, reallocarray,
+    Malloc, aligned_alloc, cached_rlimit_data_max, calloc, ensure_anon_mmap_budget_policy, free,
+    malloc, memalign, notify_rlimit_data, notify_rlimit_data_pair, posix_memalign,
+    prepare_anon_mmap_growth, purelibc_aligned_alloc, purelibc_calloc, purelibc_free,
+    purelibc_malloc, purelibc_memalign, purelibc_posix_memalign, purelibc_realloc,
+    purelibc_reallocarray, realloc, reallocarray,
 };
 pub use sync::{SpinGuard, SpinLock};
