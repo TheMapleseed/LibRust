@@ -3,7 +3,7 @@
 
 use core::ffi::{VaList, c_char, c_int, c_long, c_longlong, c_short};
 
-use purelibc_core::scanf::{ScanLen, ScanOut, ScanSource, scanf_core};
+use purelibc_core::scanf::{ScanLen, ScanOut, ScanSource, scanf_core, scanf_core_limited};
 
 use crate::ffi::cstr;
 use crate::stdio::{EOF, FILE, fgetc_unlocked_inner, stdin};
@@ -202,6 +202,26 @@ unsafe fn run_scanf(src: &mut dyn ScanSource, format: *const c_char, ap: VaList<
     scanf_core(src, fmt, &mut out).unwrap_or(EOF)
 }
 
+unsafe fn run_scanf_limited(
+    src: &mut dyn ScanSource,
+    format: *const c_char,
+    ap: VaList<'_>,
+    default_str_width: usize,
+) -> c_int {
+    // SAFETY: `format` is null or NUL-terminated per caller's contract.
+    let Some(fmt) = (unsafe { cstr(format) }) else {
+        return EOF;
+    };
+    let mut out = VaScanOut {
+        ap,
+        cur_buf: core::ptr::null_mut(),
+    };
+    scanf_core_limited(src, fmt, &mut out, default_str_width).unwrap_or(EOF)
+}
+
+/// Fortify default: cap unbounded `%s`/`%[` at 4095 bytes (+NUL room).
+const FORTIFY_SCANF_STR_MAX: usize = 4095;
+
 /// Reads formatted input from string `s` (`vsscanf`).
 ///
 /// # Safety
@@ -297,6 +317,119 @@ pub unsafe extern "C" fn vscanf(format: *const c_char, ap: VaList<'_>) -> c_int 
 pub unsafe extern "C" fn scanf(format: *const c_char, ap: ...) -> c_int {
     // SAFETY: `stdin` is static live stream.
     unsafe { vfscanf(stdin, format, ap) }
+}
+
+/// Fortify-aware `sscanf` (`__sscanf_chk`): bounds the source to `slen` and caps
+/// unbounded `%s`/`%[` conversions (glibc FORTIFY-style).
+///
+/// # Safety
+///
+/// `s` must be readable for `slen` bytes (or NUL-terminated within that); `format` NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __sscanf_chk(
+    s: *const c_char,
+    slen: crate::types::size_t,
+    format: *const c_char,
+    ap: ...
+) -> c_int {
+    if s.is_null() || format.is_null() || slen == 0 {
+        return EOF;
+    }
+    // SAFETY: read at most `slen` bytes from `s`.
+    let bytes = unsafe {
+        let mut n = 0usize;
+        while n < slen && *s.add(n) != 0 {
+            n += 1;
+        }
+        core::slice::from_raw_parts(s.cast::<u8>(), n)
+    };
+    let mut src = StrScan { bytes, pos: 0 };
+    let width = FORTIFY_SCANF_STR_MAX.min(slen.saturating_sub(1).max(1));
+    // SAFETY: `format` NUL-terminated; `ap` destinations must be writable.
+    unsafe { run_scanf_limited(&mut src, format, ap, width) }
+}
+
+/// Fortify-aware `scanf` (`__scanf_chk`).
+///
+/// # Safety
+///
+/// Same as [`scanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __scanf_chk(flag: c_int, format: *const c_char, ap: ...) -> c_int {
+    let width = if flag >= 1 {
+        FORTIFY_SCANF_STR_MAX
+    } else {
+        usize::MAX
+    };
+    // SAFETY: `stdin` is the live standard input stream.
+    let stdin_ptr = unsafe { stdin };
+    if stdin_ptr.is_null() || format.is_null() {
+        return EOF;
+    }
+    // SAFETY: `stdin_ptr` is non-null; `format`/`ap` contracts match `scanf`.
+    unsafe {
+        (*stdin_ptr).lock();
+        (*stdin_ptr).ensure_byte_orient();
+        let mut src = FileScan {
+            file: &mut *stdin_ptr,
+            count: 0,
+            lookahead: None,
+        };
+        let rc = run_scanf_limited(&mut src, format, ap, width);
+        if let Some(b) = src.lookahead {
+            let f = &mut *stdin_ptr;
+            if usize::from(f.unget_len) < 8 {
+                f.unget[usize::from(f.unget_len)] = b;
+                f.unget_len += 1;
+                f.last_op = 1;
+            }
+        }
+        (*stdin_ptr).unlock();
+        rc
+    }
+}
+
+/// Fortify-aware `fscanf` (`__fscanf_chk`).
+///
+/// # Safety
+///
+/// Same as [`fscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __fscanf_chk(
+    stream: *mut FILE,
+    flag: c_int,
+    format: *const c_char,
+    ap: ...
+) -> c_int {
+    let width = if flag >= 1 {
+        FORTIFY_SCANF_STR_MAX
+    } else {
+        usize::MAX
+    };
+    if stream.is_null() || format.is_null() {
+        return EOF;
+    }
+    // SAFETY: `stream` is a valid open `FILE`.
+    unsafe {
+        (*stream).lock();
+        (*stream).ensure_byte_orient();
+        let mut src = FileScan {
+            file: &mut *stream,
+            count: 0,
+            lookahead: None,
+        };
+        let rc = run_scanf_limited(&mut src, format, ap, width);
+        if let Some(b) = src.lookahead {
+            let f = &mut *stream;
+            if usize::from(f.unget_len) < 8 {
+                f.unget[usize::from(f.unget_len)] = b;
+                f.unget_len += 1;
+                f.last_op = 1;
+            }
+        }
+        (*stream).unlock();
+        rc
+    }
 }
 
 #[cfg(test)]

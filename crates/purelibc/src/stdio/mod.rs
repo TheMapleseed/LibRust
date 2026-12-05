@@ -273,6 +273,25 @@ impl StreamRegistry {
 
 static STREAMS: SpinLock<StreamRegistry> = SpinLock::new(StreamRegistry::new());
 
+/// Acquires stdio process-wide locks for `fork` lock bundling.
+pub(crate) fn lock_for_fork() {
+    STREAMS.lock_raw();
+    POPEN_PROCS.lock_raw();
+}
+
+/// Releases stdio locks acquired by [`lock_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold both locks via [`lock_for_fork`].
+pub(crate) unsafe fn unlock_for_fork() {
+    // SAFETY: caller holds locks acquired by `lock_for_fork` (reverse order).
+    unsafe {
+        POPEN_PROCS.unlock_raw();
+        STREAMS.unlock_raw();
+    }
+}
+
 /// Flushes all open writable streams. Called by `fflush(NULL)` and `exit`.
 pub(crate) fn flush_all_streams() -> c_int {
     let mut rc = 0;
@@ -1347,6 +1366,10 @@ pub unsafe extern "C" fn fgets_unlocked(
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn gets(s: *mut c_char) -> *mut c_char {
     if s.is_null() {
+        return null_mut();
+    }
+    // Refuse the unbounded-write API under secure execution.
+    if crate::secure::is_secure_execution() {
         return null_mut();
     }
     // SAFETY: `stdin` is live static stream; `s` is valid per caller's contract.
@@ -2438,6 +2461,9 @@ pub unsafe extern "C" fn popen(command: *const c_char, type_mode: *const c_char)
     if unsafe { crate::unistd::pipe2(fds.as_mut_ptr(), crate::fcntl::O_CLOEXEC) } < 0 {
         return null_mut();
     }
+
+    // POSIX: flush stdio before fork so the child does not duplicate pending output.
+    let _ = flush_all_streams();
 
     let pid = crate::unistd::fork();
     if pid < 0 {

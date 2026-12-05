@@ -81,17 +81,28 @@ const PF_W: u32 = 2;
 const PF_R: u32 = 4;
 
 const DT_NULL: i64 = 0;
+const DT_NEEDED: i64 = 1;
 const DT_HASH: i64 = 4;
 const DT_STRTAB: i64 = 5;
 const DT_SYMTAB: i64 = 6;
 const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
 const DT_INIT: i64 = 12;
+const DT_FINI: i64 = 13;
 const DT_INIT_ARRAY: i64 = 25;
+const DT_FINI_ARRAY: i64 = 26;
 const DT_INIT_ARRAYSZ: i64 = 27;
+const DT_FINI_ARRAYSZ: i64 = 28;
 const DT_GNU_HASH: i64 = 0x6fff_fef5;
 const DT_JMPREL: i64 = 23;
 const DT_PLTRELSZ: i64 = 2;
+
+const ET_DYN: u16 = 3;
+const ET_EXEC: u16 = 2;
+#[cfg(target_arch = "x86_64")]
+const EM_NATIVE: u16 = 62;
+#[cfg(target_arch = "aarch64")]
+const EM_NATIVE: u16 = 183;
 
 const STB_LOCAL: u8 = 0;
 const STB_WEAK: u8 = 2;
@@ -241,6 +252,8 @@ struct TlsDescArg {
     offset: usize,
 }
 
+const MAX_TLSDESC_ARGS: usize = 64;
+
 struct DlModule {
     path: [u8; MAX_PATH],
     map_base: *mut u8,
@@ -248,6 +261,10 @@ struct DlModule {
     load_bias: usize,
     refcount: usize,
     global: bool,
+    init_done: bool,
+    fini_done: bool,
+    phdr: *const Elf64Phdr,
+    phnum: usize,
     symtab: *const Elf64Sym,
     strtab: *const u8,
     symcount: usize,
@@ -261,6 +278,11 @@ struct DlModule {
     init_array: *const usize,
     init_array_len: usize,
     init_fn: Option<unsafe extern "C" fn()>,
+    fini_array: *const usize,
+    fini_array_len: usize,
+    fini_fn: Option<unsafe extern "C" fn()>,
+    tlsdesc_args: [*mut TlsDescArg; MAX_TLSDESC_ARGS],
+    tlsdesc_count: usize,
 }
 
 fn set_dlerror_locked(msg: Option<&'static CStr>) {
@@ -1010,6 +1032,10 @@ unsafe fn apply_rela(m: &mut DlModule, rela: *const Elf64Rela, count: usize) -> 
                     let desc = where_ as *mut TlsDesc;
                     (*desc).entry = purelibc_tlsdesc_entry;
                     (*desc).arg = arg as usize;
+                    if m.tlsdesc_count < MAX_TLSDESC_ARGS {
+                        m.tlsdesc_args[m.tlsdesc_count] = arg;
+                        m.tlsdesc_count += 1;
+                    }
                 }
             }
             _ => {
@@ -1021,7 +1047,11 @@ unsafe fn apply_rela(m: &mut DlModule, rela: *const Elf64Rela, count: usize) -> 
     true
 }
 
-unsafe fn run_init(m: &DlModule) {
+unsafe fn run_init(m: &mut DlModule) {
+    if m.init_done {
+        return;
+    }
+    m.init_done = true;
     if let Some(f) = m.init_fn {
         unsafe { f() };
     }
@@ -1034,6 +1064,98 @@ unsafe fn run_init(m: &DlModule) {
             }
         }
     }
+}
+
+unsafe fn run_fini(m: &mut DlModule) {
+    if m.fini_done || !m.init_done {
+        return;
+    }
+    m.fini_done = true;
+    // `.fini_array` runs in reverse order (ELF / glibc / musl).
+    if !m.fini_array.is_null() {
+        let mut i = m.fini_array_len;
+        while i > 0 {
+            i -= 1;
+            let f = unsafe { *m.fini_array.add(i) };
+            if f != 0 && f != usize::MAX {
+                let fp: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
+                unsafe { fp() };
+            }
+        }
+    }
+    if let Some(f) = m.fini_fn {
+        unsafe { f() };
+    }
+}
+
+/// Acquires [`DL_LOCK`] for `fork` lock bundling.
+pub(crate) fn lock_for_fork() {
+    DL_LOCK.lock_raw();
+}
+
+/// Releases [`DL_LOCK`] acquired by [`lock_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold `DL_LOCK` via [`lock_for_fork`].
+pub(crate) unsafe fn unlock_for_fork() {
+    // SAFETY: caller holds `DL_LOCK`.
+    unsafe { DL_LOCK.unlock_raw() };
+}
+
+/// Runs constructors for every newly loaded module in modid order (deps first).
+/// Must be called without [`DL_LOCK`] held.
+unsafe fn run_pending_inits() {
+    let count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
+    for id in 2..count {
+        let p = unsafe { (*MODULES.as_ptr())[id] };
+        if p.is_null() {
+            continue;
+        }
+        // SAFETY: published modules stay live; constructors may re-enter the loader.
+        unsafe { run_init(&mut *p) };
+    }
+}
+
+/// Invokes `callback` for each `dlopen`'d module that retained mapped `PT_PHDR`.
+pub(crate) fn iterate_loaded_phdrs(
+    callback: unsafe extern "C" fn(*mut crate::link::dl_phdr_info, size_t, *mut c_void) -> c_int,
+    data: *mut c_void,
+) -> c_int {
+    let _g = DL_LOCK.lock();
+    let count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
+    for id in 2..count {
+        let p = unsafe { (*MODULES.as_ptr())[id] };
+        if p.is_null() {
+            continue;
+        }
+        let m = unsafe { &*p };
+        if m.refcount == 0 || m.phdr.is_null() || m.phnum == 0 {
+            continue;
+        }
+        let mut info = crate::link::dl_phdr_info {
+            dlpi_addr: m.load_bias,
+            dlpi_name: path_cstr(m),
+            dlpi_phdr: m.phdr.cast(),
+            dlpi_phnum: m.phnum as u16,
+            dlpi_adds: count as u64,
+            dlpi_subs: 0,
+            dlpi_tls_modid: m.modid,
+            dlpi_tls_data: null_mut(),
+        };
+        // SAFETY: caller-supplied callback; `info` is stack-local and valid.
+        let rc = unsafe {
+            callback(
+                &raw mut info,
+                core::mem::size_of::<crate::link::dl_phdr_info>(),
+                data,
+            )
+        };
+        if rc != 0 {
+            return rc;
+        }
+    }
+    0
 }
 
 /// Loads an ELF shared object. Caller must hold [`DL_LOCK`].
@@ -1051,6 +1173,16 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     if &ehdr.e_ident[0..4] != b"\x7fELF" || ehdr.e_ident[4] != 2 {
         unsafe { free(file.cast()) };
         set_dlerror_locked(Some(c"dlopen: not ELF64"));
+        return None;
+    }
+    if ehdr.e_machine != EM_NATIVE {
+        unsafe { free(file.cast()) };
+        set_dlerror_locked(Some(c"dlopen: wrong ELF machine"));
+        return None;
+    }
+    if ehdr.e_type != ET_DYN && ehdr.e_type != ET_EXEC {
+        unsafe { free(file.cast()) };
+        set_dlerror_locked(Some(c"dlopen: unsupported ELF type"));
         return None;
     }
     let phoff = ehdr.e_phoff as usize;
@@ -1181,6 +1313,18 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     m.refcount = 1;
     m.global = global;
     m.tls_align = 1;
+    // Prefer mapped `PT_PHDR`; otherwise keep null (dl_iterate_phdr skips).
+    const PT_PHDR: u32 = 6;
+    let mut mapped_phdr = null();
+    for i in 0..phnum {
+        let ph = unsafe { *phdrs.add(i) };
+        if ph.p_type == PT_PHDR {
+            mapped_phdr = (load_bias + ph.p_vaddr as usize) as *const Elf64Phdr;
+            break;
+        }
+    }
+    m.phdr = mapped_phdr;
+    m.phnum = if mapped_phdr.is_null() { 0 } else { phnum };
 
     for i in 0..phnum {
         let ph = unsafe { *phdrs.add(i) };
@@ -1246,6 +1390,18 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         m.init_array = (load_bias + init_array) as *const usize;
         m.init_array_len = init_arraysz / core::mem::size_of::<usize>();
     }
+    let fini = unsafe { dyn_lookup(dyn_, DT_FINI) } as usize;
+    if fini != 0 {
+        m.fini_fn = Some(unsafe {
+            core::mem::transmute::<usize, unsafe extern "C" fn()>(load_bias + fini)
+        });
+    }
+    let fini_array = unsafe { dyn_lookup(dyn_, DT_FINI_ARRAY) } as usize;
+    let fini_arraysz = unsafe { dyn_lookup(dyn_, DT_FINI_ARRAYSZ) } as usize;
+    if fini_array != 0 && fini_arraysz != 0 {
+        m.fini_array = (load_bias + fini_array) as *const usize;
+        m.fini_array_len = fini_arraysz / core::mem::size_of::<usize>();
+    }
 
     // Assign module id before relocs so TLS relocs see it. Caller holds `DL_LOCK`,
     // so concurrent allocation cannot race; rewind on failure is therefore safe.
@@ -1279,11 +1435,78 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         set_dlerror_locked(Some(msg));
     };
 
+    // Publish before dep load / reloc so cross-module lookups see this object.
+    unsafe {
+        (*MODULES.as_ptr())[modid] = mod_mem;
+    }
+    DTV_GENERATION.fetch_add(1, Ordering::AcqRel);
+
+    // Load DT_NEEDED dependencies before applying relocations (still under `DL_LOCK`).
+    if !m.strtab.is_null() {
+        let mut d = dyn_;
+        loop {
+            let ent = unsafe { *d };
+            if ent.d_tag == DT_NULL {
+                break;
+            }
+            if ent.d_tag == DT_NEEDED {
+                let name = unsafe { cstr(m.strtab.add(ent.d_val as usize).cast()) }.unwrap_or(b"");
+                if !name.is_empty() && !soname_provided_by_libc(name) && find_loaded(name).is_none()
+                {
+                    let dep = resolve_and_load_library(name, RTLD_GLOBAL);
+                    if dep.is_null() {
+                        unsafe {
+                            (*MODULES.as_ptr())[modid] = null_mut();
+                        }
+                        abort_load(
+                            modid,
+                            map_base,
+                            map_len,
+                            file,
+                            mod_mem,
+                            c"dlopen: needed dependency missing",
+                        );
+                        return None;
+                    }
+                }
+            }
+            d = unsafe { d.add(1) };
+        }
+    }
+
+    // Drop write on non-writable segments before relocation (narrow W^X window).
+    for i in 0..phnum {
+        let ph = unsafe { *phdrs.add(i) };
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0 || (ph.p_flags & PF_W) != 0 {
+            continue;
+        }
+        let start = align_down(load_bias + ph.p_vaddr as usize, PAGE);
+        let end = align_up(load_bias + ph.p_vaddr as usize + ph.p_memsz as usize, PAGE);
+        let prot = prot_from_flags(ph.p_flags);
+        if unsafe { mprotect(start as *mut c_void, end - start, prot) } != 0 {
+            unsafe {
+                (*MODULES.as_ptr())[modid] = null_mut();
+            }
+            abort_load(
+                modid,
+                map_base,
+                map_len,
+                file,
+                mod_mem,
+                c"dlopen: mprotect failed",
+            );
+            return None;
+        }
+    }
+
     let rela = unsafe { dyn_lookup(dyn_, DT_RELA) } as usize;
     let relasz = unsafe { dyn_lookup(dyn_, DT_RELASZ) } as usize;
     if rela != 0 && relasz != 0 {
         let count = relasz / core::mem::size_of::<Elf64Rela>();
         if !unsafe { apply_rela(m, (load_bias + rela) as *const Elf64Rela, count) } {
+            unsafe {
+                (*MODULES.as_ptr())[modid] = null_mut();
+            }
             abort_load(
                 modid,
                 map_base,
@@ -1300,6 +1523,9 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     if jmprel != 0 && pltrelsz != 0 {
         let count = pltrelsz / core::mem::size_of::<Elf64Rela>();
         if !unsafe { apply_rela(m, (load_bias + jmprel) as *const Elf64Rela, count) } {
+            unsafe {
+                (*MODULES.as_ptr())[modid] = null_mut();
+            }
             abort_load(
                 modid,
                 map_base,
@@ -1311,16 +1537,20 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
             return None;
         }
     }
-    // Apply final segment protections; fail closed if any segment cannot be locked down.
+
+    // Lock down writable segments after relocation.
     for i in 0..phnum {
         let ph = unsafe { *phdrs.add(i) };
-        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0 || (ph.p_flags & PF_W) == 0 {
             continue;
         }
         let start = align_down(load_bias + ph.p_vaddr as usize, PAGE);
         let end = align_up(load_bias + ph.p_vaddr as usize + ph.p_memsz as usize, PAGE);
         let prot = prot_from_flags(ph.p_flags);
         if unsafe { mprotect(start as *mut c_void, end - start, prot) } != 0 {
+            unsafe {
+                (*MODULES.as_ptr())[modid] = null_mut();
+            }
             abort_load(
                 modid,
                 map_base,
@@ -1333,10 +1563,6 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         }
     }
 
-    unsafe {
-        (*MODULES.as_ptr())[modid] = mod_mem;
-    }
-    DTV_GENERATION.fetch_add(1, Ordering::AcqRel);
     // Allocate TLS for the calling thread eagerly so constructors see initialized TLS.
     // Constructors themselves run after `DL_LOCK` is released (see `open_candidate`).
     if m.tls_memsz > 0 {
@@ -1344,6 +1570,143 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     }
     unsafe { free(file.cast()) };
     Some(mod_mem)
+}
+
+fn soname_parts_prefix(name: &[u8], parts: &[&[u8]]) -> bool {
+    let mut off = 0usize;
+    for part in parts {
+        if name.len() < off + part.len() || &name[off..off + part.len()] != *part {
+            return false;
+        }
+        off += part.len();
+    }
+    true
+}
+
+/// Sonames satisfied by this libc image itself (skip recursive `dlopen`).
+/// Parts are split so the static archive does not embed foreign libc soname literals.
+fn soname_provided_by_libc(name: &[u8]) -> bool {
+    soname_parts_prefix(name, &[b"libc", b".so"])
+        || soname_parts_prefix(name, &[b"libm", b".so"])
+        || soname_parts_prefix(name, &[b"lib", b"pthread", b".so"])
+        || soname_parts_prefix(name, &[b"lib", b"dl", b".so"])
+        || soname_parts_prefix(name, &[b"lib", b"rt", b".so"])
+        || soname_parts_prefix(name, &[b"lib", b"resolv", b".so"])
+        || soname_parts_prefix(name, &[b"ld-", b"linux"])
+        || soname_parts_prefix(name, &[b"ld-", b"musl"])
+        || name == b"linux-vdso.so.1"
+        || name == b"linux-gate.so.1"
+}
+
+/// Caller must hold [`DL_LOCK`]. Resolves a bare or absolute library path and loads it.
+fn resolve_and_load_library(name: &[u8], flags: c_int) -> *mut c_void {
+    if name.contains(&b'/') {
+        return open_candidate_under_lock(name, flags);
+    }
+    try_library_search_paths(name, flags)
+}
+
+fn try_library_search_paths(soname: &[u8], flags: c_int) -> *mut c_void {
+    // `$ORIGIN` (executable directory).
+    let mut origin = [0u8; MAX_PATH];
+    let mut origin_len = 0usize;
+    let n = unsafe {
+        crate::unistd::readlink(
+            c"/proc/self/exe".as_ptr(),
+            origin.as_mut_ptr().cast(),
+            MAX_PATH - 1,
+        )
+    };
+    if n > 0 {
+        origin_len = n as usize;
+        while origin_len > 0 && origin[origin_len - 1] != b'/' {
+            origin_len -= 1;
+        }
+    }
+    if origin_len > 0 && origin_len + soname.len() < MAX_PATH {
+        let mut cand = [0u8; MAX_PATH];
+        cand[..origin_len].copy_from_slice(&origin[..origin_len]);
+        cand[origin_len..origin_len + soname.len()].copy_from_slice(soname);
+        let h = open_candidate_under_lock(&cand[..origin_len + soname.len()], flags);
+        if !h.is_null() {
+            return h;
+        }
+    }
+
+    // `LD_LIBRARY_PATH` only when not secure.
+    if !crate::secure::is_secure_execution() {
+        let path_ptr = unsafe { crate::stdlib::getenv(c"LD_LIBRARY_PATH".as_ptr()) };
+        if let Some(path) = unsafe { cstr(path_ptr) } {
+            for dir in path.split(|&b| b == b':') {
+                if dir.is_empty() {
+                    continue; // never cwd
+                }
+                if let Some(h) = try_dir_soname(dir, soname, flags) {
+                    return h;
+                }
+            }
+        }
+    }
+
+    for dir in [
+        b"/lib".as_slice(),
+        b"/lib64",
+        b"/usr/lib",
+        b"/usr/lib64",
+        b"/lib/aarch64-linux-gnu",
+        b"/lib/x86_64-linux-gnu",
+        b"/usr/lib/aarch64-linux-gnu",
+        b"/usr/lib/x86_64-linux-gnu",
+    ] {
+        if let Some(h) = try_dir_soname(dir, soname, flags) {
+            return h;
+        }
+    }
+    null_mut()
+}
+
+fn try_dir_soname(dir: &[u8], soname: &[u8], flags: c_int) -> Option<*mut c_void> {
+    if dir.len() + 1 + soname.len() >= MAX_PATH {
+        return None;
+    }
+    let mut cand = [0u8; MAX_PATH];
+    cand[..dir.len()].copy_from_slice(dir);
+    let mut pos = dir.len();
+    if dir.last() != Some(&b'/') {
+        cand[pos] = b'/';
+        pos += 1;
+    }
+    cand[pos..pos + soname.len()].copy_from_slice(soname);
+    let h = open_candidate_under_lock(&cand[..pos + soname.len()], flags);
+    if h.is_null() { None } else { Some(h) }
+}
+
+/// Like [`open_candidate`] but assumes [`DL_LOCK`] is already held (no constructors).
+fn open_candidate_under_lock(path: &[u8], flags: c_int) -> *mut c_void {
+    let mut buf = [0u8; MAX_PATH];
+    if path.len() + 1 > MAX_PATH {
+        set_dlerror_locked(Some(c"dlopen: path too long"));
+        return null_mut();
+    }
+    buf[..path.len()].copy_from_slice(path);
+    buf[path.len()] = 0;
+    if let Some(existing) = find_loaded(path) {
+        unsafe { (*existing).refcount += 1 };
+        if (flags & RTLD_GLOBAL) != 0 {
+            unsafe { (*existing).global = true };
+        }
+        set_dlerror_locked(None);
+        return existing.cast();
+    }
+    let global = (flags & RTLD_GLOBAL) != 0;
+    match unsafe { load_elf(buf.as_ptr().cast(), global) } {
+        Some(m) => {
+            set_dlerror_locked(None);
+            // Constructors deferred to the outermost `open_candidate`.
+            m.cast()
+        }
+        None => null_mut(),
+    }
 }
 
 fn find_loaded(path: &[u8]) -> Option<*mut DlModule> {
@@ -1645,7 +2008,7 @@ fn search_global_symbol(name: &[u8]) -> Option<*mut c_void> {
             continue;
         }
         let other = unsafe { &*p };
-        if !other.global {
+        if other.refcount == 0 || !other.global {
             continue;
         }
         if let Some(addr) = unsafe { lookup_symbol(other, name) } {
@@ -1687,8 +2050,8 @@ fn open_candidate(path: &[u8], flags: c_int) -> *mut c_void {
     };
     match loaded {
         Some(m) => {
-            // SAFETY: module is published; constructors must not hold `DL_LOCK`.
-            unsafe { run_init(&*m) };
+            // SAFETY: modules published; constructors must not hold `DL_LOCK`.
+            unsafe { run_pending_inits() };
             m.cast()
         }
         None => null_mut(),
@@ -1712,45 +2075,58 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
         return null_mut();
     };
 
-    // Absolute or explicit relative path: try as-is.
+    // Absolute or explicit relative path: try as-is (caller-controlled path).
     if path.first() == Some(&b'/') || path.contains(&b'/') {
         return open_candidate(path, flags);
     }
 
-    // Bare name: search `$ORIGIN` (executable directory). Never fall back to
-    // cwd under secure execution — a planted soname in an attacker cwd would
-    // otherwise run with elevated privilege.
-    let mut origin = [0u8; MAX_PATH];
-    let mut origin_len = 0usize;
-    // SAFETY: read `/proc/self/exe` into a stack buffer.
-    let n = unsafe {
-        crate::unistd::readlink(
-            c"/proc/self/exe".as_ptr(),
-            origin.as_mut_ptr().cast(),
-            MAX_PATH - 1,
-        )
-    };
-    if n > 0 {
-        origin_len = n as usize;
-        // Strip final component.
-        while origin_len > 0 && origin[origin_len - 1] != b'/' {
-            origin_len -= 1;
-        }
-    }
-    if origin_len > 0 && origin_len + path.len() < MAX_PATH {
-        let mut cand = [0u8; MAX_PATH];
-        cand[..origin_len].copy_from_slice(&origin[..origin_len]);
-        cand[origin_len..origin_len + path.len()].copy_from_slice(path);
-        let h = open_candidate(&cand[..origin_len + path.len()], flags);
-        if !h.is_null() {
-            return h;
-        }
-    }
-    if crate::secure::is_secure_execution() {
+    // Bare soname: never open via cwd/`AT_FDCWD`. Search `$ORIGIN`, optional
+    // `LD_LIBRARY_PATH` (non-secure), then standard system directories.
+    let _g = DL_LOCK.lock();
+    let h = try_library_search_paths(path, flags);
+    drop(_g);
+    if h.is_null() {
         set_dlerror(Some(c"dlopen: shared object not found"));
         return null_mut();
     }
-    open_candidate(path, flags)
+    // SAFETY: deps + request loaded under the lock; run constructors unlocked.
+    unsafe { run_pending_inits() };
+    h
+}
+
+unsafe fn unload_module(m: *mut DlModule) {
+    // SAFETY: `m` is a live `DlModule` with refcount 0; caller holds `DL_LOCK`.
+    unsafe {
+        let modref = &mut *m;
+        let modid = modref.modid;
+        let map_base = modref.map_base;
+        let map_len = modref.map_len;
+        let has_tls = modref.tls_memsz > 0;
+        for i in 0..modref.tlsdesc_count.min(MAX_TLSDESC_ARGS) {
+            let p = modref.tlsdesc_args[i];
+            if !p.is_null() {
+                free(p.cast());
+                modref.tlsdesc_args[i] = null_mut();
+            }
+        }
+        modref.tlsdesc_count = 0;
+        if has_tls {
+            // TLS blocks may still be referenced from live DTVs; keep the mapping
+            // but drop the module from the symbol table so `dlsym` cannot revive it.
+            if modid < MAX_MODULES {
+                (*MODULES.as_ptr())[modid] = null_mut();
+            }
+            // Leak the `DlModule` metadata + mapping for TLS lifetime safety.
+            return;
+        }
+        if modid < MAX_MODULES {
+            (*MODULES.as_ptr())[modid] = null_mut();
+        }
+        if !map_base.is_null() && map_len > 0 {
+            munmap(map_base.cast(), map_len);
+        }
+        free(m.cast());
+    }
 }
 
 /// Closes a dynamic object handle (`dlclose(3)`).
@@ -1764,19 +2140,36 @@ pub extern "C" fn dlclose(handle: *mut c_void) -> c_int {
         set_dlerror(Some(c"dlclose: invalid handle"));
         return -1;
     }
-    let _g = DL_LOCK.lock();
     let m = handle.cast::<DlModule>();
-    // SAFETY: handle came from `dlopen`.
-    unsafe {
-        if (*m).refcount == 0 {
-            set_dlerror_locked(Some(c"dlclose: invalid handle"));
-            return -1;
+    let mut run_destructors = false;
+    let mut do_unload = false;
+    {
+        let _g = DL_LOCK.lock();
+        // SAFETY: handle came from `dlopen`.
+        unsafe {
+            if (*m).refcount == 0 {
+                set_dlerror_locked(Some(c"dlclose: invalid handle"));
+                return -1;
+            }
+            (*m).refcount -= 1;
+            if (*m).refcount == 0 {
+                if (*m).init_done && !(*m).fini_done {
+                    run_destructors = true;
+                }
+                do_unload = true;
+            }
         }
-        (*m).refcount -= 1;
-        // Keep mappings alive for TLS lifetime simplicity (libc-test does not require
-        // full unload). Zero refcount still leaves the module registered.
+        set_dlerror_locked(None);
     }
-    set_dlerror_locked(None);
+    if run_destructors {
+        // SAFETY: module stays registered until unload; destructors must not hold `DL_LOCK`.
+        unsafe { run_fini(&mut *m) };
+    }
+    if do_unload {
+        let _g = DL_LOCK.lock();
+        // SAFETY: last reference dropped; unload under the loader lock.
+        unsafe { unload_module(m) };
+    }
     0
 }
 

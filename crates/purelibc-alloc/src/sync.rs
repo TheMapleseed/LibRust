@@ -33,6 +33,15 @@ impl<T> SpinLock<T> {
 
     /// Spins until the lock is acquired and returns a guard that releases it on drop.
     pub fn lock(&self) -> SpinGuard<'_, T> {
+        self.lock_raw();
+        SpinGuard { lock: self }
+    }
+
+    /// Acquires the lock without a guard. Must be paired with [`Self::unlock_raw`].
+    ///
+    /// Used by `fork` to hold every process-wide lock across `clone` so the child
+    /// never inherits a lock owned by a thread that does not exist there.
+    pub fn lock_raw(&self) {
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -42,7 +51,16 @@ impl<T> SpinLock<T> {
                 hint::spin_loop();
             }
         }
-        SpinGuard { lock: self }
+    }
+
+    /// Releases a lock acquired with [`Self::lock_raw`].
+    ///
+    /// # Safety
+    ///
+    /// The calling thread must currently hold this lock via `lock_raw` (or an
+    /// equivalent acquire). Dropping a live [`SpinGuard`] for the same lock is UB.
+    pub unsafe fn unlock_raw(&self) {
+        self.locked.store(false, Ordering::Release);
     }
 }
 

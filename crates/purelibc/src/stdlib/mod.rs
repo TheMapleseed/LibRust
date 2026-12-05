@@ -146,6 +146,29 @@ impl EnvManager {
 
 static ENV_LOCK: SpinLock<EnvManager> = SpinLock::new(EnvManager::new());
 
+/// Acquires stdlib process-wide locks for `fork` lock bundling.
+pub(crate) fn lock_for_fork() {
+    ATEXIT.lock_raw();
+    ENV_LOCK.lock_raw();
+    DES_STATE.lock_raw();
+    rand::lock_for_fork();
+}
+
+/// Releases stdlib locks acquired by [`lock_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold the locks via [`lock_for_fork`].
+pub(crate) unsafe fn unlock_for_fork() {
+    // SAFETY: reverse of `lock_for_fork`.
+    unsafe {
+        rand::unlock_for_fork();
+        DES_STATE.unlock_raw();
+        ENV_LOCK.unlock_raw();
+        ATEXIT.unlock_raw();
+    }
+}
+
 /// Registers `function` to be called when the process terminates via [`exit`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn atexit(function: Option<extern "C" fn()>) -> c_int {
@@ -896,11 +919,66 @@ pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
     if command.is_null() {
         return 1;
     }
+
+    use crate::signal::{
+        SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIGCHLD, SIGINT, SIGQUIT, sigaction, sigaddset,
+        sigemptyset, sigprocmask,
+    };
+    use crate::types::{sigaction as SigAction, sigset_t};
+
+    let mut block = sigset_t::default();
+    let mut old_mask = sigset_t::default();
+    // SAFETY: `block` / `old_mask` are writable stack sets.
+    unsafe {
+        let _ = sigemptyset(&mut block);
+        let _ = sigaddset(&mut block, SIGCHLD);
+        let _ = sigprocmask(SIG_BLOCK, &block, &mut old_mask);
+    }
+
+    let ignore = SigAction {
+        sa_handler: SIG_IGN,
+        sa_mask: sigset_t::default(),
+        sa_flags: 0,
+        sa_restorer: None,
+    };
+    let mut old_int = SigAction {
+        sa_handler: SIG_DFL,
+        sa_mask: sigset_t::default(),
+        sa_flags: 0,
+        sa_restorer: None,
+    };
+    let mut old_quit = old_int;
+    // SAFETY: ignore handlers for the duration of the wait, per POSIX `system(3)`.
+    unsafe {
+        let _ = sigaction(SIGINT, &ignore, &mut old_int);
+        let _ = sigaction(SIGQUIT, &ignore, &mut old_quit);
+    }
+
     let pid = crate::unistd::fork();
     if pid < 0 {
+        let saved = crate::errno::get_errno();
+        // SAFETY: restore prior disposition / mask.
+        unsafe {
+            let _ = sigaction(SIGINT, &old_int, null_mut());
+            let _ = sigaction(SIGQUIT, &old_quit, null_mut());
+            let _ = sigprocmask(SIG_SETMASK, &old_mask, null_mut());
+        }
+        set_errno(saved);
         return -1;
     }
     if pid == 0 {
+        // SAFETY: child restores default dispositions and the original mask.
+        unsafe {
+            let dfl = SigAction {
+                sa_handler: SIG_DFL,
+                sa_mask: sigset_t::default(),
+                sa_flags: 0,
+                sa_restorer: None,
+            };
+            let _ = sigaction(SIGINT, &dfl, null_mut());
+            let _ = sigaction(SIGQUIT, &dfl, null_mut());
+            let _ = sigprocmask(SIG_SETMASK, &old_mask, null_mut());
+        }
         let mut argv = [
             c"sh".as_ptr().cast_mut(),
             c"-c".as_ptr().cast_mut(),
@@ -914,16 +992,25 @@ pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
         _exit(127);
     }
     let mut status: c_int = 0;
+    let mut result = -1;
     loop {
         // SAFETY: `status` is valid on stack.
         let w = unsafe { crate::sys::wait::waitpid(pid, &mut status, 0) };
         if w >= 0 {
-            return status;
+            result = status;
+            break;
         }
         if crate::errno::get_errno() != crate::errno::EINTR {
-            return -1;
+            break;
         }
     }
+    // SAFETY: restore parent signal state.
+    unsafe {
+        let _ = sigaction(SIGINT, &old_int, null_mut());
+        let _ = sigaction(SIGQUIT, &old_quit, null_mut());
+        let _ = sigprocmask(SIG_SETMASK, &old_mask, null_mut());
+    }
+    result
 }
 
 static L64A_BUF: SyncCell<[c_char; 8]> = SyncCell::new([0; 8]);

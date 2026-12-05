@@ -13,6 +13,7 @@ pub use purelibc_core::time::{
     CLOCKS_PER_SEC, TIMER_ABSTIME,
 };
 use purelibc_core::time::{gmtime_from_epoch, strftime_slice, strptime_slice, tm_to_epoch_i64};
+use purelibc_core::zoneinfo::tzif_local_time;
 
 use crate::errno::{EFAULT, EINVAL, EOVERFLOW, get_errno, set_errno};
 use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_RDONLY, openat_raw};
@@ -21,6 +22,7 @@ use crate::locale::locale_t;
 use crate::malloc::{free, malloc};
 use crate::pthread::{PTHREAD_CREATE_DETACHED, pthread_attr_t, pthread_create, pthread_t};
 use crate::signal::{SIG_BLOCK, SIGALRM, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, sigevent};
+use crate::sync::SpinLock;
 use crate::sys::stat::{S_IFMT, S_IFREG, fstat, stat};
 use crate::types::{
     clock_t, clockid_t, itimerspec, pid_t, siginfo_t, sigval, size_t, time_t, timer_t, timespec,
@@ -78,9 +80,343 @@ static GETDATE_TM: SyncCell<tm> = SyncCell::new(tm {
     tm_zone: core::ptr::null(),
 });
 
-/// Updates timezone variables from `TZ` (currently supports `UTC` / `GMT` / fixed offset).
+struct TzState {
+    /// Cached zoneinfo file bytes (owned), or null when using POSIX/`UTC` only.
+    file: *mut u8,
+    file_len: usize,
+    /// Mode: 0 = UTC/POSIX fixed, 1 = TZif file.
+    mode: u8,
+    std_abbr: [u8; 16],
+    std_abbr_len: usize,
+    dst_abbr: [u8; 16],
+    dst_abbr_len: usize,
+    /// Fixed offset east of UTC when `mode == 0`.
+    fixed_east: i32,
+}
+
+// SAFETY: all access is under `TZ_STATE`.
+unsafe impl Send for TzState {}
+
+static TZ_STATE: SpinLock<TzState> = SpinLock::new(TzState {
+    file: core::ptr::null_mut(),
+    file_len: 0,
+    mode: 0,
+    std_abbr: *b"UTC\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    std_abbr_len: 3,
+    dst_abbr: *b"UTC\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    dst_abbr_len: 3,
+    fixed_east: 0,
+});
+
+/// Acquires timezone state for `fork` lock bundling.
+pub(crate) fn lock_for_fork() {
+    TZ_STATE.lock_raw();
+}
+
+/// Releases timezone state acquired by [`lock_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold `TZ_STATE` via [`lock_for_fork`].
+pub(crate) unsafe fn unlock_for_fork() {
+    // SAFETY: caller holds `TZ_STATE`.
+    unsafe { TZ_STATE.unlock_raw() };
+}
+
+fn clear_tz_file(st: &mut TzState) {
+    if !st.file.is_null() {
+        // SAFETY: `file` was allocated by `malloc`.
+        unsafe { free(st.file.cast()) };
+        st.file = core::ptr::null_mut();
+        st.file_len = 0;
+    }
+}
+
+fn set_abbr_pair(st: &mut TzState, std: &[u8], dst: &[u8]) {
+    st.std_abbr = [0; 16];
+    st.dst_abbr = [0; 16];
+    st.std_abbr_len = std.len().min(15);
+    st.dst_abbr_len = dst.len().min(15);
+    st.std_abbr[..st.std_abbr_len].copy_from_slice(&std[..st.std_abbr_len]);
+    st.dst_abbr[..st.dst_abbr_len].copy_from_slice(&dst[..st.dst_abbr_len]);
+    st.std_abbr[st.std_abbr_len] = 0;
+    st.dst_abbr[st.dst_abbr_len] = 0;
+}
+
+fn read_tz_file(path: &[u8]) -> Option<(*mut u8, usize)> {
+    if path.is_empty() || path.contains(&0) || path.len() >= 512 {
+        return None;
+    }
+    let mut cpath = [0u8; 512];
+    cpath[..path.len()].copy_from_slice(path);
+    // SAFETY: `cpath` is NUL-terminated.
+    let fd = unsafe { openat_raw(AT_FDCWD, cpath.as_ptr().cast(), O_RDONLY | O_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let mut st = stat::default();
+    // SAFETY: `fstat` into stack `stat`.
+    if unsafe { fstat(fd, &mut st) } != 0 || (st.st_mode & S_IFMT) != S_IFREG || st.st_size <= 0 {
+        // SAFETY: `fd` was opened above.
+        let _ = unsafe { close(fd) };
+        return None;
+    }
+    let len = st.st_size as usize;
+    if len > 256 * 1024 {
+        // SAFETY: `fd` was opened above.
+        let _ = unsafe { close(fd) };
+        return None;
+    }
+    let buf = malloc(len);
+    if buf.is_null() {
+        // SAFETY: `fd` was opened above.
+        let _ = unsafe { close(fd) };
+        return None;
+    }
+    let mut got = 0usize;
+    while got < len {
+        // SAFETY: buffer has `len` bytes.
+        let n = unsafe { read(fd, buf.add(got), len - got) };
+        if n <= 0 {
+            // SAFETY: `fd` open; `buf` from `malloc`.
+            let _ = unsafe { close(fd) };
+            // SAFETY: `buf` from `malloc` above.
+            unsafe { free(buf) };
+            return None;
+        }
+        got += n as usize;
+    }
+    // SAFETY: `fd` was opened above.
+    let _ = unsafe { close(fd) };
+    Some((buf.cast(), len))
+}
+
+fn zoneinfo_path_for_tz(tz: &[u8]) -> Option<[u8; 512]> {
+    let mut out = [0u8; 512];
+    if tz.first() == Some(&b':') {
+        let rest = &tz[1..];
+        if rest.is_empty() || rest.len() >= 511 {
+            return None;
+        }
+        out[..rest.len()].copy_from_slice(rest);
+        return Some(out);
+    }
+    // `Area/City` style names map under zoneinfo (or `$TZDIR` when not secure).
+    if tz.contains(&b'/')
+        && tz
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b'.'))
+    {
+        let prefix: &[u8] = if crate::secure::is_secure_execution() {
+            b"/usr/share/zoneinfo/"
+        } else {
+            // SAFETY: static key.
+            let p = unsafe { crate::stdlib::getenv(c"TZDIR".as_ptr()) };
+            // SAFETY: null or NUL-terminated.
+            match unsafe { cstr(p) } {
+                Some(d) if !d.is_empty() && d.len() < 400 => d,
+                _ => b"/usr/share/zoneinfo",
+            }
+        };
+        let need_slash = !prefix.ends_with(b"/");
+        let total = prefix.len() + usize::from(need_slash) + tz.len();
+        if total >= 511 {
+            return None;
+        }
+        out[..prefix.len()].copy_from_slice(prefix);
+        let mut n = prefix.len();
+        if need_slash {
+            out[n] = b'/';
+            n += 1;
+        }
+        out[n..n + tz.len()].copy_from_slice(tz);
+        return Some(out);
+    }
+    None
+}
+
+fn publish_tz_globals(st: &TzState, west: c_long, is_dst_rules: c_int) {
+    // SAFETY: process-global POSIX timezone objects.
+    unsafe {
+        timezone = west;
+        daylight = is_dst_rules;
+        tzname[0] = st.std_abbr.as_ptr().cast_mut();
+        tzname[1] = st.dst_abbr.as_ptr().cast_mut();
+    }
+}
+
+/// Updates timezone variables from `TZ`, `/etc/localtime`, or zoneinfo files.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub extern "C" fn tzset() {}
+pub extern "C" fn tzset() {
+    let mut st = TZ_STATE.lock();
+    clear_tz_file(&mut st);
+
+    // Under secure execution ignore attacker `TZ` / `TZDIR`.
+    let tz_ptr = if crate::secure::is_secure_execution() {
+        core::ptr::null()
+    } else {
+        // SAFETY: static `"TZ"` key.
+        unsafe { crate::stdlib::getenv(c"TZ".as_ptr()) }
+    };
+    // SAFETY: `tz_ptr` is null or NUL-terminated.
+    let bytes = unsafe { crate::ffi::cstr(tz_ptr) };
+
+    let mut path_buf = [0u8; 512];
+    let mut path_len = 0usize;
+    let try_file = match bytes {
+        None | Some(b"") => {
+            let p = b"/etc/localtime";
+            path_buf[..p.len()].copy_from_slice(p);
+            path_len = p.len();
+            true
+        }
+        Some(b"UTC" | b"GMT" | b"UTC0" | b"GMT0") => false,
+        Some(tz) => {
+            if let Some(p) = zoneinfo_path_for_tz(tz) {
+                let len = p.iter().position(|&b| b == 0).unwrap_or(p.len());
+                path_buf[..len].copy_from_slice(&p[..len]);
+                path_len = len;
+                true
+            } else {
+                let (west, name) = parse_tz_spec(tz);
+                st.mode = 0;
+                st.fixed_east = (-west) as i32;
+                let name_bytes = name.strip_suffix(&[0]).unwrap_or(name);
+                set_abbr_pair(&mut st, name_bytes, name_bytes);
+                publish_tz_globals(&st, west, 0);
+                return;
+            }
+        }
+    };
+
+    if try_file && let Some((buf, len)) = read_tz_file(&path_buf[..path_len]) {
+        let now = {
+            let mut ts = timespec::default();
+            // SAFETY: stack timespec.
+            let _ = unsafe {
+                syscall2(
+                    nr::CLOCK_GETTIME,
+                    CLOCK_REALTIME as usize,
+                    (&raw mut ts) as usize,
+                )
+            };
+            ts.tv_sec
+        };
+        // SAFETY: `buf` holds `len` readable bytes from the zoneinfo file.
+        let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+        if let Some(loc) = tzif_local_time(slice, now) {
+            st.file = buf;
+            st.file_len = len;
+            st.mode = 1;
+            let abbr = &loc.abbr[..loc.abbr_len];
+            set_abbr_pair(&mut st, abbr, abbr);
+            let west = -c_long::from(loc.gmt_offset);
+            publish_tz_globals(&st, west, c_int::from(loc.is_dst));
+            return;
+        }
+        // SAFETY: probe failed; free the buffer.
+        unsafe { free(buf.cast()) };
+    }
+
+    // Fall back to UTC.
+    st.mode = 0;
+    st.fixed_east = 0;
+    set_abbr_pair(&mut st, b"UTC", b"UTC");
+    publish_tz_globals(&st, 0, 0);
+}
+
+fn resolve_local_fields(t: time_t) -> (i64, bool, bool) {
+    let st = TZ_STATE.lock();
+    if st.mode == 1 && !st.file.is_null() {
+        // SAFETY: `file`/`file_len` describe a live allocation held under the lock.
+        let slice = unsafe { core::slice::from_raw_parts(st.file, st.file_len) };
+        if let Some(loc) = tzif_local_time(slice, t) {
+            return (i64::from(loc.gmt_offset), loc.is_dst, true);
+        }
+    }
+    (i64::from(st.fixed_east), false, true)
+}
+
+fn zone_cstr(is_dst: bool) -> *const c_char {
+    let st = TZ_STATE.lock();
+    if is_dst {
+        st.dst_abbr.as_ptr().cast()
+    } else {
+        st.std_abbr.as_ptr().cast()
+    }
+}
+
+fn parse_tz_spec(bytes: &[u8]) -> (c_long, &'static [u8]) {
+    if bytes.is_empty()
+        || eq_ignore_ascii_case(bytes, b"UTC")
+        || eq_ignore_ascii_case(bytes, b"GMT")
+        || bytes == b"UTC0"
+        || bytes == b"GMT0"
+    {
+        return (0, b"UTC\0");
+    }
+    // POSIX form: stdoffset — we accept leading optional letters then ±hh[:mm[:ss]].
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return (0, b"UTC\0");
+    }
+    let sign = match bytes[i] {
+        b'-' => {
+            i += 1;
+            -1i64
+        }
+        b'+' => {
+            i += 1;
+            1i64
+        }
+        b'0'..=b'9' => 1i64,
+        _ => return (0, b"UTC\0"),
+    };
+    let Some((hours, ni)) = parse_tz_number(bytes, i, 2) else {
+        return (0, b"UTC\0");
+    };
+    i = ni;
+    let mut mins = 0i64;
+    let mut secs = 0i64;
+    if i < bytes.len() && bytes[i] == b':' {
+        i += 1;
+        let Some((m, ni)) = parse_tz_number(bytes, i, 2) else {
+            return (0, b"UTC\0");
+        };
+        mins = m;
+        i = ni;
+        if i < bytes.len() && bytes[i] == b':' {
+            i += 1;
+            let Some((s, _)) = parse_tz_number(bytes, i, 2) else {
+                return (0, b"UTC\0");
+            };
+            secs = s;
+        }
+    }
+    let west = sign * (hours * 3600 + mins * 60 + secs);
+    (west as c_long, b"UTC\0")
+}
+
+fn parse_tz_number(bytes: &[u8], start: usize, max_digits: usize) -> Option<(i64, usize)> {
+    if start >= bytes.len() || !bytes[start].is_ascii_digit() {
+        return None;
+    }
+    let mut v = 0i64;
+    let mut i = start;
+    let end = (start + max_digits).min(bytes.len());
+    while i < end && bytes[i].is_ascii_digit() {
+        v = v * 10 + i64::from(bytes[i] - b'0');
+        i += 1;
+    }
+    Some((v, i))
+}
+
+fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
 
 /// Returns an approximation of processor time used by the calling process (`clock(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
@@ -711,16 +1047,32 @@ pub unsafe extern "C" fn gmtime(timep: *const time_t) -> *mut tm {
     unsafe { gmtime_r(timep, STATIC_TM.as_ptr()) }
 }
 
-/// Converts epoch seconds to local time (currently UTC).
+/// Converts epoch seconds to local time.
 ///
 /// # Safety
 ///
 /// `timep` must be readable and `result` must be writable.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn localtime_r(timep: *const time_t, result: *mut tm) -> *mut tm {
+    if timep.is_null() || result.is_null() {
+        set_errno(EINVAL);
+        return null_mut();
+    }
     tzset();
-    // SAFETY: forwarded to `gmtime_r`.
-    unsafe { gmtime_r(timep, result) }
+    // SAFETY: `timep` readable per caller.
+    let t = unsafe { *timep };
+    let (east, is_dst, _) = resolve_local_fields(t);
+    let Some(mut local) = gmtime_from_epoch(t.saturating_add(east)) else {
+        set_errno(EOVERFLOW);
+        return null_mut();
+    };
+    local.tm_gmtoff = east as c_long;
+    local.tm_isdst = c_int::from(is_dst);
+    // Abbreviations live in process-static `TZ_STATE` buffers published by `tzset`.
+    local.tm_zone = zone_cstr(is_dst);
+    // SAFETY: `result` writable per caller.
+    unsafe { *result = local };
+    result
 }
 
 /// Non-reentrant `localtime`.
@@ -756,9 +1108,35 @@ pub unsafe extern "C" fn timegm(tm_ptr: *mut tm) -> time_t {
 /// `tm_ptr` must point to a valid writable `struct tm`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn mktime(tm_ptr: *mut tm) -> time_t {
+    if tm_ptr.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
     tzset();
-    // SAFETY: forwarded to `timegm`.
-    unsafe { timegm(tm_ptr) }
+    // SAFETY: `tm_ptr` is valid.
+    let mut tmp = unsafe { *tm_ptr };
+    // Treat the broken-down fields as a local wall clock, then subtract offset.
+    let local_as_utc = tm_to_epoch_i64(&mut tmp);
+    let mut east = {
+        let st = TZ_STATE.lock();
+        i64::from(st.fixed_east)
+    };
+    let mut epoch = local_as_utc - east;
+    let mut is_dst = false;
+    for _ in 0..3 {
+        let (e2, d2, _) = resolve_local_fields(epoch);
+        east = e2;
+        is_dst = d2;
+        epoch = local_as_utc - east;
+    }
+    if let Some(mut normalized) = gmtime_from_epoch(epoch.saturating_add(east)) {
+        normalized.tm_gmtoff = east as c_long;
+        normalized.tm_isdst = c_int::from(is_dst);
+        normalized.tm_zone = zone_cstr(is_dst);
+        // SAFETY: write normalized local fields back.
+        unsafe { *tm_ptr = normalized };
+    }
+    epoch
 }
 
 /// Formats `tm` as `"Www Mmm dd hh:mm:ss yyyy\n"`.
@@ -896,6 +1274,12 @@ pub unsafe extern "C" fn strptime(
 /// `string` must be null or point to a NUL-terminated C string.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn getdate(string: *const c_char) -> *mut tm {
+    // Refuse attacker-controlled template paths under secure execution.
+    if crate::secure::is_secure_execution() {
+        // SAFETY: static `getdate_err` per POSIX.
+        unsafe { getdate_err = 1 };
+        return null_mut();
+    }
     // SAFETY: `c"DATEMSK"` is a valid static NUL-terminated env key.
     let datemsk = unsafe { crate::stdlib::getenv(c"DATEMSK".as_ptr()) };
     // SAFETY: `datemsk` is null or NUL-terminated.

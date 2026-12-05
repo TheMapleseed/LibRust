@@ -62,7 +62,20 @@ pub trait ScanOut {
 }
 
 /// Pure safe C11 `scanf` core. Returns `None` for `EOF`, `Some(assigned)` otherwise.
+///
+/// `default_str_width` caps unbounded `%s` / `%[` conversions (fortify / `__scanf_chk`).
+/// Pass `usize::MAX` for unrestricted POSIX behavior.
 pub fn scanf_core(src: &mut dyn ScanSource, fmt: &[u8], out: &mut dyn ScanOut) -> Option<c_int> {
+    scanf_core_limited(src, fmt, out, usize::MAX)
+}
+
+/// Like [`scanf_core`], with an explicit default max width for unbounded string conversions.
+pub fn scanf_core_limited(
+    src: &mut dyn ScanSource,
+    fmt: &[u8],
+    out: &mut dyn ScanOut,
+    default_str_width: usize,
+) -> Option<c_int> {
     let mut fi = 0usize;
     let mut assigned: c_int = 0;
 
@@ -256,7 +269,7 @@ pub fn scanf_core(src: &mut dyn ScanSource, fmt: &[u8], out: &mut dyn ScanOut) -
             if src.peek().is_none() {
                 return eof_or(assigned);
             }
-            let max_w = width.unwrap_or(usize::MAX);
+            let max_w = width.unwrap_or(default_str_width);
             out.begin_bytes(suppress);
             let mut got = 0usize;
             while got < max_w {
@@ -294,7 +307,7 @@ pub fn scanf_core(src: &mut dyn ScanSource, fmt: &[u8], out: &mut dyn ScanOut) -
 
         match spec {
             b's' => {
-                let max_w = width.unwrap_or(usize::MAX);
+                let max_w = width.unwrap_or(default_str_width);
                 out.begin_bytes(suppress);
                 let mut got = 0usize;
                 while got < max_w {

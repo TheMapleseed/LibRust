@@ -17,7 +17,7 @@ use crate::pthread::{
 use crate::sys::mman::{MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, mmap, munmap};
 use crate::sys::stat::fstat;
 use crate::types::{dev_t, ino_t, mode_t, stat, timespec};
-use crate::unistd::{close, getpid, link, unlink, write};
+use crate::unistd::{close, link, unlink, write};
 
 /// Failed return sentinel for `sem_open`.
 pub const SEM_FAILED: *mut sem_t = null_mut();
@@ -88,6 +88,21 @@ impl NamedSemTable {
 
 static NAMED_SEMS: Mutex<NamedSemTable> = Mutex::new(NamedSemTable::new());
 static TMP_SEM_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+/// Acquires named-semaphore state for `fork` lock bundling.
+pub(crate) fn lock_for_fork() {
+    NAMED_SEMS.lock_raw();
+}
+
+/// Releases the lock acquired by [`lock_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold `NAMED_SEMS` via [`lock_for_fork`].
+pub(crate) unsafe fn unlock_for_fork() {
+    // SAFETY: caller holds `NAMED_SEMS`.
+    unsafe { NAMED_SEMS.unlock_raw() };
+}
 
 unsafe extern "C" fn cancel_wait_cleanup(arg: *mut c_void) {
     if arg.is_null() {
@@ -365,7 +380,7 @@ fn build_shm_path(name: *const c_char, buf: &mut [u8; 280]) -> Result<(), c_int>
     while let Some(rest) = raw.strip_prefix(b"/") {
         raw = rest;
     }
-    if raw.is_empty() || raw.contains(&b'/') {
+    if raw.is_empty() || raw == b"." || raw == b".." || raw.contains(&b'/') {
         return Err(EINVAL);
     }
     if raw.len() > 251 {
@@ -426,10 +441,13 @@ pub unsafe extern "C" fn sem_open(name: *const c_char, oflag: c_int, mut ap: ...
         // Atomically initialize in a temporary file before linking to `path_ptr`.
         let mut tmp = [0u8; 96];
         let seq = TMP_SEM_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = getpid();
+        let mut rnd = [0u8; 8];
+        // SAFETY: stack buffer for entropy.
+        let _ = unsafe { crate::sys::random::getrandom(rnd.as_mut_ptr().cast(), rnd.len(), 0) };
+        let ent = u64::from_ne_bytes(rnd) ^ (seq as u64);
         let written = purelibc_core::printf::format_to_slice(
             &mut tmp,
-            format_args!("/dev/shm/sem.tmp.{pid}.{seq}\0"),
+            format_args!("/dev/shm/sem.tmp.{ent:016x}\0"),
         );
         if written == 0 {
             set_errno(EINVAL);

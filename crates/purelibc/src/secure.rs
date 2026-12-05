@@ -8,26 +8,44 @@
 use core::ffi::CStr;
 use core::ffi::{c_char, c_int};
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::sys::auxv::{AT_SECURE, getauxval};
 #[cfg(feature = "crt")]
 use crate::unistd::environ;
 use crate::unistd::{getegid, geteuid, getgid, getuid};
 
-/// Returns `true` when the process must ignore attacker-influenced environment /
-/// search paths (`AT_SECURE`, or uid/gid mismatch).
-#[must_use]
-pub(crate) fn is_secure_execution() -> bool {
+/// `0` = unknown, `1` = insecure, `2` = secure. Cached after first probe; the
+/// kernel's `AT_SECURE` bit and the uid/gid mismatch at first use are stable for
+/// the life of the process image.
+static SECURE_CACHE: AtomicU8 = AtomicU8::new(0);
+
+fn probe_secure_execution() -> bool {
     if getauxval(AT_SECURE) != 0 {
         return true;
     }
     getuid() != geteuid() || getgid() != getegid()
 }
 
+/// Returns `true` when the process must ignore attacker-influenced environment /
+/// search paths (`AT_SECURE`, or uid/gid mismatch).
+#[must_use]
+pub(crate) fn is_secure_execution() -> bool {
+    match SECURE_CACHE.load(Ordering::Acquire) {
+        2 => true,
+        1 => false,
+        _ => {
+            let secure = probe_secure_execution();
+            SECURE_CACHE.store(if secure { 2 } else { 1 }, Ordering::Release);
+            secure
+        }
+    }
+}
+
 /// Names that must be removed from `environ` under secure execution (glibc/musl-aligned).
 #[cfg(feature = "crt")]
 fn env_name_is_untrusted(name: &[u8]) -> bool {
-    if name.starts_with(b"LD_") {
+    if name.starts_with(b"LD_") || name.starts_with(b"MALLOC_") {
         return true;
     }
     matches!(
@@ -44,6 +62,14 @@ fn env_name_is_untrusted(name: &[u8]) -> bool {
             | b"RES_OPTIONS"
             | b"TMPDIR"
             | b"TZDIR"
+            | b"DATEMSK"
+            | b"IFS"
+            | b"ENV"
+            | b"BASH_ENV"
+            | b"CDPATH"
+            | b"ORIGIN"
+            | b"TESSDATA_PREFIX"
+            | b"ARGP_HELP_FMT"
     )
 }
 

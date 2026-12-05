@@ -332,8 +332,13 @@ pub unsafe extern "C" fn glob(
         && raw_pat.starts_with(b"~")
         && (raw_pat.len() == 1 || raw_pat[1] == b'/')
     {
-        // SAFETY: reading `HOME` environment variable.
-        let home_ptr = unsafe { getenv(c"HOME".as_ptr()) };
+        // Ignore attacker-controlled `HOME` under secure execution.
+        let home_ptr = if crate::secure::is_secure_execution() {
+            core::ptr::null()
+        } else {
+            // SAFETY: reading `HOME` environment variable.
+            unsafe { getenv(c"HOME".as_ptr()) }
+        };
         // SAFETY: `home_ptr` returned by `getenv` is null or NUL-terminated.
         if let Some(home) = unsafe { cstr(home_ptr) }
             && home.len() + raw_pat.len() <= tilde_buf.len()

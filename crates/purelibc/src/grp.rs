@@ -20,6 +20,21 @@ const GROUP_PATH: &core::ffi::CStr = c"/etc/group";
 const MAX_GROUP_MEM: usize = 256;
 
 static GR_LOCK: SpinLock<()> = SpinLock::new(());
+
+/// Acquires the group lock for `fork` lock bundling.
+pub(crate) fn lock_for_fork() {
+    GR_LOCK.lock_raw();
+}
+
+/// Releases the group lock acquired by [`lock_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold `GR_LOCK` via [`lock_for_fork`].
+pub(crate) unsafe fn unlock_for_fork() {
+    // SAFETY: caller holds `GR_LOCK`.
+    unsafe { GR_LOCK.unlock_raw() };
+}
 static GR_ENT_OFFSET: SyncCell<usize> = SyncCell::new(0);
 static GR_STATIC: SyncCell<group> = SyncCell::new(group {
     gr_name: null_mut(),

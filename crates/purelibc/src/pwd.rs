@@ -17,6 +17,21 @@ use crate::unistd::{close, read};
 const PASSWD_PATH: &core::ffi::CStr = c"/etc/passwd";
 
 static PW_LOCK: SpinLock<()> = SpinLock::new(());
+
+/// Acquires the passwd lock for `fork` lock bundling.
+pub(crate) fn lock_for_fork() {
+    PW_LOCK.lock_raw();
+}
+
+/// Releases the passwd lock acquired by [`lock_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold `PW_LOCK` via [`lock_for_fork`].
+pub(crate) unsafe fn unlock_for_fork() {
+    // SAFETY: caller holds `PW_LOCK`.
+    unsafe { PW_LOCK.unlock_raw() };
+}
 static PW_ENT_OFFSET: SyncCell<usize> = SyncCell::new(0);
 static PW_STATIC: SyncCell<passwd> = SyncCell::new(passwd {
     pw_name: null_mut(),

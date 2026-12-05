@@ -266,10 +266,11 @@ pub unsafe extern "C" fn sigaction(
 /// `handler` must be `SIG_DFL`, `SIG_IGN`, or an async-signal-safe `extern "C" fn(c_int)`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn signal(signum: c_int, handler: usize) -> usize {
+    // SysV / POSIX.1-2008: do not force `SA_RESTART` so callers can rely on `EINTR`.
     let act = c_sigaction {
         sa_handler: handler,
         sa_mask: sigset_t::default(),
-        sa_flags: SA_RESTART,
+        sa_flags: 0,
         sa_restorer: None,
     };
     let mut old = c_sigaction {

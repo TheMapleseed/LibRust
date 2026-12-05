@@ -89,6 +89,21 @@ static HEAP: SpinLock<Heap> = SpinLock::new(Heap {
     end: null_mut(),
 });
 
+/// Acquires the process-wide heap lock for `fork` lock bundling.
+pub fn lock_heap_for_fork() {
+    HEAP.lock_raw();
+}
+
+/// Releases the heap lock acquired by [`lock_heap_for_fork`].
+///
+/// # Safety
+///
+/// The calling thread must hold the heap lock via [`lock_heap_for_fork`].
+pub unsafe fn unlock_heap_for_fork() {
+    // SAFETY: caller contract matches `SpinLock::unlock_raw`.
+    unsafe { HEAP.unlock_raw() };
+}
+
 /// Writes `message` to stderr and immediately aborts the process without using the heap.
 fn fatal(message: &[u8]) -> ! {
     // SAFETY: `message` is a live static byte slice written directly via Linux syscalls.
@@ -345,6 +360,22 @@ fn carve(heap: &mut Heap, size: usize) -> Option<*mut u8> {
     Some(block)
 }
 
+/// Returns `true` when `payload` looks like a freed block of size class `kind`.
+unsafe fn freelist_node_ok(payload: *mut u8, kind: usize) -> bool {
+    if payload.is_null()
+        || !payload
+            .addr()
+            .is_multiple_of(core::mem::align_of::<*mut u8>())
+    {
+        return false;
+    }
+    // SAFETY: caller only passes freelist candidates that were previously owned.
+    let header = unsafe { header_of(payload) };
+    // SAFETY: `header` addresses the allocator metadata word preceding `payload`.
+    let tag = unsafe { (*header).tag };
+    (tag & STATE_MASK) == STATE_FREED && (tag & !STATE_MASK) == kind
+}
+
 /// Allocates a small block of size class `class` and returns its user pointer.
 fn alloc_small(heap: &mut Heap, class: u32) -> Option<*mut u8> {
     let index = class as usize;
@@ -354,9 +385,17 @@ fn alloc_small(heap: &mut Heap, class: u32) -> Option<*mut u8> {
         // SAFETY: `block` begins a block of `2^class >= 32` bytes, so `+ HEADER` is inside it.
         unsafe { block.add(HEADER) }
     } else {
-        // SAFETY: a free block stores the next link in its first payload word. The
-        // block belongs to the heap, so the read is valid.
-        heap.free_lists[index] = unsafe { head.cast::<*mut u8>().read() };
+        // SAFETY: a free block stores the next link in its first payload word.
+        if unsafe { !freelist_node_ok(head, index) } {
+            fatal(b"purelibc: heap freelist corrupted\n");
+        }
+        // SAFETY: `head` passed freelist integrity checks above.
+        let next = unsafe { head.cast::<*mut u8>().read() };
+        // SAFETY: `next` is null or another freelist candidate for this class.
+        if !next.is_null() && unsafe { !freelist_node_ok(next, index) } {
+            fatal(b"purelibc: heap freelist corrupted\n");
+        }
+        heap.free_lists[index] = next;
         head
     };
     // SAFETY: `payload` is the user pointer of a block we own, so its header is in bounds.
@@ -497,10 +536,15 @@ unsafe fn free_block(heap: &mut Heap, payload: *mut u8) {
             fatal(b"purelibc: munmap failed while freeing a block\n");
         }
     } else if kind <= MAX_BLOCK_LOG2 as usize {
+        let next = heap.free_lists[kind];
+        // SAFETY: existing freelist head must still look like a freed node of this class.
+        if !next.is_null() && unsafe { !freelist_node_ok(next, kind) } {
+            fatal(b"purelibc: heap freelist corrupted\n");
+        }
         // SAFETY: the header is in a block we own.
         unsafe { (*header).tag = STATE_FREED | kind };
         // SAFETY: a block of at least 32 bytes has room for the link word after the header.
-        unsafe { payload.cast::<*mut u8>().write(heap.free_lists[kind]) };
+        unsafe { payload.cast::<*mut u8>().write(next) };
         heap.free_lists[kind] = payload;
     } else {
         fatal(b"purelibc: heap metadata corrupted\n");

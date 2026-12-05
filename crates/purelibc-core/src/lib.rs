@@ -41,3 +41,4 @@ pub mod time;
 pub mod types;
 pub mod wchar;
 pub mod wordexp;
+pub mod zoneinfo;

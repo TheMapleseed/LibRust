@@ -1095,6 +1095,8 @@ pub enum DnsStatus {
     NxDomain,
     /// Transient server failure (`SERVFAIL`).
     TryAgain,
+    /// Response was truncated (`TC`); caller should retry over TCP.
+    Truncated,
     /// Malformed or non-recoverable response.
     Fail,
 }
@@ -1137,6 +1139,40 @@ fn split_ws_tokens<'a>(line: &'a [u8], out: &mut [&'a [u8]]) -> usize {
         count += 1;
     }
     count
+}
+
+/// Looks up the canonical hostname for `name` in an `/etc/hosts` buffer.
+///
+/// Returns the first hostname token on a matching line (POSIX AI_CANONNAME).
+pub fn lookup_hosts_canon(hosts_data: &[u8], name: &[u8], out: &mut [u8]) -> Option<usize> {
+    for raw_line in hosts_data.split(|&b| b == b'\n') {
+        let line = trim_comment_and_ws(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut tokens = [b"".as_slice(); 8];
+        let n = split_ws_tokens(line, &mut tokens);
+        if n < 2 {
+            continue;
+        }
+        let mut matched = false;
+        for tok in tokens.iter().take(n).skip(1) {
+            if eq_ascii_icase(tok, name) {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            continue;
+        }
+        let canon = tokens[1];
+        if canon.len() >= out.len() {
+            return None;
+        }
+        out[..canon.len()].copy_from_slice(canon);
+        return Some(canon.len());
+    }
+    None
 }
 
 /// Searches an `/etc/hosts`-formatted buffer for `name` matching `family`.
@@ -1385,7 +1421,8 @@ fn skip_dns_name(pkt: &[u8], mut offset: usize) -> Option<usize> {
     let mut jumps = 0usize;
     let mut end_offset = None;
     loop {
-        if offset >= pkt.len() || jumps > 32 {
+        // Cap compression chases tightly to bound work on hostile packets.
+        if offset >= pkt.len() || jumps > 8 {
             return None;
         }
         let len = pkt[offset];
@@ -1419,13 +1456,96 @@ fn skip_dns_name(pkt: &[u8], mut offset: usize) -> Option<usize> {
     }
 }
 
+/// Expands a DNS name at `offset` into dotted ASCII in `out` (no trailing NUL).
+///
+/// Returns `(bytes_written, next_offset_after_name_field)` or `None` on error.
+pub fn decode_dns_name(pkt: &[u8], offset: usize, out: &mut [u8]) -> Option<(usize, usize)> {
+    let mut pos = offset;
+    let mut jumps = 0usize;
+    let mut written = 0usize;
+    let mut advanced = false;
+    let mut next_field = offset;
+    loop {
+        if pos >= pkt.len() || jumps > 8 {
+            return None;
+        }
+        let len = pkt[pos];
+        if len == 0 {
+            if !advanced {
+                next_field = pos + 1;
+            }
+            return Some((written, next_field));
+        }
+        if (len & 0xc0) == 0xc0 {
+            if pos + 1 >= pkt.len() {
+                return None;
+            }
+            if !advanced {
+                next_field = pos + 2;
+                advanced = true;
+            }
+            let ptr = ((usize::from(len & 0x3f)) << 8) | usize::from(pkt[pos + 1]);
+            if ptr >= pkt.len() {
+                return None;
+            }
+            pos = ptr;
+            jumps += 1;
+            continue;
+        }
+        if (len & 0xc0) != 0 {
+            return None;
+        }
+        let lab = usize::from(len);
+        if pos + 1 + lab > pkt.len() {
+            return None;
+        }
+        if written > 0 {
+            if written >= out.len() {
+                return None;
+            }
+            out[written] = b'.';
+            written += 1;
+        }
+        if written + lab > out.len() {
+            return None;
+        }
+        out[written..written + lab].copy_from_slice(&pkt[pos + 1..pos + 1 + lab]);
+        written += lab;
+        pos += 1 + lab;
+    }
+}
+
 /// Decodes a bounded RFC 1035 DNS response packet for `expected_txid` and `expected_qtype`.
+///
+/// When `canon_out` is non-empty, the final `CNAME` target in the answer section (if any)
+/// is written as a dotted name without a trailing NUL; `*canon_len` receives its length.
 pub fn decode_dns_response(
     pkt: &[u8],
     expected_txid: u16,
     expected_qtype: u16,
     out: &mut [ResolvedAddr],
 ) -> DnsStatus {
+    let mut canon_len = 0usize;
+    decode_dns_response_ex(
+        pkt,
+        expected_txid,
+        expected_qtype,
+        out,
+        &mut [],
+        &mut canon_len,
+    )
+}
+
+/// Like [`decode_dns_response`], optionally capturing the CNAME chain's final target.
+pub fn decode_dns_response_ex(
+    pkt: &[u8],
+    expected_txid: u16,
+    expected_qtype: u16,
+    out: &mut [ResolvedAddr],
+    canon_out: &mut [u8],
+    canon_len: &mut usize,
+) -> DnsStatus {
+    *canon_len = 0;
     if pkt.len() < 12 {
         return DnsStatus::Fail;
     }
@@ -1436,6 +1556,9 @@ pub fn decode_dns_response(
     let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
     if (flags & 0x8000) == 0 {
         return DnsStatus::Fail;
+    }
+    if (flags & 0x0200) != 0 {
+        return DnsStatus::Truncated;
     }
     let rcode = flags & 0x000f;
     if rcode == 3 {
@@ -1450,6 +1573,8 @@ pub fn decode_dns_response(
 
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
     let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    // Bound work from hostile ancount fields.
+    let ancount = ancount.min(64);
 
     let mut pos = 12usize;
     for _ in 0..qdcount {
@@ -1465,35 +1590,44 @@ pub fn decode_dns_response(
     let mut found = 0usize;
     for _ in 0..ancount {
         let Some(next) = skip_dns_name(pkt, pos) else {
-            break;
+            return DnsStatus::Fail;
         };
         if next + 10 > pkt.len() {
-            break;
+            return DnsStatus::Fail;
         }
         let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
         let rclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
         let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
         let rdata_start = next + 10;
         let Some(rdata_end) = rdata_start.checked_add(rdlen) else {
-            break;
+            return DnsStatus::Fail;
         };
         if rdata_end > pkt.len() {
-            break;
+            return DnsStatus::Fail;
         }
-        if rclass == DNS_CLASS_IN && rtype == expected_qtype {
-            if rtype == DNS_TYPE_A && rdlen == 4 && found < out.len() {
-                out[found] = ResolvedAddr::V4([
-                    pkt[rdata_start],
-                    pkt[rdata_start + 1],
-                    pkt[rdata_start + 2],
-                    pkt[rdata_start + 3],
-                ]);
-                found += 1;
-            } else if rtype == DNS_TYPE_AAAA && rdlen == 16 && found < out.len() {
-                let mut v6 = [0u8; 16];
-                v6.copy_from_slice(&pkt[rdata_start..rdata_end]);
-                out[found] = ResolvedAddr::V6(v6, 0);
-                found += 1;
+        if rclass == DNS_CLASS_IN {
+            if rtype == DNS_TYPE_CNAME && !canon_out.is_empty() {
+                // Follow in-packet CNAME chain: last target wins.
+                if let Some((n, _)) = decode_dns_name(pkt, rdata_start, canon_out) {
+                    *canon_len = n;
+                } else {
+                    return DnsStatus::Fail;
+                }
+            } else if rtype == expected_qtype {
+                if rtype == DNS_TYPE_A && rdlen == 4 && found < out.len() {
+                    out[found] = ResolvedAddr::V4([
+                        pkt[rdata_start],
+                        pkt[rdata_start + 1],
+                        pkt[rdata_start + 2],
+                        pkt[rdata_start + 3],
+                    ]);
+                    found += 1;
+                } else if rtype == DNS_TYPE_AAAA && rdlen == 16 && found < out.len() {
+                    let mut v6 = [0u8; 16];
+                    v6.copy_from_slice(&pkt[rdata_start..rdata_end]);
+                    out[found] = ResolvedAddr::V6(v6, 0);
+                    found += 1;
+                }
             }
         }
         pos = rdata_end;
@@ -1591,7 +1725,58 @@ mod tests {
         q[ans_off..ans_off + 2].copy_from_slice(&(0xc000u16 | ans_off as u16).to_be_bytes());
         assert_eq!(
             decode_dns_response(&q[..ans_off + 16], 0x1234, DNS_TYPE_A, &mut out),
-            DnsStatus::Ok(0)
+            DnsStatus::Fail
         );
+
+        // CNAME then A: canon should be the CNAME target.
+        let mut q2 = [0u8; 512];
+        let q2len = encode_dns_query(0x2222, b"www.example.com", DNS_TYPE_A, &mut q2).expect("q2");
+        q2[2] = 0x81;
+        q2[3] = 0x80;
+        q2[7] = 2; // ANCOUNT=2
+        let mut off = q2len;
+        // CNAME RR name -> compression to QNAME at 12
+        q2[off..off + 2].copy_from_slice(&0xc00cu16.to_be_bytes());
+        q2[off + 2..off + 4].copy_from_slice(&DNS_TYPE_CNAME.to_be_bytes());
+        q2[off + 4..off + 6].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        q2[off + 6..off + 10].copy_from_slice(&60u32.to_be_bytes());
+        // rdata: "cdn.example.com"
+        let cname = b"\x03cdn\x07example\x03com\x00";
+        q2[off + 10..off + 12].copy_from_slice(&(cname.len() as u16).to_be_bytes());
+        q2[off + 12..off + 12 + cname.len()].copy_from_slice(cname);
+        off += 12 + cname.len();
+        // A RR for cdn.example.com (pointer into rdata name at q2len+12)
+        let cname_name_off = q2len + 12;
+        q2[off..off + 2].copy_from_slice(&((0xc000u16 | cname_name_off as u16).to_be_bytes()));
+        q2[off + 2..off + 4].copy_from_slice(&DNS_TYPE_A.to_be_bytes());
+        q2[off + 4..off + 6].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        q2[off + 6..off + 10].copy_from_slice(&60u32.to_be_bytes());
+        q2[off + 10..off + 12].copy_from_slice(&4u16.to_be_bytes());
+        q2[off + 12..off + 16].copy_from_slice(&[1, 2, 3, 4]);
+        let mut out2 = [ResolvedAddr::None; 2];
+        let mut canon = [0u8; 64];
+        let mut clen = 0usize;
+        assert_eq!(
+            decode_dns_response_ex(
+                &q2[..off + 16],
+                0x2222,
+                DNS_TYPE_A,
+                &mut out2,
+                &mut canon,
+                &mut clen
+            ),
+            DnsStatus::Ok(1)
+        );
+        assert_eq!(out2[0], ResolvedAddr::V4([1, 2, 3, 4]));
+        assert_eq!(&canon[..clen], b"cdn.example.com");
+        assert_eq!(
+            lookup_hosts_canon(
+                b"10.0.0.1 foo.example bar.example\n",
+                b"bar.example",
+                &mut canon
+            ),
+            Some(11)
+        );
+        assert_eq!(&canon[..11], b"foo.example");
     }
 }

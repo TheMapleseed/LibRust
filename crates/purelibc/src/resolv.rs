@@ -452,6 +452,7 @@ pub unsafe extern "C" fn res_send(
             unsafe { close(fd) };
         }
     }
+    set_errno(crate::errno::EAGAIN);
     -1
 }
 

@@ -16,6 +16,27 @@ use crate::types::size_t;
 
 static RAND_SEED: SpinLock<u64> = SpinLock::new(1);
 
+/// Acquires RNG locks for `fork` lock bundling.
+pub(crate) fn lock_for_fork() {
+    RAND_SEED.lock_raw();
+    RANDOM_LOCK.lock_raw();
+    SEED48.lock_raw();
+}
+
+/// Releases RNG locks acquired by [`lock_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold the locks via [`lock_for_fork`].
+pub(crate) unsafe fn unlock_for_fork() {
+    // SAFETY: reverse of `lock_for_fork`.
+    unsafe {
+        SEED48.unlock_raw();
+        RANDOM_LOCK.unlock_raw();
+        RAND_SEED.unlock_raw();
+    }
+}
+
 /// Reentrant linear congruential generator (`rand_r(3)`).
 ///
 /// # Safety

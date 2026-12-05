@@ -1157,6 +1157,51 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
     })
 }
 
+/// Acquires every process-wide libc `SpinLock` in a fixed order before `clone`.
+///
+/// Holding them across `fork` ensures the child never inherits a lock owned by a
+/// thread that does not exist in the child address space.
+fn acquire_library_locks_for_fork() {
+    // Order is load-bearing: keep identical reverse unlock below.
+    purelibc_alloc::lock_heap_for_fork();
+    crate::stdio::lock_for_fork();
+    crate::stdlib::lock_for_fork();
+    crate::dlfcn::lock_for_fork();
+    crate::netdb::lock_for_fork();
+    crate::pwd::lock_for_fork();
+    crate::grp::lock_for_fork();
+    crate::search::lock_for_fork();
+    crate::semaphore::lock_for_fork();
+    crate::syslog::lock_for_fork();
+    crate::mntent::lock_for_fork();
+    crate::utmpx::lock_for_fork();
+    crate::time::lock_for_fork();
+}
+
+/// Releases locks acquired by [`acquire_library_locks_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold every lock acquired by [`acquire_library_locks_for_fork`].
+unsafe fn release_library_locks_for_fork() {
+    // SAFETY: reverse of `acquire_library_locks_for_fork`.
+    unsafe {
+        crate::time::unlock_for_fork();
+        crate::utmpx::unlock_for_fork();
+        crate::mntent::unlock_for_fork();
+        crate::syslog::unlock_for_fork();
+        crate::semaphore::unlock_for_fork();
+        crate::search::unlock_for_fork();
+        crate::grp::unlock_for_fork();
+        crate::pwd::unlock_for_fork();
+        crate::netdb::unlock_for_fork();
+        crate::dlfcn::unlock_for_fork();
+        crate::stdlib::unlock_for_fork();
+        crate::stdio::unlock_for_fork();
+        purelibc_alloc::unlock_heap_for_fork();
+    }
+}
+
 #[inline(never)]
 fn fork_with_atfork() -> pid_t {
     let mut handlers = [crate::pthread::AtforkEntry {
@@ -1171,12 +1216,15 @@ fn fork_with_atfork() -> pid_t {
             unsafe { prepare() };
         }
     }
+    acquire_library_locks_for_fork();
     let mut reg_guard = crate::pthread::lock_registry_for_fork();
     // SAFETY: creating a child process via `clone(SIGCHLD)` shares no user pointers.
     let raw = unsafe { pure_syscall::syscall5(nr::CLONE, SIGCHLD as usize, 0, 0, 0, 0) };
     if raw == 0 {
         reg_guard.reset_child();
         drop(reg_guard);
+        // SAFETY: this thread acquired the library locks above.
+        unsafe { release_library_locks_for_fork() };
         for entry in &handlers[..n] {
             if let Some(child) = entry.child {
                 // SAFETY: registered `pthread_atfork` child callback is a valid C function pointer.
@@ -1186,6 +1234,8 @@ fn fork_with_atfork() -> pid_t {
         return 0;
     }
     drop(reg_guard);
+    // SAFETY: this thread acquired the library locks above.
+    unsafe { release_library_locks_for_fork() };
     if raw < 0 {
         return crate::ret_c_int(raw);
     }
@@ -1204,15 +1254,20 @@ pub extern "C" fn fork() -> pid_t {
     if crate::pthread::has_atfork_handlers() {
         return fork_with_atfork();
     }
+    acquire_library_locks_for_fork();
     let mut reg_guard = crate::pthread::lock_registry_for_fork();
     // SAFETY: creating a child process via `clone(SIGCHLD)` shares no user pointers.
     let raw = unsafe { pure_syscall::syscall5(nr::CLONE, SIGCHLD as usize, 0, 0, 0, 0) };
     if raw == 0 {
         reg_guard.reset_child();
         drop(reg_guard);
+        // SAFETY: this thread acquired the library locks above.
+        unsafe { release_library_locks_for_fork() };
         return 0;
     }
     drop(reg_guard);
+    // SAFETY: this thread acquired the library locks above.
+    unsafe { release_library_locks_for_fork() };
     crate::ret_c_int(raw)
 }
 
@@ -1328,7 +1383,8 @@ pub unsafe extern "C" fn execvpe(
     }
 
     // Ignore attacker-controlled `PATH` under secure execution (setuid/AT_SECURE).
-    let path_bytes: &[u8] = if crate::sys::auxv::getauxval(crate::sys::auxv::AT_SECURE) != 0 {
+    let secure = crate::secure::is_secure_execution();
+    let path_bytes: &[u8] = if secure {
         b"/bin:/usr/bin"
     } else {
         // SAFETY: literal is NUL-terminated.
@@ -1345,7 +1401,15 @@ pub unsafe extern "C" fn execvpe(
     let mut saw_eacces = false;
 
     for dir in path_bytes.split(|&b| b == b':') {
-        let dir = if dir.is_empty() { b".".as_slice() } else { dir };
+        // Empty `PATH` components mean cwd; never honor that under secure execution.
+        let dir = if dir.is_empty() {
+            if secure {
+                continue;
+            }
+            b".".as_slice()
+        } else {
+            dir
+        };
         let need = dir.len() + 1 + name.len() + 1;
         if need > buf.len() {
             set_errno(ENAMETOOLONG);
@@ -2122,23 +2186,30 @@ pub unsafe extern "C" fn getlogin_r(buf: *mut c_char, bufsize: size_t) -> c_int 
     if bufsize == 0 {
         return ERANGE;
     }
-    // SAFETY: static NUL-terminated env names.
-    for key in [c"LOGNAME", c"USER"] {
-        // SAFETY: static key.
-        let v = unsafe { crate::stdlib::getenv(key.as_ptr()) };
-        // SAFETY: `v` is null or NUL-terminated.
-        if let Some(bytes) = unsafe { cstr(v) }
-            && !bytes.is_empty()
-        {
-            if bytes.len() + 1 > bufsize {
-                return ERANGE;
+    // Under secure execution, never trust attacker-controlled `LOGNAME`/`USER`.
+    if !crate::secure::is_secure_execution() {
+        // SAFETY: static NUL-terminated env names.
+        for key in [c"LOGNAME", c"USER"] {
+            // SAFETY: static key.
+            let v = unsafe { crate::stdlib::getenv(key.as_ptr()) };
+            // SAFETY: `v` is null or NUL-terminated.
+            if let Some(bytes) = unsafe { cstr(v) }
+                && !bytes.is_empty()
+            {
+                if bytes.len() + 1 > bufsize {
+                    return ERANGE;
+                }
+                // SAFETY: `buf` is writable for `bufsize >= bytes.len() + 1` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr().cast::<c_char>(),
+                        buf,
+                        bytes.len(),
+                    );
+                    *buf.add(bytes.len()) = 0;
+                }
+                return 0;
             }
-            // SAFETY: `buf` is writable for `bufsize >= bytes.len() + 1` bytes.
-            unsafe {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), buf, bytes.len());
-                *buf.add(bytes.len()) = 0;
-            }
-            return 0;
         }
     }
 

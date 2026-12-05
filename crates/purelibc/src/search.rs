@@ -196,6 +196,21 @@ struct HashSlot {
 }
 
 static HTAB_LOCK: SpinLock<()> = SpinLock::new(());
+
+/// Acquires the hsearch lock for `fork` lock bundling.
+pub(crate) fn lock_for_fork() {
+    HTAB_LOCK.lock_raw();
+}
+
+/// Releases the hsearch lock acquired by [`lock_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold `HTAB_LOCK` via [`lock_for_fork`].
+pub(crate) unsafe fn unlock_for_fork() {
+    // SAFETY: caller holds `HTAB_LOCK`.
+    unsafe { HTAB_LOCK.unlock_raw() };
+}
 static HTAB_GLOBAL: SyncCell<hsearch_data> = SyncCell::new(hsearch_data {
     table: null_mut(),
     size: 0,

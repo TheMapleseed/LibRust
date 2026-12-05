@@ -246,14 +246,12 @@ pub fn sigismember_safe(set: &sigset_t, signum: c_int) -> Result<bool, c_int> {
     Ok((set.__val[0] & (1u64 << ((signum - 1) as u32))) != 0)
 }
 
-/// Strips reserved internal signals from a `sigprocmask` input word when blocking/setting.
+/// Strips reserved internal signals (`SIGCANCEL` and friends) from a `sigprocmask` input.
+///
+/// Applications must never block or unblock libc-internal signals for any `how` value.
 #[inline]
-pub const fn mask_for_procmask(how: c_int, raw_mask: u64) -> u64 {
-    if how == SIG_BLOCK || how == SIG_SETMASK {
-        raw_mask & !INTERNAL_SIG_MASK
-    } else {
-        raw_mask
-    }
+pub const fn mask_for_procmask(_how: c_int, raw_mask: u64) -> u64 {
+    raw_mask & !INTERNAL_SIG_MASK
 }
 
 /// Returns a short description for `sig` (without trailing NUL).

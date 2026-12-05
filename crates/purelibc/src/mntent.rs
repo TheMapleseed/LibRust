@@ -47,6 +47,21 @@ impl Default for mntent {
 }
 
 static GETMNTENT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Acquires getmntent state for `fork` lock bundling.
+pub(crate) fn lock_for_fork() {
+    GETMNTENT_LOCK.lock_raw();
+}
+
+/// Releases the lock acquired by [`lock_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold `GETMNTENT_LOCK` via [`lock_for_fork`].
+pub(crate) unsafe fn unlock_for_fork() {
+    // SAFETY: caller holds `GETMNTENT_LOCK`.
+    unsafe { GETMNTENT_LOCK.unlock_raw() };
+}
 static GETMNTENT_STRUCT: SyncCell<mntent> = SyncCell::new(mntent {
     mnt_fsname: null_mut(),
     mnt_dir: null_mut(),

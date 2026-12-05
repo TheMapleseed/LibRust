@@ -175,7 +175,12 @@ pub unsafe extern "C" fn dl_iterate_phdr(
         dlpi_tls_data: tls_data,
     };
     // SAFETY: invoking caller callback with valid stack `dl_phdr_info`.
-    unsafe { cb(&raw mut info, core::mem::size_of::<dl_phdr_info>(), data) }
+    let rc = unsafe { cb(&raw mut info, core::mem::size_of::<dl_phdr_info>(), data) };
+    if rc != 0 {
+        return rc;
+    }
+    // Also report in-process `dlopen` modules (best-effort; phdrs from map).
+    crate::dlfcn::iterate_loaded_phdrs(cb, data)
 }
 
 #[cfg(test)]

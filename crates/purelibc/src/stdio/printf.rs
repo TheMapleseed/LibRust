@@ -675,6 +675,115 @@ pub unsafe extern "C" fn asprintf(strp: *mut *mut c_char, format: *const c_char,
     unsafe { vasprintf(strp, format, ap) }
 }
 
+fn format_has_percent_n(format: *const c_char) -> bool {
+    // SAFETY: `format` is NUL-terminated for C printf callers.
+    let Some(bytes) = (unsafe { crate::ffi::cstr(format) }) else {
+        return false;
+    };
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'%' {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len()
+                && matches!(
+                    bytes[i],
+                    b'0'..=b'9'
+                        | b'-'
+                        | b'+'
+                        | b' '
+                        | b'#'
+                        | b'.'
+                        | b'*'
+                        | b'l'
+                        | b'h'
+                        | b'j'
+                        | b'z'
+                        | b't'
+                        | b'L'
+                )
+            {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'n' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Fortify-aware `printf` (`__printf_chk`): rejects `%n` when `flag >= 1` under secure execution,
+/// and always rejects `%n` when `flag >= 2` (glibc FORTIFY-style).
+///
+/// # Safety
+///
+/// Same as [`printf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __printf_chk(flag: c_int, format: *const c_char, ap: ...) -> c_int {
+    if (flag >= 2 || (flag >= 1 && crate::secure::is_secure_execution()))
+        && format_has_percent_n(format)
+    {
+        crate::errno::set_errno(crate::errno::EPERM);
+        return -1;
+    }
+    // SAFETY: forwarded to `vprintf`.
+    unsafe { vprintf(format, ap) }
+}
+
+/// Fortify-aware `fprintf` (`__fprintf_chk`).
+///
+/// # Safety
+///
+/// Same as [`fprintf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __fprintf_chk(
+    stream: *mut FILE,
+    flag: c_int,
+    format: *const c_char,
+    ap: ...
+) -> c_int {
+    if (flag >= 2 || (flag >= 1 && crate::secure::is_secure_execution()))
+        && format_has_percent_n(format)
+    {
+        crate::errno::set_errno(crate::errno::EPERM);
+        return -1;
+    }
+    // SAFETY: forwarded to `vfprintf`.
+    unsafe { vfprintf(stream, format, ap) }
+}
+
+/// Fortify-aware `sprintf` (`__sprintf_chk`).
+///
+/// # Safety
+///
+/// `s` must be writable for at least `slen` bytes; `format` NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __sprintf_chk(
+    s: *mut c_char,
+    flag: c_int,
+    slen: size_t,
+    format: *const c_char,
+    ap: ...
+) -> c_int {
+    if (flag >= 2 || (flag >= 1 && crate::secure::is_secure_execution()))
+        && format_has_percent_n(format)
+    {
+        crate::errno::set_errno(crate::errno::EPERM);
+        return -1;
+    }
+    if slen == 0 {
+        crate::errno::set_errno(crate::errno::EINVAL);
+        return -1;
+    }
+    // SAFETY: bounded via `vsnprintf`.
+    unsafe { vsnprintf(s, slen, format, ap) }
+}
+
 const _: Option<*mut *mut FILE> = Some(&raw mut stderr);
 
 #[cfg(test)]

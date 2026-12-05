@@ -69,6 +69,21 @@ static SYSLOG_STATE: Mutex<SyslogState> = Mutex::new(SyslogState {
     mask: 0xff,
 });
 
+/// Acquires syslog state for `fork` lock bundling.
+pub(crate) fn lock_for_fork() {
+    SYSLOG_STATE.lock_raw();
+}
+
+/// Releases the lock acquired by [`lock_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold `SYSLOG_STATE` via [`lock_for_fork`].
+pub(crate) unsafe fn unlock_for_fork() {
+    // SAFETY: caller holds `SYSLOG_STATE`.
+    unsafe { SYSLOG_STATE.unlock_raw() };
+}
+
 const MONTHS: [&[u8; 3]; 12] = [
     b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
 ];

@@ -6,9 +6,10 @@ use core::ptr::null_mut;
 use purelibc_alloc::{free, malloc};
 use purelibc_core::net::{
     AF_INET, AF_INET6, AF_UNSPEC, DNS_TYPE_A, DNS_TYPE_AAAA, DnsStatus, IPPROTO_TCP, IPPROTO_UDP,
-    ResolvedAddr, SOCK_DGRAM, SOCK_STREAM, decode_dns_response, encode_dns_query, format_ipv4,
-    format_ipv6, gai_error_str, htons_u16, lookup_hosts, lookup_services, ntohs_u16, parse_ipv4,
-    parse_ipv6, parse_port, parse_resolv_conf, reverse_hosts, reverse_services, split_ipv6_scope,
+    ResolvedAddr, SOCK_DGRAM, SOCK_STREAM, decode_dns_response_ex, encode_dns_query, format_ipv4,
+    format_ipv6, gai_error_str, htons_u16, lookup_hosts, lookup_hosts_canon, lookup_services,
+    ntohs_u16, parse_ipv4, parse_ipv6, parse_port, parse_resolv_conf, reverse_hosts,
+    reverse_services, split_ipv6_scope,
 };
 pub use purelibc_core::net::{
     AI_ADDRCONFIG, AI_ALL, AI_CANONNAME, AI_NUMERICHOST, AI_NUMERICSERV, AI_PASSIVE, AI_V4MAPPED,
@@ -154,39 +155,24 @@ fn is_localhost_ascii(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"localhost") || name.eq_ignore_ascii_case(b"localhost.")
 }
 
-fn send_dns_udp(
-    ns: ResolvedAddr,
-    qname: &[u8],
-    qtype: u16,
-    txid: u16,
-    out: &mut [ResolvedAddr; MAX_CANDIDATES],
-    out_len: &mut usize,
-) -> Result<bool, c_int> {
-    let mut pkt = [0u8; 512];
-    let Some(pkt_len) = encode_dns_query(txid, qname, qtype, &mut pkt) else {
-        return Ok(false);
+#[allow(clippy::undocumented_unsafe_blocks)]
+fn ephemeral_port() -> u16 {
+    let mut b = [0u8; 2];
+    // SAFETY: stack buffer.
+    let n = unsafe { getrandom(b.as_mut_ptr().cast(), b.len() as size_t, 0) };
+    let v = if n as usize >= 2 {
+        u16::from_ne_bytes(b)
+    } else {
+        0
     };
+    // Ephemeral range 49152–65535.
+    49152 + (v % (65535 - 49152 + 1))
+}
 
-    let (fd, dst_buf, dst_len): (c_int, [u8; 28], socklen_t) = match ns {
+#[allow(clippy::undocumented_unsafe_blocks)]
+fn dns_sockaddr(ns: ResolvedAddr) -> Option<([u8; 28], socklen_t, c_int)> {
+    match ns {
         ResolvedAddr::V4(ip) => {
-            let fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-            if fd < 0 {
-                return Err(EAI_SYSTEM);
-            }
-            let bind_sa = sockaddr_in {
-                sin_family: AF_INET as sa_family_t,
-                sin_port: 0,
-                sin_addr: in_addr { s_addr: 0 },
-                sin_zero: [0; 8],
-            };
-            // SAFETY: `bind_sa` is a valid `sockaddr_in`.
-            let _ = unsafe {
-                bind(
-                    fd,
-                    (&raw const bind_sa).cast(),
-                    core::mem::size_of::<sockaddr_in>() as socklen_t,
-                )
-            };
             let dst_sa = sockaddr_in {
                 sin_family: AF_INET as sa_family_t,
                 sin_port: htons_u16(53),
@@ -196,7 +182,6 @@ fn send_dns_udp(
                 sin_zero: [0; 8],
             };
             let mut raw = [0u8; 28];
-            // SAFETY: `sockaddr_in` is 16 bytes (< 28).
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     (&raw const dst_sa).cast::<u8>(),
@@ -204,22 +189,13 @@ fn send_dns_udp(
                     core::mem::size_of::<sockaddr_in>(),
                 );
             }
-            (fd, raw, core::mem::size_of::<sockaddr_in>() as socklen_t)
+            Some((
+                raw,
+                core::mem::size_of::<sockaddr_in>() as socklen_t,
+                AF_INET,
+            ))
         }
         ResolvedAddr::V6(ip, scope_id) => {
-            let fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-            if fd < 0 {
-                return Err(EAI_SYSTEM);
-            }
-            let bind_sa = sockaddr_in6::default();
-            // SAFETY: `bind_sa` is a valid `sockaddr_in6`.
-            let _ = unsafe {
-                bind(
-                    fd,
-                    (&raw const bind_sa).cast(),
-                    core::mem::size_of::<sockaddr_in6>() as socklen_t,
-                )
-            };
             let dst_sa = sockaddr_in6 {
                 sin6_family: AF_INET6 as sa_family_t,
                 sin6_port: htons_u16(53),
@@ -228,7 +204,6 @@ fn send_dns_udp(
                 sin6_scope_id: scope_id,
             };
             let mut raw = [0u8; 28];
-            // SAFETY: `sockaddr_in6` is 28 bytes.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     (&raw const dst_sa).cast::<u8>(),
@@ -236,16 +211,203 @@ fn send_dns_udp(
                     core::mem::size_of::<sockaddr_in6>(),
                 );
             }
-            (fd, raw, core::mem::size_of::<sockaddr_in6>() as socklen_t)
+            Some((
+                raw,
+                core::mem::size_of::<sockaddr_in6>() as socklen_t,
+                AF_INET6,
+            ))
         }
-        ResolvedAddr::None => return Ok(false),
+        ResolvedAddr::None => None,
+    }
+}
+
+fn apply_dns_records(
+    recs: &[ResolvedAddr],
+    cnt: usize,
+    out: &mut [ResolvedAddr; MAX_CANDIDATES],
+    out_len: &mut usize,
+) -> bool {
+    for &rec in recs.iter().take(cnt) {
+        push_unique(out, out_len, rec);
+    }
+    cnt > 0
+}
+
+fn take_dns_canon(src: &[u8], src_len: usize, dest: &mut [u8], dest_len: &mut usize) {
+    if src_len == 0 || src_len >= dest.len() {
+        return;
+    }
+    dest[..src_len].copy_from_slice(&src[..src_len]);
+    *dest_len = src_len;
+}
+
+#[allow(clippy::undocumented_unsafe_blocks, clippy::too_many_arguments)]
+fn send_dns_tcp(
+    ns: ResolvedAddr,
+    pkt: &[u8],
+    txid: u16,
+    qtype: u16,
+    out: &mut [ResolvedAddr; MAX_CANDIDATES],
+    out_len: &mut usize,
+    canon_out: &mut [u8],
+    canon_len: &mut usize,
+) -> Result<bool, c_int> {
+    let Some((dst_buf, dst_len, family)) = dns_sockaddr(ns) else {
+        return Ok(false);
+    };
+    let fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    if fd < 0 {
+        return Ok(false);
+    }
+    // SAFETY: `dst_buf` holds a sockaddr of `dst_len` bytes.
+    if unsafe { connect(fd, dst_buf.as_ptr().cast(), dst_len) } != 0 {
+        let _ = unsafe { close(fd) };
+        return Ok(false);
+    }
+    let mut framed = [0u8; 514];
+    if pkt.len() > 512 {
+        let _ = unsafe { close(fd) };
+        return Ok(false);
+    }
+    framed[0..2].copy_from_slice(&(pkt.len() as u16).to_be_bytes());
+    framed[2..2 + pkt.len()].copy_from_slice(pkt);
+    // SAFETY: connected stream; framed query is readable.
+    let sent = unsafe { send(fd, framed.as_ptr().cast(), 2 + pkt.len(), 0) };
+    if sent < 0 {
+        let _ = unsafe { close(fd) };
+        return Ok(false);
+    }
+    let mut pfd = pollfd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` writable.
+    if unsafe { poll(&mut pfd, 1, 3000) } <= 0 {
+        let _ = unsafe { close(fd) };
+        return Ok(false);
+    }
+    let mut hdr = [0u8; 2];
+    // SAFETY: `hdr` writable.
+    if unsafe { recv(fd, hdr.as_mut_ptr().cast(), 2, 0) } != 2 {
+        let _ = unsafe { close(fd) };
+        return Ok(false);
+    }
+    let resp_len = u16::from_be_bytes(hdr) as usize;
+    if resp_len == 0 || resp_len > 4096 {
+        let _ = unsafe { close(fd) };
+        return Ok(false);
+    }
+    let mut resp = [0u8; 4096];
+    let mut got = 0usize;
+    while got < resp_len {
+        let mut pfd2 = pollfd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        if unsafe { poll(&mut pfd2, 1, 3000) } <= 0 {
+            break;
+        }
+        let n = unsafe { recv(fd, resp.as_mut_ptr().add(got).cast(), resp_len - got, 0) };
+        if n <= 0 {
+            break;
+        }
+        got += n as usize;
+    }
+    let _ = unsafe { close(fd) };
+    if got < resp_len {
+        return Ok(false);
+    }
+    let mut recs = [ResolvedAddr::None; 16];
+    let mut cbuf = [0u8; 256];
+    let mut clen = 0usize;
+    match decode_dns_response_ex(
+        &resp[..resp_len],
+        txid,
+        qtype,
+        &mut recs,
+        &mut cbuf,
+        &mut clen,
+    ) {
+        DnsStatus::Ok(cnt) => {
+            take_dns_canon(&cbuf, clen, canon_out, canon_len);
+            Ok(apply_dns_records(&recs, cnt, out, out_len))
+        }
+        DnsStatus::NxDomain => Err(EAI_NONAME),
+        DnsStatus::TryAgain | DnsStatus::Truncated | DnsStatus::Fail => Ok(false),
+    }
+}
+
+#[allow(
+    clippy::undocumented_unsafe_blocks,
+    clippy::field_reassign_with_default,
+    clippy::too_many_arguments
+)]
+fn send_dns_udp(
+    ns: ResolvedAddr,
+    qname: &[u8],
+    qtype: u16,
+    txid: u16,
+    out: &mut [ResolvedAddr; MAX_CANDIDATES],
+    out_len: &mut usize,
+    canon_out: &mut [u8],
+    canon_len: &mut usize,
+) -> Result<bool, c_int> {
+    let mut pkt = [0u8; 512];
+    let Some(pkt_len) = encode_dns_query(txid, qname, qtype, &mut pkt) else {
+        return Ok(false);
     };
 
-    // Connect so the kernel drops replies from anyone other than this nameserver
-    // (matches the hardened `res_send` path).
+    let Some((dst_buf, dst_len, family)) = dns_sockaddr(ns) else {
+        return Ok(false);
+    };
+    let fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if fd < 0 {
+        return Err(EAI_SYSTEM);
+    }
+
+    // Explicit ephemeral source port (Kaminsky: port + txid entropy).
+    let sport = ephemeral_port();
+    let bind_rc = if family == AF_INET {
+        let bind_sa = sockaddr_in {
+            sin_family: AF_INET as sa_family_t,
+            sin_port: htons_u16(sport),
+            sin_addr: in_addr { s_addr: 0 },
+            sin_zero: [0; 8],
+        };
+        unsafe {
+            bind(
+                fd,
+                (&raw const bind_sa).cast(),
+                core::mem::size_of::<sockaddr_in>() as socklen_t,
+            )
+        }
+    } else {
+        let bind_sa = sockaddr_in6 {
+            sin6_family: AF_INET6 as sa_family_t,
+            sin6_port: htons_u16(sport),
+            sin6_flowinfo: 0,
+            sin6_addr: in6_addr { s6_addr: [0; 16] },
+            sin6_scope_id: 0,
+        };
+        // SAFETY: `bind_sa` is a valid IPv6 sockaddr for this socket.
+        unsafe {
+            bind(
+                fd,
+                (&raw const bind_sa).cast(),
+                core::mem::size_of::<sockaddr_in6>() as socklen_t,
+            )
+        }
+    };
+    if bind_rc != 0 {
+        // Fall back to kernel-chosen port.
+        let _ = bind_rc;
+    }
+
+    // Connect so the kernel drops replies from anyone other than this nameserver.
     // SAFETY: `dst_buf` holds a sockaddr of `dst_len` bytes for `ns`.
     if unsafe { connect(fd, dst_buf.as_ptr().cast(), dst_len) } != 0 {
-        // SAFETY: `fd` was opened above for this query.
         let _ = unsafe { close(fd) };
         return Ok(false);
     }
@@ -262,7 +424,7 @@ fn send_dns_udp(
             revents: 0,
         };
         // SAFETY: `pfd` is writable.
-        let prc = unsafe { poll(&mut pfd, 1, 1200 + attempt * 500) };
+        let prc = unsafe { poll(&mut pfd, 1, 800 + attempt * 400) };
         if prc <= 0 {
             continue;
         }
@@ -273,26 +435,41 @@ fn send_dns_udp(
             continue;
         }
         let mut recs = [ResolvedAddr::None; 16];
-        match decode_dns_response(&resp[..n as usize], txid, qtype, &mut recs) {
+        let mut cbuf = [0u8; 256];
+        let mut clen = 0usize;
+        match decode_dns_response_ex(
+            &resp[..n as usize],
+            txid,
+            qtype,
+            &mut recs,
+            &mut cbuf,
+            &mut clen,
+        ) {
             DnsStatus::Ok(cnt) => {
-                // SAFETY: `fd` opened above.
                 let _ = unsafe { close(fd) };
-                for &rec in recs.iter().take(cnt) {
-                    push_unique(out, out_len, rec);
-                }
-                return Ok(cnt > 0);
+                take_dns_canon(&cbuf, clen, canon_out, canon_len);
+                return Ok(apply_dns_records(&recs, cnt, out, out_len));
             }
             DnsStatus::NxDomain => {
-                // SAFETY: `fd` opened above.
                 let _ = unsafe { close(fd) };
                 return Err(EAI_NONAME);
             }
-            // Keep polling on decode failure / TryAgain — a single bad datagram
-            // must not abort an otherwise-valid lookup.
+            DnsStatus::Truncated => {
+                let _ = unsafe { close(fd) };
+                return send_dns_tcp(
+                    ns,
+                    &pkt[..pkt_len],
+                    txid,
+                    qtype,
+                    out,
+                    out_len,
+                    canon_out,
+                    canon_len,
+                );
+            }
             DnsStatus::TryAgain | DnsStatus::Fail => continue,
         }
     }
-    // SAFETY: `fd` opened above.
     let _ = unsafe { close(fd) };
     Ok(false)
 }
@@ -303,6 +480,8 @@ fn query_dns_nameservers(
     want_v6: bool,
     out: &mut [ResolvedAddr; MAX_CANDIDATES],
     out_len: &mut usize,
+    canon_out: &mut [u8],
+    canon_len: &mut usize,
 ) -> c_int {
     let mut ns_list = [ResolvedAddr::None; MAX_DNS_NAMESERVERS];
     let mut ns_cnt = 0usize;
@@ -314,15 +493,24 @@ fn query_dns_nameservers(
         ns_cnt = 1;
     }
 
-    // Independent random transaction IDs (not clock/pid-derived).
+    // Independent random transaction IDs (not clock/pid-derived). Fail closed
+    // if the kernel cannot provide entropy — never fall back to txid 0.
     let mut id_bytes = [0u8; 2];
     // SAFETY: `id_bytes` is a writable stack buffer.
-    let _ = unsafe { getrandom(id_bytes.as_mut_ptr().cast(), id_bytes.len() as size_t, 0) };
-    let base_id = u16::from_ne_bytes(id_bytes);
+    let n = unsafe { getrandom(id_bytes.as_mut_ptr().cast(), id_bytes.len() as size_t, 0) };
+    if (n as usize) < id_bytes.len() {
+        return EAI_AGAIN;
+    }
+    let base_id = {
+        let v = u16::from_ne_bytes(id_bytes);
+        if v == 0 { 0xA5A5 } else { v }
+    };
 
     let mut any_nxdomain = false;
     let mut any_fail = false;
-    for (idx, &ns) in ns_list.iter().take(ns_cnt).enumerate() {
+    // Cap nameserver fan-out so a hostile resolv.conf cannot stall forever
+    // (each NS does ≤2 UDP attempts at ≤1.2s plus optional TCP).
+    for (idx, &ns) in ns_list.iter().take(ns_cnt.min(2)).enumerate() {
         let mut answered = false;
         if want_v4 {
             match send_dns_udp(
@@ -332,6 +520,8 @@ fn query_dns_nameservers(
                 base_id.wrapping_add((idx as u16).wrapping_mul(2)),
                 out,
                 out_len,
+                canon_out,
+                canon_len,
             ) {
                 Ok(found) => answered |= found,
                 Err(EAI_NONAME) => any_nxdomain = true,
@@ -346,6 +536,8 @@ fn query_dns_nameservers(
                 base_id.wrapping_add((idx as u16).wrapping_mul(2).wrapping_add(1)),
                 out,
                 out_len,
+                canon_out,
+                canon_len,
             ) {
                 Ok(found) => answered |= found,
                 Err(EAI_NONAME) => any_nxdomain = true,
@@ -609,6 +801,12 @@ pub unsafe extern "C" fn getaddrinfo(
                         for &rec in raw_hosts.iter().take(hcnt) {
                             push_unique(&mut addrs, &mut addr_cnt, rec);
                         }
+                        if (hint.ai_flags & AI_CANONNAME) != 0
+                            && let Some(n) =
+                                lookup_hosts_canon(hosts_file.as_slice(), host, &mut canon_buf)
+                        {
+                            canon_len = n;
+                        }
                     }
                     if addr_cnt == 0 && is_localhost_ascii(host) {
                         if want_v4 {
@@ -631,6 +829,8 @@ pub unsafe extern "C" fn getaddrinfo(
                             want_v6,
                             &mut addrs,
                             &mut addr_cnt,
+                            &mut canon_buf,
+                            &mut canon_len,
                         );
                         if rc != 0 && addr_cnt == 0 {
                             return rc;
@@ -638,7 +838,9 @@ pub unsafe extern "C" fn getaddrinfo(
                     }
                 }
             }
-            if (hint.ai_flags & AI_CANONNAME) != 0 && host.len() < canon_buf.len() {
+            // Fall back to the query name when no CNAME / hosts canon was found.
+            if (hint.ai_flags & AI_CANONNAME) != 0 && canon_len == 0 && host.len() < canon_buf.len()
+            {
                 canon_buf[..host.len()].copy_from_slice(host);
                 canon_len = host.len();
             }
@@ -1262,6 +1464,30 @@ struct ProtoDbBuf {
 unsafe impl Sync for ProtoDbBuf {}
 
 static PROTO_CUR: SpinLock<EtcCursor> = SpinLock::new(EtcCursor::new());
+
+/// Acquires netdb cursor locks for `fork` lock bundling.
+pub(crate) fn lock_for_fork() {
+    HOST_CUR.lock_raw();
+    NET_CUR.lock_raw();
+    PROTO_CUR.lock_raw();
+    SERV_CUR.lock_raw();
+}
+
+/// Releases netdb locks acquired by [`lock_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold the locks via [`lock_for_fork`].
+pub(crate) unsafe fn unlock_for_fork() {
+    // SAFETY: reverse of `lock_for_fork`.
+    unsafe {
+        SERV_CUR.unlock_raw();
+        PROTO_CUR.unlock_raw();
+        NET_CUR.unlock_raw();
+        HOST_CUR.unlock_raw();
+    }
+}
+
 static PROTO_BUF: SyncCell<ProtoDbBuf> = SyncCell::new(ProtoDbBuf {
     name: [0; 64],
     aliases_buf: [[0; 64]; 8],
@@ -1286,18 +1512,18 @@ const BUILTIN_PROTOS: &[(&[u8], &[u8], c_int)] = &[
 /// Opens/rewinds protocol database (`/etc/protocols`) (`setprotoent(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setprotoent(stayopen: c_int) {
-    PROTO_CUR
-        .lock()
-        .open(c"/etc/protocols", 64 * 1024, stayopen != 0);
-    // SAFETY: static `PROTO_BUF`.
+    let mut cur = PROTO_CUR.lock();
+    cur.open(c"/etc/protocols", 64 * 1024, stayopen != 0);
+    // SAFETY: `PROTO_BUF` is process-static; written only under `PROTO_CUR`.
     unsafe { (*PROTO_BUF.as_ptr()).builtin_idx = 0 };
 }
 
 /// Closes protocol database (`/etc/protocols`) (`endprotoent(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn endprotoent() {
-    PROTO_CUR.lock().close();
-    // SAFETY: static `PROTO_BUF`.
+    let mut cur = PROTO_CUR.lock();
+    cur.close();
+    // SAFETY: `PROTO_BUF` is process-static; written only under `PROTO_CUR`.
     unsafe { (*PROTO_BUF.as_ptr()).builtin_idx = 0 };
 }
 

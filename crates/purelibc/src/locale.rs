@@ -226,14 +226,23 @@ pub unsafe extern "C" fn newlocale(
         set_errno(ENOENT);
         return null_mut();
     };
-    if !base.is_null() && base != LC_GLOBAL_LOCALE {
-        // SAFETY: `base` is valid per caller's contract.
-        if unsafe { (*base).managed } {
-            // SAFETY: update existing allocated object in place.
-            unsafe { (*base).utf8 = utf8 };
-            return base;
-        }
-    }
+    // POSIX: never mutate `base`; allocate a new object (dup + apply mask).
+    let base_utf8 = if base.is_null() {
+        false
+    } else if base == LC_GLOBAL_LOCALE {
+        GLOBAL_UTF8.load(Ordering::Acquire)
+    } else {
+        // SAFETY: `base` is a valid `locale_t` per caller contract.
+        unsafe { (*base).utf8 }
+    };
+    let result_utf8 = if category_mask == 0 {
+        base_utf8
+    } else if (category_mask & (LC_CTYPE_MASK | LC_ALL_MASK)) != 0 {
+        utf8
+    } else {
+        // Only `LC_CTYPE` / `LC_ALL` affect the encoding bit we track.
+        base_utf8
+    };
     let obj = malloc(core::mem::size_of::<LocaleObject>()).cast::<LocaleObject>();
     if obj.is_null() {
         return null_mut();
@@ -241,7 +250,7 @@ pub unsafe extern "C" fn newlocale(
     // SAFETY: newly allocated `LocaleObject`.
     unsafe {
         obj.write(LocaleObject {
-            utf8,
+            utf8: result_utf8,
             managed: true,
         });
     }
@@ -373,6 +382,18 @@ mod tests {
                 CStr::from_ptr(setlocale(LC_ALL, c"C".as_ptr())).to_bytes(),
                 b"C"
             );
+
+            // `newlocale` must copy `base`, never mutate it in place.
+            let base = newlocale(LC_ALL_MASK, c"C".as_ptr(), core::ptr::null_mut());
+            assert!(!base.is_null());
+            let base_utf8 = (*base).utf8;
+            let derived = newlocale(LC_ALL_MASK, c"C.UTF-8".as_ptr(), base);
+            assert!(!derived.is_null());
+            assert_ne!(base, derived);
+            assert_eq!((*base).utf8, base_utf8);
+            assert!((*derived).utf8);
+            freelocale(derived);
+            freelocale(base);
         }
     }
 }

@@ -117,6 +117,21 @@ static UTMPX_LOCK: Mutex<UtmpxState> = Mutex::new(UtmpxState {
     cur: utmpx::zeroed(),
 });
 
+/// Acquires utmpx state for `fork` lock bundling.
+pub(crate) fn lock_for_fork() {
+    UTMPX_LOCK.lock_raw();
+}
+
+/// Releases the lock acquired by [`lock_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold `UTMPX_LOCK` via [`lock_for_fork`].
+pub(crate) unsafe fn unlock_for_fork() {
+    // SAFETY: caller holds `UTMPX_LOCK`.
+    unsafe { UTMPX_LOCK.unlock_raw() };
+}
+
 static mut STATIC_UTMPX: utmpx = utmpx::zeroed();
 
 fn ensure_open(st: &mut UtmpxState, writable: bool) -> bool {
