@@ -44,6 +44,7 @@ name = "purelibc-arch"
 version = "0.1.0"
 dependencies = [
  "pure-syscall",
+ "purelibc-alloc",
  "purelibc-core",
 ]
 

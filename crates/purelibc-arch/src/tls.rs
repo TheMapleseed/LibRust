@@ -123,6 +123,9 @@ const fn align_up(val: usize, align: usize) -> usize {
 }
 
 unsafe fn mmap_anon(len: usize) -> *mut c_void {
+    // Honor the same soft `RLIMIT_DATA` / Rosetta budget gates as the libc `mmap`
+    // wrapper so TLS allocation cannot bypass OOM probe behavior.
+    purelibc_alloc::prepare_anon_mmap_growth();
     if !purelibc_core::mman::anon_mmap_try_reserve(len) {
         return null_mut();
     }

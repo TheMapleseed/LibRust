@@ -3,6 +3,24 @@
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+/// Tracks live soft-budget `PROT_NONE` anonymous maps so `munmap` only releases
+/// bytes that were actually charged (RW munmaps must not loosen the ceiling).
+const PROT_NONE_TRACK_SLOTS: usize = 256;
+
+struct ProtNoneTrack {
+    addr: AtomicUsize,
+    len: AtomicUsize,
+}
+
+#[allow(clippy::declare_interior_mutable_const)]
+const PROT_NONE_TRACK_INIT: ProtNoneTrack = ProtNoneTrack {
+    addr: AtomicUsize::new(0),
+    len: AtomicUsize::new(0),
+};
+
+static PROT_NONE_TRACK: [ProtNoneTrack; PROT_NONE_TRACK_SLOTS] =
+    [PROT_NONE_TRACK_INIT; PROT_NONE_TRACK_SLOTS];
+
 /// Soft ceiling on anonymous `PROT_NONE` virtual memory.
 ///
 /// Enabled only on hosts where VA-fill traps instead of returning `ENOMEM`
@@ -117,6 +135,92 @@ pub fn anon_prot_none_release(len: usize) {
         {
             return;
         }
+    }
+}
+
+/// Records a successful anonymous `PROT_NONE` mapping charged against the soft budget.
+///
+/// Returns `false` if the tracking table is full (bytes stay charged — safer tighter ceiling).
+pub fn anon_prot_none_register(addr: usize, len: usize) -> bool {
+    if addr == 0 || len == 0 || !anon_mmap_budget_enabled() {
+        return false;
+    }
+    for slot in &PROT_NONE_TRACK {
+        if slot
+            .addr
+            .compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            slot.len.store(len, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+/// Releases soft-budget charge for any tracked anonymous `PROT_NONE` range overlapping
+/// `[addr, addr + len)`.
+///
+/// Handles partial `munmap` (e.g. libc-test `malloc-brk-fail` freeing the tail of a
+/// fill region) by shrinking or splitting tracked entries. Non-overlapping (e.g. RW)
+/// munmaps do not loosen the ceiling.
+pub fn anon_prot_none_release_range(addr: usize, len: usize) {
+    if addr == 0 || len == 0 || !anon_mmap_budget_enabled() {
+        return;
+    }
+    let Some(unmap_end) = addr.checked_add(len) else {
+        return;
+    };
+    // Collect split tails that need a free slot after the main pass.
+    let mut splits: [(usize, usize); 4] = [(0, 0); 4];
+    let mut split_n = 0usize;
+
+    for slot in &PROT_NONE_TRACK {
+        let cur_addr = slot.addr.load(Ordering::Acquire);
+        if cur_addr == 0 {
+            continue;
+        }
+        let cur_len = slot.len.load(Ordering::Acquire);
+        let Some(cur_end) = cur_addr.checked_add(cur_len) else {
+            continue;
+        };
+        let lo = cur_addr.max(addr);
+        let hi = cur_end.min(unmap_end);
+        if lo >= hi {
+            continue;
+        }
+        if slot
+            .addr
+            .compare_exchange(cur_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            continue;
+        }
+        slot.len.store(0, Ordering::Release);
+        let overlap = hi - lo;
+        anon_prot_none_release(overlap);
+
+        // Left remnant `[cur_addr, lo)`.
+        if lo > cur_addr {
+            let left_len = lo - cur_addr;
+            if !anon_prot_none_register(cur_addr, left_len) {
+                // Table full: keep bytes charged (safer tighter ceiling).
+            }
+        }
+        // Right remnant `[hi, cur_end)` — may need a deferred slot if left also remains.
+        if hi < cur_end {
+            let right_len = cur_end - hi;
+            if split_n < splits.len() {
+                splits[split_n] = (hi, right_len);
+                split_n += 1;
+            } else if !anon_prot_none_register(hi, right_len) {
+                // Dropped tracking; charge already released for overlap only.
+            }
+        }
+    }
+
+    for &(a, l) in splits.iter().take(split_n) {
+        let _ = anon_prot_none_register(a, l);
     }
 }
 

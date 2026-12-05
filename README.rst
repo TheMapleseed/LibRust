@@ -1,0 +1,370 @@
+==========
+LibRust
+==========
+
+**LibRust** (crate family **purelibc**) is a Linux C standard library written in
+Rust on raw system calls. It is intended as a **drop-in static libc** for
+freestanding and fully static Linux programs: no glibc, no musl, and no
+``libc`` crate in the final link.
+
+Status
+======
+
+- **Target OS:** Linux only (``x86_64`` and ``aarch64``).
+- **Host OS for development:** any machine with Docker (including macOS). Purelibc
+  has no macOS/Windows syscall ABI; all builds and tests run in Linux containers
+  or on Linux CI runners.
+- **Compliance gate:** upstream `libc-test`_ plus the in-repo ``scripts/check.sh``
+  suite. Latest local matrix results are recorded in ``TEST_RESULTS.kdl``.
+- **Compilers exercised:** GCC and Clang, on both ``linux/arm64`` and
+  ``linux/amd64``.
+
+.. _libc-test: https://repo.or.cz/libc-test.git
+
+What you get
+============
+
+======= ================================================================
+Surface What it is
+======= ================================================================
+Headers ``include/`` — freestanding C ABI headers (no glibc/musl includes)
+Archive ``libpurelibc_c.a`` — static library with C symbols + CRT ``_start``
+Wrapper ``scripts/purelibc-cc`` — compile/link C as if it were a system CC
+Rust API ``purelibc`` crate — callable from ``#![no_std]`` Rust as well
+======= ================================================================
+
+A C program linked with ``purelibc-cc`` should have:
+
+- no ``DT_NEEDED`` shared libraries,
+- no ``PT_INTERP`` dynamic loader,
+- no ``GLIBC_*`` / ``libc.so`` / ``ld-linux`` / ``ld-musl`` strings,
+- no undefined ``U`` symbols in ``nm``.
+
+Non-goals
+=========
+
+- Native macOS, iOS, Windows, or WASI libc.
+- Shipping a dynamic ``libc.so`` / ELF interpreter as the primary product.
+- Bit-identical glibc internals (we aim for **ABI/behavior** compatibility for
+  the surfaces libc-test and the headers cover).
+- Replacing every GNU extension under the sun on day one.
+
+Repository layout
+=================
+
+::
+
+   crates/
+     pure-syscall/       Raw Linux syscalls by architecture
+     purelibc-core/      Safe algorithms (math, printf guts, strings, …)
+     purelibc-alloc/     Heap + spinlocks
+     purelibc-arch/      Asm, TLS, setjmp, fenv, CRT pieces
+     purelibc/           C ABI surface (stdio, pthread, net, dlfcn, …)
+     purelibc-archive/   Builds libpurelibc_c.a (export-symbols + crt)
+     libc-pure/          Thin packaging / re-exports as needed
+   include/              Public C headers
+   scripts/              check, libc-test, Docker, compiler wrapper, matrix
+   docker/               Debian Bookworm + Rust + gcc/clang image
+   examples/             Freestanding Rust hello / smoke binary
+   abi/                  ABI notes / audit helpers
+   TEST_RESULTS.kdl      Last matrix summary (auto-generated)
+   .github/workflows/    CI (this repo + reusable consumer workflow)
+
+Requirements
+============
+
+Local (recommended path)
+------------------------
+
+- Docker (OrbStack, Docker Desktop, or engine) with ability to
+  ``--cap-add=SYS_ADMIN`` (needed for libc-test ``pivot_root``).
+- Git, for cloning ``libc-test`` on first run.
+
+Inside the image (provided by ``docker/Dockerfile``)
+---------------------------------------------------
+
+- Rust toolchain (``rustc`` / ``cargo``, edition **2024**)
+- ``rustfmt``, ``clippy``
+- ``gcc`` and ``clang``
+- ``binutils`` (``readelf``, ``nm``)
+
+Quick start
+===========
+
+Build the static archive
+------------------------
+
+On macOS or Linux with Docker::
+
+   ./scripts/in-docker.sh cargo build -p purelibc-archive --release
+
+The archive lands at ``$CARGO_TARGET_DIR/release/libpurelibc_c.a``
+(default volume: ``/cargo-target`` inside the container).
+
+Compile a C program (no glibc/musl)
+----------------------------------
+
+::
+
+   ./scripts/in-docker.sh sh -c '
+     export PURELIBC_CC_HOST=gcc   # or clang
+     cat > /tmp/hi.c <<EOF
+   #include <stdio.h>
+   int main(void) {
+       puts("hello from purelibc");
+       return 0;
+   }
+   EOF
+     /work/scripts/purelibc-cc -O2 -o /tmp/hi /tmp/hi.c
+     /tmp/hi
+   '
+
+``PURELIBC_CC_HOST`` selects the host C compiler that ``purelibc-cc`` drives
+(``gcc`` or ``clang``). Headers come only from ``include/``; the link is
+``-nostdlib -static`` against ``libpurelibc_c.a``.
+
+Rust freestanding example
+-------------------------
+
+::
+
+   ./scripts/in-docker.sh cargo build -p freestanding-hello --release
+   ./scripts/in-docker.sh sh -c '/cargo-target/release/freestanding-hello'
+
+Architecture choice
+-------------------
+
+::
+
+   # native arm64 container (default on Apple Silicon hosts)
+   ./scripts/in-docker.sh …
+
+   # x86_64 container (Rosetta / qemu as provided by your Docker engine)
+   PLATFORM=linux/amd64 ./scripts/in-docker.sh …
+
+Testing
+=======
+
+Full in-tree check
+------------------
+
+``scripts/check.sh`` runs fmt, clippy (``-D warnings``), unit tests, freestanding
+ELF audits, multi-file C11 integration via ``purelibc-cc``, and related gates::
+
+   ./scripts/in-docker.sh sh scripts/check.sh
+   PLATFORM=linux/amd64 ./scripts/in-docker.sh sh scripts/check.sh
+
+Upstream libc-test
+------------------
+
+::
+
+   PURELIBC_CC_HOST=gcc   ./scripts/in-docker.sh sh scripts/run-libc-test.sh
+   PURELIBC_CC_HOST=clang ./scripts/in-docker.sh sh scripts/run-libc-test.sh
+
+The harness builds a tmpfs root, drops privileges, and runs the suite under
+``unshare`` / ``pivot_root`` so ``statvfs("/")`` and ``RLIMIT_NPROC`` behave as
+the tests expect.
+
+Full matrix (what ``TEST_RESULTS.kdl`` records)
+-----------------------------------------------
+
+::
+
+   ./scripts/run-test-matrix.sh
+
+Default matrix:
+
+- platforms: ``linux/arm64``, ``linux/amd64``
+- compilers: ``gcc``, ``clang``
+- suites: ``check``, ``libc-test``
+
+Override with environment variables::
+
+   PLATFORMS="linux/amd64" COMPILERS="clang" SUITES="libc-test" \
+     ./scripts/run-test-matrix.sh
+
+Results are written to **``TEST_RESULTS.kdl``** at the repository root.
+
+Continuous integration (GitHub Actions)
+=======================================
+
+This repository
+---------------
+
+Workflows under ``.github/workflows/``:
+
+============= ============================================================
+Workflow      Role
+============= ============================================================
+``ci.yml``    Runs on push / pull_request to ``main`` (and manual dispatch)
+``reusable-ci.yml``
+              Reusable workflow other repositories can ``workflow_call``
+============= ============================================================
+
+Jobs cover ``linux/amd64`` and ``linux/arm64`` runners where available, with
+``gcc`` and ``clang``, running ``check`` and ``libc-test``. Artifacts include
+``TEST_RESULTS.kdl`` when the matrix job produces one.
+
+**Billing:** GitHub Actions minutes are charged to **whoever owns the
+repository that runs the workflow** (this fork, or your org). Public
+repositories on GitHub-hosted runners follow GitHub’s current public-repo
+policy; private repositories consume the owner’s plan minutes. LibRust does
+not proxy or bill CI for you — use your own GitHub org, GitHub Enterprise,
+or self-hosted runners and pay GitHub (or your cloud) directly.
+
+Using LibRust CI from another repository
+----------------------------------------
+
+Point a workflow in **your** repo at the reusable workflow. Authentication is
+ordinary GitHub Actions: public reusable workflows need no special token; private
+source repos need a token/PAT with ``actions:read`` (or org access) that **you**
+configure as a secret.
+
+Example (public LibRust, your app repo). A copy-paste template also lives at
+``examples/github-consumer-ci.yml``::
+
+   # .github/workflows/purelibc.yml  (in YOUR repository)
+   name: purelibc gate
+
+   on:
+     push:
+     pull_request:
+     workflow_dispatch:
+
+   jobs:
+     librust:
+       uses: TheMapleseed/LibRust/.github/workflows/reusable-ci.yml@main
+       with:
+         librust_repository: TheMapleseed/LibRust
+         librust_ref: main          # pin a tag or commit SHA for releases
+         run_check: true
+         run_libc_test: true
+         compilers: "gcc clang"
+         # Optional: restrict arches / runners you pay for
+         # runner_platforms: ubuntu-latest|linux/amd64
+       secrets:
+         # Optional — only if your runners hit Docker Hub rate limits
+         DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+         DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+Pin the reusable workflow itself as well as ``librust_ref``::
+
+   uses: TheMapleseed/LibRust/.github/workflows/reusable-ci.yml@<commit-sha>
+
+Self-hosted / paid runners
+--------------------------
+
+Pass your runner label as the left-hand side of ``runner_platforms``::
+
+   jobs:
+     librust:
+       uses: TheMapleseed/LibRust/.github/workflows/reusable-ci.yml@main
+       with:
+         librust_ref: main
+         runner_platforms: self-hosted|linux/amd64
+
+Or run ``scripts/run-test-matrix.sh`` / ``scripts/in-docker.sh`` on any Linux
+agent with Docker. Registry logins, caches, and private submodules use **your**
+``${{ secrets.* }}`` — LibRust never needs them for the default public path.
+
+Caches and credentials checklist
+--------------------------------
+
+- **GitHub Actions cache / OIDC / package registries:** configure in *your*
+  workflow or org settings; the reusable workflow does not embed third-party
+  cloud keys.
+- **Private fork of LibRust:** grant the calling workflow access under GitHub →
+  Settings → Actions → General → Access, and pass a fine-scoped token if
+  required by your org policy.
+- **Docker Hub rate limits:** use a personal or org Docker Hub login secret on
+  *your* runners if pulls are throttled; the default image is built from
+  ``docker/Dockerfile`` (``rust:1-bookworm`` + clang).
+
+Crate map (Rust)
+================
+
+================== ========================================================
+Crate              Responsibility
+================== ========================================================
+``pure-syscall``   Architecture-specific syscall numbers and wrappers
+``purelibc-core``  ``#![forbid(unsafe_code)]`` algorithms and constants
+``purelibc-alloc`` ``malloc`` family, ``GlobalAlloc``, locks
+``purelibc-arch``  TLS, setjmp, fenv, CRT ``_start``, asm shims
+``purelibc``       Public C ABI modules (stdio, pthread, net, ``dlfcn``, …)
+``purelibc-archive`` Emits ``libpurelibc_c.a`` with ``export-symbols`` + ``crt``
+``libc`` (``libc-pure``)
+                   Compatibility naming / re-export package as needed
+================== ========================================================
+
+Important feature flags on ``purelibc``:
+
+- ``export-symbols`` — export real C names (``malloc``, ``write``, …). Enable
+  only in the final archive or freestanding binary; **never** in unit tests
+  that still link the host libc.
+- ``crt`` — provide process ``_start``.
+
+Environment variables
+=====================
+
+==================== ======================================================
+Variable             Meaning
+==================== ======================================================
+``PLATFORM``         Docker platform for ``in-docker.sh`` (default
+                     ``linux/arm64``)
+``CARGO_TARGET_DIR`` Cargo target directory (container default
+                     ``/cargo-target``)
+``PURELIBC_CC_HOST`` Host C compiler for ``purelibc-cc`` (``gcc`` / ``clang``)
+``PURELIBC_REBUILD`` Set to ``1`` to force rebuilding ``libpurelibc_c.a``
+``LIBC_TEST_DIR``    Override libc-test checkout path
+``PLATFORMS`` / ``COMPILERS`` / ``SUITES``
+                     Matrix overrides for ``run-test-matrix.sh``
+==================== ======================================================
+
+Design notes
+============
+
+- **Edition:** Rust 2024; workspace ``rust-version`` is set in the root
+  ``Cargo.toml``.
+- **Panic:** ``abort`` in ``dev`` and ``release`` (no unwinding across the C ABI).
+- **Dynamic linking:** in-process ELF ``dlopen`` / ``dlsym`` / TLS (including
+  TLSDESC paths used by Clang on aarch64) enough for libc-test DSOs — not a
+  full glibc ``ld.so`` replacement.
+- **Rosetta / VirtualApple:** soft anonymous ``PROT_NONE`` budgeting and
+  ``RLIMIT_DATA`` handling exist so OOM probes return ``ENOMEM`` instead of
+  trapping under Apple’s x86_64 emulation. Real Linux kernels keep the normal
+  syscall path.
+
+Contributing / development loop
+===============================
+
+1. Prefer ``./scripts/in-docker.sh`` for all builds and tests.
+2. Keep warnings denied (``RUSTFLAGS=-D warnings``, clippy ``-D warnings``).
+3. After behavioral changes, run at least::
+
+     PURELIBC_CC_HOST=gcc ./scripts/in-docker.sh sh scripts/run-libc-test.sh
+
+4. For a release-quality signal, run ``./scripts/run-test-matrix.sh`` and commit
+   the updated ``TEST_RESULTS.kdl`` when you intend to publish a status snapshot.
+
+Known gaps
+==========
+
+Security and loader hardening reviews have identified follow-ups (concurrent
+``dlopen`` locking, TLSDESC register preservation on x86_64, unified
+``RLIMIT_DATA`` flags, main-module DTV wiring, etc.). Treat production use as
+**Linux static libc with an active hardening backlog**, not as a finished
+auditor-certified glibc substitute.
+
+License
+=======
+
+No ``LICENSE`` file is present in-tree yet. Confirm licensing with the
+maintainers before redistributing binaries or embedding LibRust in a product.
+
+Links
+=====
+
+- Source: https://github.com/TheMapleseed/LibRust
+- Upstream libc-test: https://repo.or.cz/libc-test.git
+- Matrix results: ``TEST_RESULTS.kdl``

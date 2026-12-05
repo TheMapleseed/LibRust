@@ -1,0 +1,31 @@
+# Copy this file into YOUR repository as `.github/workflows/purelibc.yml`
+# (or merge the `jobs.librust` block into an existing workflow).
+#
+# Minutes and secrets belong to YOUR GitHub org/user plan — not LibRust.
+name: purelibc gate
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  librust:
+    uses: TheMapleseed/LibRust/.github/workflows/reusable-ci.yml@main
+    with:
+      librust_repository: TheMapleseed/LibRust
+      # Prefer a tag or commit SHA for reproducible gates:
+      librust_ref: main
+      run_check: true
+      run_libc_test: true
+      compilers: "gcc clang"
+      # Default covers amd64 + arm64 GitHub-hosted runners. Narrow to control cost:
+      # runner_platforms: ubuntu-latest|linux/amd64
+      runner_platforms: ubuntu-latest|linux/amd64,ubuntu-24.04-arm|linux/arm64
+      fail_fast: false
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

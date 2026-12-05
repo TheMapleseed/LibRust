@@ -13,6 +13,7 @@ crt = []
 
 [dependencies]
 pure-syscall = { path = "../pure-syscall" }
+purelibc-alloc = { path = "../purelibc-alloc" }
 purelibc-core = { path = "../purelibc-core" }
 
 [lints]

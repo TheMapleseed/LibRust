@@ -22,7 +22,7 @@ use core::mem::size_of;
 use core::ptr::{self, null_mut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use pure_syscall::{decode, nr, syscall0, syscall1, syscall2, syscall3, syscall6};
+use pure_syscall::{decode, nr, syscall0, syscall1, syscall2, syscall3, syscall4, syscall6};
 use purelibc_core::errno::{EINVAL, ENOMEM, set_errno};
 use purelibc_core::mman::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use purelibc_core::signal::SIGABRT;
@@ -126,18 +126,15 @@ fn class_for(size: usize) -> Option<u32> {
     }
 }
 
-/// Set by `setrlimit(RLIMIT_DATA)` so the allocator and the `mmap` wrapper share
-/// one process-local view (avoids duplicate `static` copies across rlibs).
-static DATA_LIMIT_ZERO: AtomicBool = AtomicBool::new(false);
-
 /// Ensures the Rosetta soft-budget policy has been decided for this process.
 static ANON_BUDGET_POLICY_READY: AtomicBool = AtomicBool::new(false);
 
 /// Records the soft `RLIMIT_DATA` value after a successful `setrlimit`/`prlimit`.
+///
+/// Single source of truth lives in [`purelibc_core::mman`] so the allocator,
+/// `mmap` wrapper, and TLS paths cannot drift.
 pub fn notify_rlimit_data(cur: u64) {
-    let exhausted = cur == 0;
-    DATA_LIMIT_ZERO.store(exhausted, Ordering::Release);
-    purelibc_core::mman::set_data_limit_exhausted(exhausted);
+    purelibc_core::mman::set_data_limit_exhausted(cur == 0);
 }
 
 /// Enables the soft anonymous `PROT_NONE` budget on Rosetta / VirtualApple only.
@@ -155,6 +152,23 @@ pub fn ensure_anon_mmap_budget_policy() {
     ANON_BUDGET_POLICY_READY.store(true, Ordering::Release);
 }
 
+/// Prepares anonymous growth paths (heap / TLS / `mmap`) with soft-budget policy
+/// and a kernel `RLIMIT_DATA` sync when the soft-zero flag is not already set.
+pub fn prepare_anon_mmap_growth() {
+    ensure_anon_mmap_budget_policy();
+    if purelibc_core::mman::data_limit_exhausted() {
+        return;
+    }
+    // `RLIMIT_DATA == 2` on Linux.
+    const RLIMIT_DATA: usize = 2;
+    let mut old = [0u64; 2];
+    // SAFETY: null new-limit; `old` is a writable `rlimit` pair.
+    let raw = unsafe { syscall4(nr::PRLIMIT64, 0, RLIMIT_DATA, 0, old.as_mut_ptr() as usize) };
+    if decode(raw).is_ok() && old[0] == 0 {
+        notify_rlimit_data(0);
+    }
+}
+
 fn host_needs_anon_mmap_budget() -> bool {
     contains_ascii_ci(b"/proc/cpuinfo", b"VirtualApple")
         || contains_ascii_ci(b"/proc/version", b"rosetta")
@@ -165,7 +179,7 @@ fn contains_ascii_ci(path: &[u8], needle: &[u8]) -> bool {
     const O_RDONLY: usize = 0;
     const O_CLOEXEC: usize = 0x8_0000;
     let mut path_buf = [0u8; 64];
-    if path.is_empty() || path.len() >= path_buf.len() {
+    if path.is_empty() || path.len() >= path_buf.len() || needle.is_empty() {
         return false;
     }
     path_buf[..path.len()].copy_from_slice(path);
@@ -182,6 +196,10 @@ fn contains_ascii_ci(path: &[u8], needle: &[u8]) -> bool {
         return false;
     };
     let mut buf = [0u8; 4096];
+    // Retain an overlap window so a needle split across two reads is still found.
+    let overlap = needle.len().saturating_sub(1).min(63);
+    let mut carry = [0u8; 64];
+    let mut carry_len = 0usize;
     let mut found = false;
     loop {
         // SAFETY: `fd` is open; `buf` is a writable stack buffer.
@@ -192,10 +210,17 @@ fn contains_ascii_ci(path: &[u8], needle: &[u8]) -> bool {
         if n == 0 {
             break;
         }
-        if find_ascii_ci(&buf[..n], needle) {
+        let mut window = [0u8; 4096 + 64];
+        window[..carry_len].copy_from_slice(&carry[..carry_len]);
+        window[carry_len..carry_len + n].copy_from_slice(&buf[..n]);
+        let total = carry_len + n;
+        if find_ascii_ci(&window[..total], needle) {
             found = true;
             break;
         }
+        carry_len = overlap.min(total);
+        let start = total - carry_len;
+        carry[..carry_len].copy_from_slice(&window[start..total]);
     }
     // SAFETY: `fd` was opened above and is not used after this close.
     let _ = unsafe { syscall1(nr::CLOSE, fd) };
@@ -227,10 +252,10 @@ fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn map_anonymous(len: usize) -> Option<*mut u8> {
-    ensure_anon_mmap_budget_policy();
+    prepare_anon_mmap_growth();
     // When `RLIMIT_DATA` is zero (libc-test OOM probes), fail before the syscall —
     // Rosetta traps on those failures instead of returning `ENOMEM`.
-    if DATA_LIMIT_ZERO.load(Ordering::Acquire) {
+    if purelibc_core::mman::data_limit_exhausted() {
         return None;
     }
     if !purelibc_core::mman::anon_mmap_try_reserve(len) {
@@ -341,7 +366,8 @@ fn alloc_large(size: usize) -> Option<*mut u8> {
 fn alloc_block(heap: &mut Heap, size: usize) -> Option<*mut u8> {
     // After Rosetta soft VA-fill, refuse even already-mapped arena capacity so
     // libc-test sees the same `ENOMEM` a real full address space would produce.
-    if DATA_LIMIT_ZERO.load(Ordering::Acquire) || purelibc_core::mman::anon_va_soft_exhausted() {
+    if purelibc_core::mman::data_limit_exhausted() || purelibc_core::mman::anon_va_soft_exhausted()
+    {
         return None;
     }
     match class_for(size) {

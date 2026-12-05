@@ -1,0 +1,32 @@
+# LibRust in-repo CI. Delegates to the reusable workflow so the same path is
+# exercised here and by downstream callers.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  librust:
+    uses: ./.github/workflows/reusable-ci.yml
+    with:
+      librust_repository: ${{ github.repository }}
+      librust_ref: ${{ github.sha }}
+      run_check: true
+      run_libc_test: true
+      compilers: "gcc clang"
+      runner_platforms: ubuntu-latest|linux/amd64,ubuntu-24.04-arm|linux/arm64
+      fail_fast: false
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

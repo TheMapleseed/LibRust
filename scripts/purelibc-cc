@@ -145,33 +145,37 @@ clang_cflags() {
     esac
 }
 
-if [ "$mode" = "compile" ]; then
-    # shellcheck disable=SC2046
-    exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" $(clang_cflags) "$@"
-fi
-
-# Shared objects used by libc-test are self-contained (TLS/globals only). Do not
-# pull in libpurelibc_c.a or force -static — that produces unusable DSOs.
 # Prefer traditional TLS GD (`__tls_get_addr`) over TLSDESC for portability of
 # the in-process loader. GCC names differ by arch: aarch64 uses `trad`,
 # x86_64 uses `gnu` (avoid `gnu2` / `desc` TLSDESC dialects). Clang has no
 # `-mtls-dialect` and defaults to a `__tls_get_addr` dialect we can load.
-if [ "$shared" -eq 1 ]; then
-    set -- -nostdinc -isystem "$INCLUDE_DIR" -nostdlib "$@"
+# Apply on both `-c` and `-shared` so objects and DSOs agree.
+tls_dialect_flags() {
     cc_base="$(basename "$CC_BIN")"
     case "$cc_base" in
         clang*)
-            exec "$CC_BIN" "$@"
             ;;
         *)
             machine="$("$CC_BIN" -dumpmachine 2>/dev/null || true)"
             case "$machine" in
-                aarch64*|arm64*) tls_dialect=trad ;;
-                *) tls_dialect=gnu ;;
+                aarch64*|arm64*) printf '%s\n' -mtls-dialect=trad ;;
+                *) printf '%s\n' -mtls-dialect=gnu ;;
             esac
-            exec "$CC_BIN" -mtls-dialect="$tls_dialect" "$@"
             ;;
     esac
+}
+
+if [ "$mode" = "compile" ]; then
+    # shellcheck disable=SC2046
+    exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" $(clang_cflags) $(tls_dialect_flags) "$@"
+fi
+
+# Shared objects used by libc-test are self-contained (TLS/globals only). Do not
+# pull in libpurelibc_c.a or force -static — that produces unusable DSOs.
+if [ "$shared" -eq 1 ]; then
+    # shellcheck disable=SC2046
+    exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib \
+        $(clang_cflags) $(tls_dialect_flags) "$@"
 fi
 
 if [ ! -f "$ARCHIVE" ] || [ "${PURELIBC_REBUILD:-0}" = "1" ]; then
@@ -182,8 +186,9 @@ fi
 cc_base="$(basename "$CC_BIN")"
 case "$cc_base" in
     clang*)
+        # shellcheck disable=SC2046
         exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib -static \
-            -Wl,--export-dynamic -Wl,-no-pie "$@" -x none "$ARCHIVE"
+            $(clang_cflags) -Wl,--export-dynamic -Wl,-no-pie "$@" -x none "$ARCHIVE"
         ;;
     *)
         exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib -static -no-pie \

@@ -1,0 +1,221 @@
+# Reusable LibRust / purelibc CI.
+#
+# Other repositories can call this workflow; Actions minutes are billed to the
+# *calling* repository owner. No LibRust-owned cloud credentials are required
+# for the default public path.
+#
+# Example (in YOUR repository):
+#
+#   jobs:
+#     purelibc:
+#       uses: TheMapleseed/LibRust/.github/workflows/reusable-ci.yml@main
+#       with:
+#         librust_ref: main          # pin a tag/SHA in production
+#         run_check: true
+#         run_libc_test: true
+#         compilers: "gcc clang"
+#       secrets:
+#         DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}  # optional
+#         DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}        # optional
+#
+name: Reusable LibRust CI
+
+on:
+  workflow_call:
+    inputs:
+      librust_repository:
+        description: GitHub repository that contains LibRust (owner/name)
+        type: string
+        default: TheMapleseed/LibRust
+      librust_ref:
+        description: Git ref (branch, tag, or SHA) of LibRust to test
+        type: string
+        default: main
+      run_check:
+        description: Run scripts/check.sh
+        type: boolean
+        default: true
+      run_libc_test:
+        description: Run scripts/run-libc-test.sh
+        type: boolean
+        default: true
+      compilers:
+        description: Space-separated host C compilers (gcc and/or clang)
+        type: string
+        default: "gcc clang"
+      # Comma-separated runner|platform pairs.
+      # Example: ubuntu-latest|linux/amd64,ubuntu-24.04-arm|linux/arm64
+      runner_platforms:
+        description: Comma-separated runs-on|docker-platform pairs
+        type: string
+        default: ubuntu-latest|linux/amd64,ubuntu-24.04-arm|linux/arm64
+      fail_fast:
+        description: Cancel remaining matrix cells on first failure
+        type: boolean
+        default: false
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.build.outputs.matrix }}
+    steps:
+      - id: build
+        shell: bash
+        env:
+          RUNNER_PLATFORMS: ${{ inputs.runner_platforms }}
+          COMPILERS: ${{ inputs.compilers }}
+          RUN_CHECK: ${{ inputs.run_check }}
+          RUN_LIBC_TEST: ${{ inputs.run_libc_test }}
+        run: |
+          set -euo pipefail
+
+          : > /tmp/suites.txt
+          if [ "${RUN_CHECK}" = "true" ]; then printf '%s\n' check >> /tmp/suites.txt; fi
+          if [ "${RUN_LIBC_TEST}" = "true" ]; then printf '%s\n' libc-test >> /tmp/suites.txt; fi
+          if [ ! -s /tmp/suites.txt ]; then
+            echo "at least one of run_check / run_libc_test must be true" >&2
+            exit 1
+          fi
+
+          : > /tmp/compilers.txt
+          printf '%s\n' ${COMPILERS} >> /tmp/compilers.txt
+
+          : > /tmp/pairs.txt
+          # Trailing newline matters: `read` must see EOF after the last pair.
+          printf '%s\n' "${RUNNER_PLATFORMS}" | tr ',' '\n' | while IFS= read -r pair || [ -n "${pair}" ]; do
+            [ -z "$pair" ] && continue
+            runner="${pair%%|*}"
+            platform="${pair#*|}"
+            if [ -z "$runner" ] || [ -z "$platform" ] || [ "$runner" = "$pair" ]; then
+              echo "invalid runner|platform pair: $pair" >&2
+              exit 1
+            fi
+            printf '%s\t%s\n' "$runner" "$platform"
+          done > /tmp/pairs.txt
+
+          if [ ! -s /tmp/pairs.txt ]; then
+            echo "runner_platforms produced no pairs" >&2
+            exit 1
+          fi
+
+          first=1
+          printf '[' > /tmp/matrix.json
+          while IFS="$(printf '\t')" read -r runner platform; do
+            # Re-open compiler/suite lists per platform (shell redirects are one-shot).
+            while IFS= read -r compiler; do
+              [ -z "$compiler" ] && continue
+              while IFS= read -r suite; do
+                [ -z "$suite" ] && continue
+                if [ "$first" -eq 0 ]; then printf ',' >> /tmp/matrix.json; fi
+                first=0
+                printf '{"runner":"%s","platform":"%s","compiler":"%s","suite":"%s"}' \
+                  "$runner" "$platform" "$compiler" "$suite" >> /tmp/matrix.json
+              done < /tmp/suites.txt
+            done < /tmp/compilers.txt
+          done < /tmp/pairs.txt
+          printf ']' >> /tmp/matrix.json
+          echo "matrix=$(cat /tmp/matrix.json)" >> "$GITHUB_OUTPUT"
+          cat /tmp/matrix.json
+
+  test:
+    name: ${{ matrix.platform }} / ${{ matrix.compiler }} / ${{ matrix.suite }}
+    needs: generate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: ${{ inputs.fail_fast }}
+      matrix:
+        include: ${{ fromJSON(needs.generate.outputs.matrix) }}
+    steps:
+      - name: Checkout LibRust
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.librust_repository }}
+          ref: ${{ inputs.librust_ref }}
+
+      - name: Optional Docker Hub login
+        if: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up QEMU (cross-arch containers on amd64 hosts)
+        if: ${{ runner.arch == 'X64' && contains(matrix.platform, 'arm64') }}
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Run suite
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          PURELIBC_CC_HOST: ${{ matrix.compiler }}
+        run: |
+          set -eux
+          case "${{ matrix.suite }}" in
+            check)
+              ./scripts/in-docker.sh sh scripts/check.sh
+              ;;
+            libc-test)
+              ./scripts/in-docker.sh sh scripts/run-libc-test.sh
+              ;;
+            *)
+              echo "unknown suite: ${{ matrix.suite }}" >&2
+              exit 2
+              ;;
+          esac
+
+      - name: Upload failure log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fail-${{ strategy.job-index }}-${{ matrix.compiler }}-${{ matrix.suite }}
+          path: TEST_RESULTS.last-fail.log
+          if-no-files-found: ignore
+
+  summarize:
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write CI result KDL
+        env:
+          OVERALL: ${{ needs.test.result }}
+          REPO: ${{ inputs.librust_repository }}
+          REF: ${{ inputs.librust_ref }}
+        run: |
+          set -eux
+          date_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          status="fail"
+          if [ "${OVERALL}" = "success" ]; then status="pass"; fi
+          cat > TEST_RESULTS.ci.kdl <<EOF
+          // Generated by GitHub Actions reusable-ci.yml
+          test-results {
+            generated "${date_utc}"
+            overall "${status}"
+            source "github-actions"
+            librust_repository "${REPO}"
+            librust_ref "${REF}"
+            caller_repository "${{ github.repository }}"
+            workflow "${{ github.workflow }}"
+            run_id "${{ github.run_id }}"
+            matrix_result "${OVERALL}"
+          }
+          EOF
+          cat TEST_RESULTS.ci.kdl
+
+      - name: Upload CI result KDL
+        uses: actions/upload-artifact@v4
+        with:
+          name: TEST_RESULTS.ci.kdl
+          path: TEST_RESULTS.ci.kdl

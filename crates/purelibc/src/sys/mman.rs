@@ -43,17 +43,7 @@ pub unsafe extern "C" fn mmap(
     let anonymous = (flags & MAP_ANONYMOUS) != 0;
     let prot_none = anonymous && prot == PROT_NONE;
     if anonymous {
-        purelibc_alloc::ensure_anon_mmap_budget_policy();
-        // Re-read `RLIMIT_DATA` on each anon map so OOM probes that zero the
-        // limit are observed even if a prior `setrlimit` flag was missed.
-        let mut rl = crate::types::rlimit::default();
-        // SAFETY: `rl` is a writable stack `rlimit`.
-        if unsafe { crate::sys::resource::getrlimit(crate::sys::resource::RLIMIT_DATA, &mut rl) }
-            == 0
-            && rl.rlim_cur == 0
-        {
-            purelibc_core::mman::set_data_limit_exhausted(true);
-        }
+        purelibc_alloc::prepare_anon_mmap_growth();
         // Writable anonymous maps only honor `RLIMIT_DATA`. The Rosetta soft
         // ceiling applies exclusively to `PROT_NONE` VA-fill (libc-test OOM
         // probes) so thread stacks / heaps / TLS stay unlimited.
@@ -81,7 +71,12 @@ pub unsafe extern "C" fn mmap(
         )
     };
     match decode(raw) {
-        Ok(address) => address as *mut c_void,
+        Ok(address) => {
+            if prot_none {
+                let _ = purelibc_core::mman::anon_prot_none_register(address, len);
+            }
+            address as *mut c_void
+        }
         Err(error) => {
             if prot_none {
                 purelibc_core::mman::anon_prot_none_release(len);
@@ -125,10 +120,9 @@ pub unsafe extern "C" fn munmap(addr: *mut c_void, len: size_t) -> c_int {
     let raw = unsafe { syscall6(nr::MUNMAP, addr as usize, len, 0, 0, 0, 0) };
     let rc = crate::ret_c_int(raw);
     if rc == 0 {
-        // `t_vmfill` probes with mmap+munmap of `PROT_NONE` regions. Releasing
-        // here keeps the Rosetta soft ceiling accurate across those probes.
-        // Extra releases from RW munmaps only loosen the ceiling (safe).
-        purelibc_core::mman::anon_prot_none_release(len);
+        // Release soft-budget bytes only for overlapping tracked `PROT_NONE`
+        // ranges (including partial unmaps). RW munmaps do not loosen the ceiling.
+        purelibc_core::mman::anon_prot_none_release_range(addr as usize, len);
     }
     rc
 }

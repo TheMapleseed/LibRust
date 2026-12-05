@@ -17,7 +17,7 @@ use crate::errno::{ENOMEM, set_errno};
 use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_RDONLY, openat_raw};
 use crate::ffi::{SyncCell, cstr};
 use crate::link::main_load_bias_and_execfn;
-use crate::malloc::{free, malloc};
+use crate::malloc::{free, malloc, memalign};
 use crate::string::{memcmp, strlen};
 use crate::sync::SpinLock;
 use crate::sys::auxv::{AT_PHDR, AT_PHENT, AT_PHNUM, getauxval};
@@ -394,17 +394,18 @@ unsafe fn module_tls_block(modid: usize) -> *mut u8 {
     if modref.tls_memsz == 0 {
         return null_mut();
     }
-    let align = modref.tls_align.max(1);
+    let align = modref.tls_align.max(1).next_power_of_two();
     let size = align_up(modref.tls_memsz, align);
-    let block = malloc(size).cast::<u8>();
+    let block = memalign(align, size).cast::<u8>();
     if block.is_null() {
         return null_mut();
     }
-    // SAFETY: `block` owns `size` bytes.
+    // SAFETY: `block` owns `size` bytes at `align` alignment.
     unsafe {
         core::ptr::write_bytes(block, 0, size);
         if modref.tls_filesz > 0 && !modref.tls_image.is_null() {
-            core::ptr::copy_nonoverlapping(modref.tls_image, block, modref.tls_filesz);
+            let n = modref.tls_filesz.min(size);
+            core::ptr::copy_nonoverlapping(modref.tls_image, block, n);
         }
         *dtv.add(modid) = block as usize;
     }
@@ -412,6 +413,18 @@ unsafe fn module_tls_block(modid: usize) -> *mut u8 {
 }
 
 unsafe fn tls_addr(modid: usize, offset: usize) -> *mut u8 {
+    if modid == 0 || modid >= MAX_MODULES {
+        return null_mut();
+    }
+    // SAFETY: module table is process-global; published modules stay live.
+    let m = unsafe { (*MODULES.as_ptr())[modid] };
+    if m.is_null() {
+        return null_mut();
+    }
+    let memsz = unsafe { (*m).tls_memsz };
+    if memsz == 0 || offset >= memsz {
+        return null_mut();
+    }
     let block = unsafe { module_tls_block(modid) };
     if block.is_null() {
         null_mut()
@@ -435,10 +448,9 @@ pub unsafe extern "C" fn __tls_get_addr(ti: *mut tls_index) -> *mut c_void {
     unsafe { tls_addr(idx.ti_module, idx.ti_offset).cast() }
 }
 
-/// C helper for TLSDESC. On aarch64 this is only called from
-/// [`purelibc_tlsdesc_entry`], which preserves the restricted TLSDESC ABI
-/// (only `x0`/`x1`/NZCV may appear clobbered to the caller).
-#[cfg_attr(target_arch = "aarch64", unsafe(no_mangle))]
+/// C helper for TLSDESC. Only called from [`purelibc_tlsdesc_entry`], which
+/// preserves the restricted TLSDESC ABI on each architecture.
+#[unsafe(no_mangle)]
 unsafe extern "C" fn purelibc_tlsdesc_resolve(td: *mut TlsDesc) -> usize {
     // SAFETY: descriptor installed by our relocator.
     let arg = unsafe { &*((*td).arg as *const TlsDescArg) };
@@ -447,15 +459,9 @@ unsafe extern "C" fn purelibc_tlsdesc_resolve(td: *mut TlsDesc) -> usize {
     addr.wrapping_sub(tp)
 }
 
-#[cfg(target_arch = "x86_64")]
-unsafe extern "C" fn tlsdesc_resolver(td: *mut TlsDesc) -> usize {
-    // SAFETY: same contract as [`purelibc_tlsdesc_resolve`].
-    unsafe { purelibc_tlsdesc_resolve(td) }
-}
-
-// AArch64 TLSDESC entry trampoline: the ABI allows clobbering only `x0`, `x1`,
-// and NZCV, so we spill everything a C helper (and `malloc` via DTV growth)
-// may touch before calling `purelibc_tlsdesc_resolve`.
+// AArch64 TLSDESC entry trampoline: ABI may clobber only `x0`, `x1`, and NZCV.
+// Spill every caller-saved GPR/VPR a C helper (and `malloc` via DTV growth) may
+// touch — including `q24`–`q31`, which the previous frame omitted.
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
     r#"
@@ -464,7 +470,7 @@ core::arch::global_asm!(
     .global purelibc_tlsdesc_entry
     .type purelibc_tlsdesc_entry, %function
 purelibc_tlsdesc_entry:
-    sub sp, sp, #400
+    sub sp, sp, #528
     stp x2, x3, [sp, #0]
     stp x4, x5, [sp, #16]
     stp x6, x7, [sp, #32]
@@ -482,6 +488,10 @@ purelibc_tlsdesc_entry:
     stp q18, q19, [sp, #304]
     stp q20, q21, [sp, #336]
     stp q22, q23, [sp, #368]
+    stp q24, q25, [sp, #400]
+    stp q26, q27, [sp, #432]
+    stp q28, q29, [sp, #464]
+    stp q30, q31, [sp, #496]
     bl purelibc_tlsdesc_resolve
     ldp x2, x3, [sp, #0]
     ldp x4, x5, [sp, #16]
@@ -500,13 +510,81 @@ purelibc_tlsdesc_entry:
     ldp q18, q19, [sp, #304]
     ldp q20, q21, [sp, #336]
     ldp q22, q23, [sp, #368]
-    add sp, sp, #400
+    ldp q24, q25, [sp, #400]
+    ldp q26, q27, [sp, #432]
+    ldp q28, q29, [sp, #464]
+    ldp q30, q31, [sp, #496]
+    add sp, sp, #528
     ret
     .size purelibc_tlsdesc_entry, .-purelibc_tlsdesc_entry
 "#
 );
 
-#[cfg(target_arch = "aarch64")]
+// x86_64 TLSDESC entry trampoline: ABI may clobber only `rax` (and flags).
+// Descriptor pointer arrives in `rax`; return TP offset in `rax`.
+// Intel syntax matches the rest of purelibc-arch x86_64 `global_asm!`.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".text",
+    ".align 16",
+    ".globl purelibc_tlsdesc_entry",
+    ".type purelibc_tlsdesc_entry,@function",
+    "purelibc_tlsdesc_entry:",
+    "sub rsp, 320",
+    "mov [rsp + 0], rdi",
+    "mov [rsp + 8], rsi",
+    "mov [rsp + 16], rdx",
+    "mov [rsp + 24], rcx",
+    "mov [rsp + 32], r8",
+    "mov [rsp + 40], r9",
+    "mov [rsp + 48], r10",
+    "mov [rsp + 56], r11",
+    "movdqa [rsp + 64], xmm0",
+    "movdqa [rsp + 80], xmm1",
+    "movdqa [rsp + 96], xmm2",
+    "movdqa [rsp + 112], xmm3",
+    "movdqa [rsp + 128], xmm4",
+    "movdqa [rsp + 144], xmm5",
+    "movdqa [rsp + 160], xmm6",
+    "movdqa [rsp + 176], xmm7",
+    "movdqa [rsp + 192], xmm8",
+    "movdqa [rsp + 208], xmm9",
+    "movdqa [rsp + 224], xmm10",
+    "movdqa [rsp + 240], xmm11",
+    "movdqa [rsp + 256], xmm12",
+    "movdqa [rsp + 272], xmm13",
+    "movdqa [rsp + 288], xmm14",
+    "movdqa [rsp + 304], xmm15",
+    "mov rdi, rax",
+    "call purelibc_tlsdesc_resolve",
+    "mov rdi, [rsp + 0]",
+    "mov rsi, [rsp + 8]",
+    "mov rdx, [rsp + 16]",
+    "mov rcx, [rsp + 24]",
+    "mov r8, [rsp + 32]",
+    "mov r9, [rsp + 40]",
+    "mov r10, [rsp + 48]",
+    "mov r11, [rsp + 56]",
+    "movdqa xmm0, [rsp + 64]",
+    "movdqa xmm1, [rsp + 80]",
+    "movdqa xmm2, [rsp + 96]",
+    "movdqa xmm3, [rsp + 112]",
+    "movdqa xmm4, [rsp + 128]",
+    "movdqa xmm5, [rsp + 144]",
+    "movdqa xmm6, [rsp + 160]",
+    "movdqa xmm7, [rsp + 176]",
+    "movdqa xmm8, [rsp + 192]",
+    "movdqa xmm9, [rsp + 208]",
+    "movdqa xmm10, [rsp + 224]",
+    "movdqa xmm11, [rsp + 240]",
+    "movdqa xmm12, [rsp + 256]",
+    "movdqa xmm13, [rsp + 272]",
+    "movdqa xmm14, [rsp + 288]",
+    "movdqa xmm15, [rsp + 304]",
+    "add rsp, 320",
+    "ret",
+);
+
 unsafe extern "C" {
     fn purelibc_tlsdesc_entry(td: *mut TlsDesc) -> usize;
 }
@@ -703,6 +781,36 @@ unsafe fn lookup_symbol(m: &DlModule, name: &[u8]) -> Option<*mut c_void> {
     None
 }
 
+/// Looks up a defined `STT_TLS` symbol, returning `(modid, tls_offset)`.
+unsafe fn lookup_tls_symbol(m: &DlModule, name: &[u8]) -> Option<(usize, usize)> {
+    if m.symtab.is_null() || m.strtab.is_null() || m.tls_memsz == 0 {
+        return None;
+    }
+    let limit = if m.symcount == 0 { 4096 } else { m.symcount };
+    for i in 0..limit {
+        let sym = unsafe { *m.symtab.add(i) };
+        if sym.st_name == 0 || sym.st_shndx == 0 {
+            continue;
+        }
+        if (sym.st_info & 0xf) != STT_TLS {
+            continue;
+        }
+        if (sym.st_info >> 4) == STB_LOCAL {
+            continue;
+        }
+        let sname = unsafe { m.strtab.add(sym.st_name as usize) };
+        let slen = unsafe { strlen(sname.cast()) };
+        if slen != name.len() {
+            continue;
+        }
+        if unsafe { memcmp(sname.cast(), name.as_ptr().cast(), slen) } != 0 {
+            continue;
+        }
+        return Some((m.modid, sym.st_value as usize));
+    }
+    None
+}
+
 unsafe fn resolve_sym_value(m: &DlModule, sym_idx: u32) -> usize {
     if sym_idx == 0 || m.symtab.is_null() {
         return 0;
@@ -741,6 +849,47 @@ unsafe fn resolve_sym_value(m: &DlModule, sym_idx: u32) -> usize {
     m.load_bias + sym.st_value as usize
 }
 
+/// Resolves a TLS relocation to `(defining_modid, offset_within_module_tls)`.
+unsafe fn resolve_tls_reloc(m: &DlModule, sym_idx: u32, addend: i64) -> Option<(usize, usize)> {
+    let add = addend as usize;
+    if sym_idx == 0 {
+        return Some((m.modid, add));
+    }
+    if m.symtab.is_null() {
+        return None;
+    }
+    let sym = unsafe { *m.symtab.add(sym_idx as usize) };
+    if sym.st_shndx != 0 {
+        if (sym.st_info & 0xf) != STT_TLS {
+            return None;
+        }
+        return Some((m.modid, (sym.st_value as usize).wrapping_add(add)));
+    }
+    if m.strtab.is_null() {
+        return None;
+    }
+    let name = unsafe { cstr(m.strtab.add(sym.st_name as usize).cast()) }.unwrap_or(b"");
+    if name.is_empty() {
+        return None;
+    }
+    ensure_main_module();
+    let count = MODULE_COUNT.load(Ordering::Acquire);
+    for id in 1..count.min(MAX_MODULES) {
+        let p = unsafe { (*MODULES.as_ptr())[id] };
+        if p.is_null() {
+            continue;
+        }
+        let other = unsafe { &*p };
+        if !other.global && id != m.modid {
+            continue;
+        }
+        if let Some((mid, off)) = unsafe { lookup_tls_symbol(other, name) } {
+            return Some((mid, off.wrapping_add(add)));
+        }
+    }
+    None
+}
+
 unsafe fn apply_rela(m: &mut DlModule, rela: *const Elf64Rela, count: usize) -> bool {
     for i in 0..count {
         let r = unsafe { *rela.add(i) };
@@ -763,59 +912,56 @@ unsafe fn apply_rela(m: &mut DlModule, rela: *const Elf64Rela, count: usize) -> 
             }
             #[cfg(target_arch = "x86_64")]
             x if x == R_DTPMOD64 => {
-                unsafe { *where_ = m.modid };
+                let Some((mid, _)) = (unsafe { resolve_tls_reloc(m, sym_idx, 0) }) else {
+                    return false;
+                };
+                unsafe { *where_ = mid };
             }
             #[cfg(target_arch = "x86_64")]
             x if x == R_DTPOFF64 => {
-                let off =
-                    unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize);
+                let Some((_, off)) = (unsafe { resolve_tls_reloc(m, sym_idx, r.r_addend) }) else {
+                    return false;
+                };
                 unsafe { *where_ = off };
             }
             #[cfg(target_arch = "x86_64")]
             x if x == R_TPOFF64 => {
-                // Static TLS only; dynamic modules should not produce TPOFF.
-                let off =
-                    unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize);
-                unsafe { *where_ = off };
+                // Initial-exec / static TLS is not supported for the dynamic loader.
+                return false;
             }
             #[cfg(target_arch = "aarch64")]
             x if x == R_TLS_DTPMOD => {
-                unsafe { *where_ = m.modid };
+                let Some((mid, _)) = (unsafe { resolve_tls_reloc(m, sym_idx, 0) }) else {
+                    return false;
+                };
+                unsafe { *where_ = mid };
             }
             #[cfg(target_arch = "aarch64")]
             x if x == R_TLS_DTPREL => {
-                let off =
-                    unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize);
+                let Some((_, off)) = (unsafe { resolve_tls_reloc(m, sym_idx, r.r_addend) }) else {
+                    return false;
+                };
                 unsafe { *where_ = off };
             }
             #[cfg(target_arch = "aarch64")]
             x if x == R_TLS_TPREL => {
-                let off =
-                    unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize);
-                unsafe { *where_ = off };
+                // Initial-exec / static TLS is not supported for the dynamic loader.
+                return false;
             }
             x if x == R_TLSDESC => {
-                let off = if sym_idx == 0 {
-                    r.r_addend as usize
-                } else {
-                    unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize)
+                let Some((mid, off)) = (unsafe { resolve_tls_reloc(m, sym_idx, r.r_addend) })
+                else {
+                    return false;
                 };
                 let arg = malloc(core::mem::size_of::<TlsDescArg>()).cast::<TlsDescArg>();
                 if arg.is_null() {
                     return false;
                 }
                 unsafe {
-                    (*arg).modid = m.modid;
+                    (*arg).modid = mid;
                     (*arg).offset = off;
                     let desc = where_ as *mut TlsDesc;
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        (*desc).entry = purelibc_tlsdesc_entry;
-                    }
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        (*desc).entry = tlsdesc_resolver;
-                    }
+                    (*desc).entry = purelibc_tlsdesc_entry;
                     (*desc).arg = arg as usize;
                 }
             }
@@ -843,20 +989,21 @@ unsafe fn run_init(m: &DlModule) {
     }
 }
 
+/// Loads an ELF shared object. Caller must hold [`DL_LOCK`].
 unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     let Some((file, file_len)) = (unsafe { read_file(path) }) else {
-        set_dlerror(Some(c"dlopen: cannot open shared object file"));
+        set_dlerror_locked(Some(c"dlopen: cannot open shared object file"));
         return None;
     };
     if file_len < core::mem::size_of::<Elf64Ehdr>() {
         unsafe { free(file.cast()) };
-        set_dlerror(Some(c"dlopen: invalid ELF"));
+        set_dlerror_locked(Some(c"dlopen: invalid ELF"));
         return None;
     }
     let ehdr = unsafe { &*(file as *const Elf64Ehdr) };
     if &ehdr.e_ident[0..4] != b"\x7fELF" || ehdr.e_ident[4] != 2 {
         unsafe { free(file.cast()) };
-        set_dlerror(Some(c"dlopen: not ELF64"));
+        set_dlerror_locked(Some(c"dlopen: not ELF64"));
         return None;
     }
     let phoff = ehdr.e_phoff as usize;
@@ -864,7 +1011,7 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     let phentsize = ehdr.e_phentsize as usize;
     if phentsize != core::mem::size_of::<Elf64Phdr>() || phoff + phnum * phentsize > file_len {
         unsafe { free(file.cast()) };
-        set_dlerror(Some(c"dlopen: bad program headers"));
+        set_dlerror_locked(Some(c"dlopen: bad program headers"));
         return None;
     }
     let phdrs = unsafe { file.add(phoff) as *const Elf64Phdr };
@@ -883,7 +1030,7 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     }
     if min_v == usize::MAX || max_v <= min_v {
         unsafe { free(file.cast()) };
-        set_dlerror(Some(c"dlopen: no loadable segments"));
+        set_dlerror_locked(Some(c"dlopen: no loadable segments"));
         return None;
     }
     let map_len = max_v - min_v;
@@ -899,7 +1046,7 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     };
     if map == MAP_FAILED {
         unsafe { free(file.cast()) };
-        set_dlerror(Some(c"dlopen: mmap failed"));
+        set_dlerror_locked(Some(c"dlopen: mmap failed"));
         return None;
     }
     let map_base = map.cast::<u8>();
@@ -918,7 +1065,7 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
                 munmap(map_base.cast(), map_len);
                 free(file.cast());
             }
-            set_dlerror(Some(c"dlopen: truncated segment"));
+            set_dlerror_locked(Some(c"dlopen: truncated segment"));
             return None;
         }
         unsafe {
@@ -938,7 +1085,7 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
             free(file.cast());
         }
         set_errno(ENOMEM);
-        set_dlerror(Some(c"dlopen: out of memory"));
+        set_dlerror_locked(Some(c"dlopen: out of memory"));
         return None;
     }
     unsafe {
@@ -953,7 +1100,7 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
             free(file.cast());
             free(mod_mem.cast());
         }
-        set_dlerror(Some(c"dlopen: path too long"));
+        set_dlerror_locked(Some(c"dlopen: path too long"));
         return None;
     }
     m.map_base = map_base;
@@ -985,7 +1132,7 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
             free(file.cast());
             free(mod_mem.cast());
         }
-        set_dlerror(Some(c"dlopen: missing PT_DYNAMIC"));
+        set_dlerror_locked(Some(c"dlopen: missing PT_DYNAMIC"));
         return None;
     }
 
@@ -1028,7 +1175,8 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         m.init_array_len = init_arraysz / core::mem::size_of::<usize>();
     }
 
-    // Assign module id before relocs so TLS relocs see it.
+    // Assign module id before relocs so TLS relocs see it. Caller holds `DL_LOCK`,
+    // so concurrent allocation cannot race; rewind on failure is therefore safe.
     let modid = MODULE_COUNT.fetch_add(1, Ordering::AcqRel);
     if modid >= MAX_MODULES {
         MODULE_COUNT.fetch_sub(1, Ordering::AcqRel);
@@ -1037,23 +1185,41 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
             free(file.cast());
             free(mod_mem.cast());
         }
-        set_dlerror(Some(c"dlopen: too many modules"));
+        set_dlerror_locked(Some(c"dlopen: too many modules"));
         return None;
     }
     m.modid = modid;
+
+    let abort_load = |modid: usize,
+                      map_base: *mut u8,
+                      map_len: usize,
+                      file: *mut u8,
+                      mod_mem: *mut DlModule,
+                      msg: &'static CStr| {
+        // Only rewind if we still own the high-water mark (lock makes this the common case).
+        let _ =
+            MODULE_COUNT.compare_exchange(modid + 1, modid, Ordering::AcqRel, Ordering::Acquire);
+        unsafe {
+            munmap(map_base.cast(), map_len);
+            free(file.cast());
+            free(mod_mem.cast());
+        }
+        set_dlerror_locked(Some(msg));
+    };
 
     let rela = unsafe { dyn_lookup(dyn_, DT_RELA) } as usize;
     let relasz = unsafe { dyn_lookup(dyn_, DT_RELASZ) } as usize;
     if rela != 0 && relasz != 0 {
         let count = relasz / core::mem::size_of::<Elf64Rela>();
         if !unsafe { apply_rela(m, (load_bias + rela) as *const Elf64Rela, count) } {
-            MODULE_COUNT.store(modid, Ordering::Release);
-            unsafe {
-                munmap(map_base.cast(), map_len);
-                free(file.cast());
-                free(mod_mem.cast());
-            }
-            set_dlerror(Some(c"dlopen: unsupported relocation"));
+            abort_load(
+                modid,
+                map_base,
+                map_len,
+                file,
+                mod_mem,
+                c"dlopen: unsupported relocation",
+            );
             return None;
         }
     }
@@ -1062,19 +1228,20 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     if jmprel != 0 && pltrelsz != 0 {
         let count = pltrelsz / core::mem::size_of::<Elf64Rela>();
         if !unsafe { apply_rela(m, (load_bias + jmprel) as *const Elf64Rela, count) } {
-            MODULE_COUNT.store(modid, Ordering::Release);
-            unsafe {
-                munmap(map_base.cast(), map_len);
-                free(file.cast());
-                free(mod_mem.cast());
-            }
-            set_dlerror(Some(c"dlopen: unsupported plt relocation"));
+            abort_load(
+                modid,
+                map_base,
+                map_len,
+                file,
+                mod_mem,
+                c"dlopen: unsupported plt relocation",
+            );
             return None;
         }
     }
     let _ = (DT_TLSDESC_PLT, DT_TLSDESC_GOT);
 
-    // Apply final segment protections.
+    // Apply final segment protections; fail closed if any segment cannot be locked down.
     for i in 0..phnum {
         let ph = unsafe { *phdrs.add(i) };
         if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
@@ -1083,8 +1250,16 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         let start = align_down(load_bias + ph.p_vaddr as usize, PAGE);
         let end = align_up(load_bias + ph.p_vaddr as usize + ph.p_memsz as usize, PAGE);
         let prot = prot_from_flags(ph.p_flags);
-        unsafe {
-            let _ = mprotect(start as *mut c_void, end - start, prot);
+        if unsafe { mprotect(start as *mut c_void, end - start, prot) } != 0 {
+            abort_load(
+                modid,
+                map_base,
+                map_len,
+                file,
+                mod_mem,
+                c"dlopen: mprotect failed",
+            );
+            return None;
         }
     }
 
@@ -1321,6 +1496,20 @@ fn ensure_main_module() {
     let mut filled = false;
     if phdr_addr != 0 && phnum != 0 && phent == core::mem::size_of::<Elf64Phdr>() {
         let phdrs = phdr_addr as *const Elf64Phdr;
+        for i in 0..phnum {
+            let ph = unsafe { *phdrs.add(i) };
+            if ph.p_type == PT_TLS && ph.p_memsz > 0 {
+                m.tls_image = (load_bias + ph.p_vaddr as usize) as *const u8;
+                m.tls_filesz = ph.p_filesz as usize;
+                m.tls_memsz = ph.p_memsz as usize;
+                let a = (ph.p_align as usize).max(1);
+                m.tls_align = if a.is_power_of_two() {
+                    a
+                } else {
+                    a.next_power_of_two()
+                };
+            }
+        }
         let dyn_ = unsafe { find_dynamic(load_bias, phdrs, phnum) };
         if !dyn_.is_null() {
             let strtab = unsafe { dyn_lookup(dyn_, DT_STRTAB) } as usize;
@@ -1349,6 +1538,10 @@ fn ensure_main_module() {
     }
     unsafe {
         (*MODULES.as_ptr())[1] = mod_mem;
+    }
+    DTV_GENERATION.fetch_add(1, Ordering::AcqRel);
+    if m.tls_memsz > 0 {
+        let _ = unsafe { module_tls_block(1) };
     }
 }
 
@@ -1379,6 +1572,8 @@ fn open_candidate(path: &[u8], flags: c_int) -> *mut c_void {
     }
     buf[..path.len()].copy_from_slice(path);
     buf[path.len()] = 0;
+    // Hold the loader lock across the entire load so `MODULE_COUNT`, the module
+    // table, and `dlerror` stay consistent under concurrent `dlopen`.
     let _g = DL_LOCK.lock();
     if let Some(existing) = find_loaded(path) {
         unsafe { (*existing).refcount += 1 };
@@ -1389,12 +1584,9 @@ fn open_candidate(path: &[u8], flags: c_int) -> *mut c_void {
         return existing.cast();
     }
     let global = (flags & RTLD_GLOBAL) != 0;
-    drop(_g);
     match unsafe { load_elf(buf.as_ptr().cast(), global) } {
         Some(m) => {
-            let _g = DL_LOCK.lock();
             set_dlerror_locked(None);
-            drop(_g);
             m.cast()
         }
         None => null_mut(),

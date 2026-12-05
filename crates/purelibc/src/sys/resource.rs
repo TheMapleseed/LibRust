@@ -70,7 +70,12 @@ pub unsafe extern "C" fn prlimit(
         purelibc_alloc::ensure_anon_mmap_budget_policy();
         // SAFETY: `new_limit` is non-null per the branch above.
         let cur = unsafe { (*new_limit).rlim_cur };
-        if cur == 0 && purelibc_core::mman::anon_mmap_budget_enabled() && pid == 0 {
+        // Soft-emulate for the calling process (`pid == 0` or self).
+        let self_pid = crate::unistd::getpid();
+        if cur == 0
+            && purelibc_core::mman::anon_mmap_budget_enabled()
+            && (pid == 0 || pid == self_pid)
+        {
             if !old_limit.is_null() {
                 // SAFETY: `old_limit` is non-null; report the previous soft view.
                 unsafe {
