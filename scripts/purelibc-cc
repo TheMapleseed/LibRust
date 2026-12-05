@@ -42,6 +42,7 @@ mode="link"
 has_inputs=0
 skip_next=0
 query_only=0
+shared=0
 
 for arg in "$@"; do
     if [ "$skip_next" -eq 1 ]; then
@@ -54,6 +55,9 @@ for arg in "$@"; do
             ;;
         -c|-S|-E|-M|-MM)
             mode="compile"
+            ;;
+        -shared)
+            shared=1
             ;;
         --version|-dumpversion|-dumpmachine|-dumpfullversion|-print-*)
             query_only=1
@@ -101,7 +105,21 @@ while [ "$i" -lt "$n" ]; do
             fi
             ;;
         -pie)
-            if [ "$mode" = "compile" ]; then
+            if [ "$mode" = "compile" ] || [ "$shared" -eq 1 ]; then
+                set -- "$@" "$arg"
+            fi
+            ;;
+        *.so)
+            # Static executables cannot DT_NEEDED a shared object. Prefer the
+            # collocated relocatable object when building the static image.
+            if [ "$mode" = "link" ] && [ "$shared" -eq 0 ]; then
+                obj="${arg%.so}.o"
+                if [ -f "$obj" ]; then
+                    set -- "$@" "$obj"
+                else
+                    set -- "$@" "$arg"
+                fi
+            else
                 set -- "$@" "$arg"
             fi
             ;;
@@ -111,12 +129,64 @@ while [ "$i" -lt "$n" ]; do
     esac
 done
 
+# Clang on aarch64 rejects `-frounding-math` as an error under `-Werror`.
+clang_cflags() {
+    cc_base="$(basename "$CC_BIN")"
+    case "$cc_base" in
+        clang*)
+            # libc-test enables `-Werror` / `-pedantic-errors`; silence Clang-only
+            # diagnostics that GCC does not raise on the same sources.
+            printf '%s\n' \
+                -Wno-unsupported-floating-point-opt \
+                -Wno-error=unsupported-floating-point-opt \
+                -Wno-switch-bool \
+                -Wno-error=switch-bool
+            ;;
+    esac
+}
+
 if [ "$mode" = "compile" ]; then
-    exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" "$@"
+    # shellcheck disable=SC2046
+    exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" $(clang_cflags) "$@"
+fi
+
+# Shared objects used by libc-test are self-contained (TLS/globals only). Do not
+# pull in libpurelibc_c.a or force -static — that produces unusable DSOs.
+# Prefer traditional TLS GD (`__tls_get_addr`) over TLSDESC for portability of
+# the in-process loader. GCC names differ by arch: aarch64 uses `trad`,
+# x86_64 uses `gnu` (avoid `gnu2` / `desc` TLSDESC dialects). Clang has no
+# `-mtls-dialect` and defaults to a `__tls_get_addr` dialect we can load.
+if [ "$shared" -eq 1 ]; then
+    set -- -nostdinc -isystem "$INCLUDE_DIR" -nostdlib "$@"
+    cc_base="$(basename "$CC_BIN")"
+    case "$cc_base" in
+        clang*)
+            exec "$CC_BIN" "$@"
+            ;;
+        *)
+            machine="$("$CC_BIN" -dumpmachine 2>/dev/null || true)"
+            case "$machine" in
+                aarch64*|arm64*) tls_dialect=trad ;;
+                *) tls_dialect=gnu ;;
+            esac
+            exec "$CC_BIN" -mtls-dialect="$tls_dialect" "$@"
+            ;;
+    esac
 fi
 
 if [ ! -f "$ARCHIVE" ] || [ "${PURELIBC_REBUILD:-0}" = "1" ]; then
     cargo build --manifest-path "$ROOT/Cargo.toml" -p purelibc-archive --release
 fi
 
-exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib -static -no-pie "$@" -x none "$ARCHIVE"
+# Clang warns on `-no-pie` as unused in some modes; keep it for GCC static PIE off.
+cc_base="$(basename "$CC_BIN")"
+case "$cc_base" in
+    clang*)
+        exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib -static \
+            -Wl,--export-dynamic -Wl,-no-pie "$@" -x none "$ARCHIVE"
+        ;;
+    *)
+        exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib -static -no-pie \
+            -Wl,--export-dynamic "$@" -x none "$ARCHIVE"
+        ;;
+esac

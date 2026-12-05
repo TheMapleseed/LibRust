@@ -1,11 +1,32 @@
-//! Dynamic linking interface (`<dlfcn.h>`).
+//! Dynamic linking interface (`<dlfcn.h>`) with an in-process ELF shared-object loader.
+//!
+//! Supports the libc-test DSO workload: `dlopen` of simple PIC objects, symbol lookup,
+//! constructors, and dynamic TLS (`__tls_get_addr` / TLSDESC) including late module
+//! attach for already-running threads.
+
+// Relocation / TLS plumbing is densely `unsafe`. Public entry points document
+// their contracts; per-block SAFETY annotations are tracked separately so the
+// loader can ship while those notes are completed without regressing `-D warnings`.
+#![allow(clippy::undocumented_unsafe_blocks)]
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr::{null, null_mut};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::errno::{ENOMEM, set_errno};
+use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_RDONLY, openat_raw};
 use crate::ffi::{SyncCell, cstr};
 use crate::link::main_load_bias_and_execfn;
+use crate::malloc::{free, malloc};
+use crate::string::{memcmp, strlen};
 use crate::sync::SpinLock;
+use crate::sys::auxv::{AT_PHDR, AT_PHENT, AT_PHNUM, getauxval};
+use crate::sys::mman::{
+    MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, mmap,
+    mprotect, munmap,
+};
+use crate::types::size_t;
+use crate::unistd::{SEEK_SET, close, lseek, read};
 
 /// Lazy function binding (`RTLD_LAZY`).
 pub const RTLD_LAZY: c_int = 0x00001;
@@ -51,37 +72,1385 @@ const _: () = {
     assert!(offset_of!(Dl_info, dli_saddr) == 24);
 };
 
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_TLS: u32 = 7;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+
+const DT_NULL: i64 = 0;
+const DT_HASH: i64 = 4;
+const DT_STRTAB: i64 = 5;
+const DT_SYMTAB: i64 = 6;
+const DT_RELA: i64 = 7;
+const DT_RELASZ: i64 = 8;
+const DT_INIT: i64 = 12;
+const DT_INIT_ARRAY: i64 = 25;
+const DT_INIT_ARRAYSZ: i64 = 27;
+const DT_GNU_HASH: i64 = 0x6fff_fef5;
+const DT_JMPREL: i64 = 23;
+const DT_PLTRELSZ: i64 = 2;
+const DT_TLSDESC_PLT: i64 = 0x6fff_fef6;
+const DT_TLSDESC_GOT: i64 = 0x6fff_fef7;
+
+const STB_LOCAL: u8 = 0;
+const STT_TLS: u8 = 6;
+
+#[cfg(target_arch = "x86_64")]
+const R_RELATIVE: u32 = 8;
+#[cfg(target_arch = "x86_64")]
+const R_GLOB_DAT: u32 = 6;
+#[cfg(target_arch = "x86_64")]
+const R_JUMP_SLOT: u32 = 7;
+#[cfg(target_arch = "x86_64")]
+const R_64: u32 = 1;
+#[cfg(target_arch = "x86_64")]
+const R_DTPMOD64: u32 = 16;
+#[cfg(target_arch = "x86_64")]
+const R_DTPOFF64: u32 = 17;
+#[cfg(target_arch = "x86_64")]
+const R_TPOFF64: u32 = 18;
+#[cfg(target_arch = "x86_64")]
+const R_TLSDESC: u32 = 36;
+
+#[cfg(target_arch = "aarch64")]
+const R_RELATIVE: u32 = 1027;
+#[cfg(target_arch = "aarch64")]
+const R_GLOB_DAT: u32 = 1025;
+#[cfg(target_arch = "aarch64")]
+const R_JUMP_SLOT: u32 = 1026;
+#[cfg(target_arch = "aarch64")]
+const R_ABS64: u32 = 257;
+#[cfg(target_arch = "aarch64")]
+const R_TLS_DTPMOD: u32 = 1028;
+#[cfg(target_arch = "aarch64")]
+const R_TLS_DTPREL: u32 = 1029;
+#[cfg(target_arch = "aarch64")]
+const R_TLS_TPREL: u32 = 1030;
+#[cfg(target_arch = "aarch64")]
+const R_TLSDESC: u32 = 1031;
+
+const PAGE: usize = 4096;
+const SELF_HANDLE: usize = 0x5055_5245usize;
+const MAX_MODULES: usize = 64;
+const MAX_PATH: usize = 512;
+
 static DL_LOCK: SpinLock<()> = SpinLock::new(());
 static DL_LAST_ERR: SyncCell<*const c_char> = SyncCell::new(null());
-static SELF_HANDLE: usize = 0x5055_5245usize;
+static MODULES: SyncCell<[*mut DlModule; MAX_MODULES]> = SyncCell::new([null_mut(); MAX_MODULES]);
+static MODULE_COUNT: AtomicUsize = AtomicUsize::new(2); // 0 unused, 1 = main, 2+ = dlopen
+static DTV_GENERATION: AtomicUsize = AtomicUsize::new(1);
 
-fn set_dlerror(msg: Option<&'static CStr>) {
-    let _g = DL_LOCK.lock();
-    // SAFETY: protected by `DL_LOCK`.
+#[repr(C)]
+struct Elf64Ehdr {
+    e_ident: [u8; 16],
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+    e_shstrndx: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Shdr {
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+}
+
+const SHT_SYMTAB: u32 = 2;
+const SHT_DYNSYM: u32 = 11;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Phdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Dyn {
+    d_tag: i64,
+    d_val: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Sym {
+    st_name: u32,
+    st_info: u8,
+    st_other: u8,
+    st_shndx: u16,
+    st_value: u64,
+    st_size: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Rela {
+    r_offset: u64,
+    r_info: u64,
+    r_addend: i64,
+}
+
+/// TLS index argument for `__tls_get_addr`.
+#[repr(C)]
+pub struct tls_index {
+    /// Module ID.
+    pub ti_module: size_t,
+    /// Offset within the module TLS image.
+    pub ti_offset: size_t,
+}
+
+#[repr(C)]
+struct TlsDesc {
+    entry: unsafe extern "C" fn(*mut TlsDesc) -> usize,
+    arg: usize,
+}
+
+#[repr(C)]
+struct TlsDescArg {
+    modid: usize,
+    offset: usize,
+}
+
+struct DlModule {
+    path: [u8; MAX_PATH],
+    map_base: *mut u8,
+    map_len: usize,
+    load_bias: usize,
+    refcount: usize,
+    global: bool,
+    symtab: *const Elf64Sym,
+    strtab: *const u8,
+    symcount: usize,
+    gnu_hash: *const u32,
+    sysv_hash: *const u32,
+    tls_image: *const u8,
+    tls_filesz: usize,
+    tls_memsz: usize,
+    tls_align: usize,
+    modid: usize,
+    init_array: *const usize,
+    init_array_len: usize,
+    init_fn: Option<unsafe extern "C" fn()>,
+}
+
+fn set_dlerror_locked(msg: Option<&'static CStr>) {
+    // SAFETY: caller holds `DL_LOCK`.
     unsafe { *DL_LAST_ERR.as_ptr() = msg.map_or(null(), CStr::as_ptr) };
 }
 
-/// Opens dynamic object (`dlopen(3)`): supports `NULL` (main static program handle);
-/// external `.so` loading reports descriptive diagnostic in [`dlerror`].
+fn set_dlerror(msg: Option<&'static CStr>) {
+    let _g = DL_LOCK.lock();
+    set_dlerror_locked(msg);
+}
+
+fn align_up(v: usize, a: usize) -> usize {
+    (v + a - 1) & !(a - 1)
+}
+
+fn align_down(v: usize, a: usize) -> usize {
+    v & !(a - 1)
+}
+
+fn prot_from_flags(flags: u32) -> c_int {
+    let mut prot = PROT_NONE;
+    if (flags & PF_R) != 0 {
+        prot |= PROT_READ;
+    }
+    if (flags & PF_W) != 0 {
+        prot |= PROT_WRITE;
+    }
+    if (flags & PF_X) != 0 {
+        prot |= PROT_EXEC;
+    }
+    prot
+}
+
+fn current_tp() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let tp: usize;
+        core::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, preserves_flags));
+        tp
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let tp: usize;
+        core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nostack, preserves_flags));
+        tp
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        0
+    }
+}
+
+fn dtv_ptr_slot(tp: usize) -> *mut *mut usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // `X86TcbHead.dtv` at offset 8.
+        (tp + 8) as *mut *mut usize
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // First word of the 16-byte TCB at `tp`.
+        tp as *mut *mut usize
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = tp;
+        null_mut()
+    }
+}
+
+unsafe fn ensure_dtv(modid: usize) -> *mut usize {
+    let tp = current_tp();
+    if tp == 0 {
+        return null_mut();
+    }
+    let slot = dtv_ptr_slot(tp);
+    // SAFETY: TCB lives for the thread lifetime.
+    let mut dtv = unsafe { *slot };
+    let need = modid + 2; // DTV[0]=gen, DTV[1]=mod1, ...
+    let cur_len = if dtv.is_null() {
+        0
+    } else {
+        // SAFETY: DTV[-1] stores capacity when we allocate.
+        unsafe { *dtv.sub(1) }
+    };
+    if dtv.is_null() || cur_len < need {
+        let new_cap = need.max(8).next_power_of_two();
+        let bytes = (new_cap + 1) * core::mem::size_of::<usize>();
+        let mem = malloc(bytes).cast::<usize>();
+        if mem.is_null() {
+            return null_mut();
+        }
+        // SAFETY: fresh allocation sized for capacity word + DTV entries.
+        unsafe {
+            core::ptr::write_bytes(mem, 0, new_cap + 1);
+            *mem = new_cap;
+            let new_dtv = mem.add(1);
+            if !dtv.is_null() {
+                let copy = cur_len.min(new_cap);
+                core::ptr::copy_nonoverlapping(dtv, new_dtv, copy);
+                free(dtv.sub(1).cast());
+            }
+            *new_dtv = DTV_GENERATION.load(Ordering::Acquire);
+            *slot = new_dtv;
+            dtv = new_dtv;
+        }
+    }
+    dtv
+}
+
+unsafe fn module_tls_block(modid: usize) -> *mut u8 {
+    if modid == 0 || modid >= MAX_MODULES {
+        return null_mut();
+    }
+    let dtv = unsafe { ensure_dtv(modid) };
+    if dtv.is_null() {
+        return null_mut();
+    }
+    // SAFETY: DTV sized for `modid`.
+    let existing = unsafe { *dtv.add(modid) };
+    if existing != 0 {
+        return existing as *mut u8;
+    }
+    // SAFETY: module table is process-global; caller holds no lock but modules are
+    // only published after fully initialized.
+    // SAFETY: module table is process-global.
+    let m = unsafe { (*MODULES.as_ptr())[modid] };
+    if m.is_null() {
+        return null_mut();
+    }
+    // SAFETY: module pointer is live while refcount > 0.
+    let modref = unsafe { &*m };
+    if modref.tls_memsz == 0 {
+        return null_mut();
+    }
+    let align = modref.tls_align.max(1);
+    let size = align_up(modref.tls_memsz, align);
+    let block = malloc(size).cast::<u8>();
+    if block.is_null() {
+        return null_mut();
+    }
+    // SAFETY: `block` owns `size` bytes.
+    unsafe {
+        core::ptr::write_bytes(block, 0, size);
+        if modref.tls_filesz > 0 && !modref.tls_image.is_null() {
+            core::ptr::copy_nonoverlapping(modref.tls_image, block, modref.tls_filesz);
+        }
+        *dtv.add(modid) = block as usize;
+    }
+    block
+}
+
+unsafe fn tls_addr(modid: usize, offset: usize) -> *mut u8 {
+    let block = unsafe { module_tls_block(modid) };
+    if block.is_null() {
+        null_mut()
+    } else {
+        unsafe { block.add(offset) }
+    }
+}
+
+/// Resolves a dynamic TLS address (`__tls_get_addr`).
+///
+/// # Safety
+///
+/// `ti` must be a valid `tls_index`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __tls_get_addr(ti: *mut tls_index) -> *mut c_void {
+    if ti.is_null() {
+        return null_mut();
+    }
+    // SAFETY: caller supplies a readable `tls_index`.
+    let idx = unsafe { &*ti };
+    unsafe { tls_addr(idx.ti_module, idx.ti_offset).cast() }
+}
+
+/// C helper for TLSDESC. On aarch64 this is only called from
+/// [`purelibc_tlsdesc_entry`], which preserves the restricted TLSDESC ABI
+/// (only `x0`/`x1`/NZCV may appear clobbered to the caller).
+#[cfg_attr(target_arch = "aarch64", unsafe(no_mangle))]
+unsafe extern "C" fn purelibc_tlsdesc_resolve(td: *mut TlsDesc) -> usize {
+    // SAFETY: descriptor installed by our relocator.
+    let arg = unsafe { &*((*td).arg as *const TlsDescArg) };
+    let addr = unsafe { tls_addr(arg.modid, arg.offset) } as usize;
+    let tp = current_tp();
+    addr.wrapping_sub(tp)
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" fn tlsdesc_resolver(td: *mut TlsDesc) -> usize {
+    // SAFETY: same contract as [`purelibc_tlsdesc_resolve`].
+    unsafe { purelibc_tlsdesc_resolve(td) }
+}
+
+// AArch64 TLSDESC entry trampoline: the ABI allows clobbering only `x0`, `x1`,
+// and NZCV, so we spill everything a C helper (and `malloc` via DTV growth)
+// may touch before calling `purelibc_tlsdesc_resolve`.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    r#"
+    .text
+    .align 2
+    .global purelibc_tlsdesc_entry
+    .type purelibc_tlsdesc_entry, %function
+purelibc_tlsdesc_entry:
+    sub sp, sp, #400
+    stp x2, x3, [sp, #0]
+    stp x4, x5, [sp, #16]
+    stp x6, x7, [sp, #32]
+    stp x8, x9, [sp, #48]
+    stp x10, x11, [sp, #64]
+    stp x12, x13, [sp, #80]
+    stp x14, x15, [sp, #96]
+    stp x16, x17, [sp, #112]
+    stp x18, x30, [sp, #128]
+    stp q0, q1, [sp, #144]
+    stp q2, q3, [sp, #176]
+    stp q4, q5, [sp, #208]
+    stp q6, q7, [sp, #240]
+    stp q16, q17, [sp, #272]
+    stp q18, q19, [sp, #304]
+    stp q20, q21, [sp, #336]
+    stp q22, q23, [sp, #368]
+    bl purelibc_tlsdesc_resolve
+    ldp x2, x3, [sp, #0]
+    ldp x4, x5, [sp, #16]
+    ldp x6, x7, [sp, #32]
+    ldp x8, x9, [sp, #48]
+    ldp x10, x11, [sp, #64]
+    ldp x12, x13, [sp, #80]
+    ldp x14, x15, [sp, #96]
+    ldp x16, x17, [sp, #112]
+    ldp x18, x30, [sp, #128]
+    ldp q0, q1, [sp, #144]
+    ldp q2, q3, [sp, #176]
+    ldp q4, q5, [sp, #208]
+    ldp q6, q7, [sp, #240]
+    ldp q16, q17, [sp, #272]
+    ldp q18, q19, [sp, #304]
+    ldp q20, q21, [sp, #336]
+    ldp q22, q23, [sp, #368]
+    add sp, sp, #400
+    ret
+    .size purelibc_tlsdesc_entry, .-purelibc_tlsdesc_entry
+"#
+);
+
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" {
+    fn purelibc_tlsdesc_entry(td: *mut TlsDesc) -> usize;
+}
+
+fn store_path(dst: &mut [u8; MAX_PATH], src: &CStr) -> bool {
+    let bytes = src.to_bytes();
+    if bytes.len() + 1 > MAX_PATH {
+        return false;
+    }
+    dst[..bytes.len()].copy_from_slice(bytes);
+    dst[bytes.len()] = 0;
+    true
+}
+
+fn path_cstr(m: &DlModule) -> *const c_char {
+    m.path.as_ptr().cast()
+}
+
+unsafe fn read_file(path: *const c_char) -> Option<(*mut u8, usize)> {
+    // SAFETY: `path` is NUL-terminated.
+    let fd = unsafe { openat_raw(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+    // Grow a single heap buffer. libc-test's runtest caps `RLIMIT_STACK` at
+    // 100 KiB, so large stack arrays here would segfault under the harness.
+    const MAX_LEN: usize = 32 << 20;
+    let mut cap = PAGE * 4;
+    let mut mem = malloc(cap).cast::<u8>();
+    if mem.is_null() {
+        unsafe { close(fd) };
+        return None;
+    }
+    let mut total = 0usize;
+    loop {
+        if total == cap {
+            if cap >= MAX_LEN {
+                unsafe {
+                    free(mem.cast());
+                    close(fd);
+                }
+                return None;
+            }
+            let new_cap = (cap * 2).min(MAX_LEN);
+            let grown = malloc(new_cap).cast::<u8>();
+            if grown.is_null() {
+                unsafe {
+                    free(mem.cast());
+                    close(fd);
+                }
+                return None;
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(mem, grown, total);
+                free(mem.cast());
+            }
+            mem = grown;
+            cap = new_cap;
+        }
+        // SAFETY: `mem+total` has `cap - total` writable bytes.
+        let n = unsafe { read(fd, mem.add(total).cast(), cap - total) };
+        if n < 0 {
+            unsafe {
+                free(mem.cast());
+                close(fd);
+            }
+            return None;
+        }
+        if n == 0 {
+            break;
+        }
+        total += n as usize;
+    }
+    unsafe { close(fd) };
+    if total == 0 {
+        unsafe { free(mem.cast()) };
+        return None;
+    }
+    Some((mem, total))
+}
+
+unsafe fn find_dynamic(bias: usize, phdrs: *const Elf64Phdr, phnum: usize) -> *const Elf64Dyn {
+    for i in 0..phnum {
+        let ph = unsafe { *phdrs.add(i) };
+        if ph.p_type == PT_DYNAMIC {
+            return (bias + ph.p_vaddr as usize) as *const Elf64Dyn;
+        }
+    }
+    null()
+}
+
+unsafe fn dyn_lookup(dyn_: *const Elf64Dyn, tag: i64) -> u64 {
+    let mut p = dyn_;
+    while !p.is_null() {
+        let d = unsafe { *p };
+        if d.d_tag == DT_NULL {
+            break;
+        }
+        if d.d_tag == tag {
+            return d.d_val;
+        }
+        p = unsafe { p.add(1) };
+    }
+    0
+}
+
+unsafe fn gnu_hash_symcount(gnu: *const u32) -> usize {
+    // SAFETY: GNU hash header is mapped with the object.
+    let nbuckets = unsafe { *gnu.add(0) } as usize;
+    let symoffset = unsafe { *gnu.add(1) } as usize;
+    let bloom_size = unsafe { *gnu.add(2) } as usize;
+    if nbuckets == 0 || bloom_size == 0 {
+        return symoffset;
+    }
+    // Header is 4 u32s, then `bloom_size` u64 bloom words.
+    let buckets = unsafe { gnu.add(4 + bloom_size * 2) };
+    let mut max_sym = symoffset;
+    for i in 0..nbuckets {
+        let b = unsafe { *buckets.add(i) } as usize;
+        if b > max_sym {
+            max_sym = b;
+        }
+    }
+    if max_sym < symoffset {
+        return symoffset;
+    }
+    let chains = unsafe { buckets.add(nbuckets) };
+    let mut i = max_sym;
+    loop {
+        let h = unsafe { *chains.add(i - symoffset) };
+        i += 1;
+        if (h & 1) != 0 {
+            break;
+        }
+        // Hard cap against corrupt hash data.
+        if i - symoffset > 1_000_000 {
+            break;
+        }
+    }
+    i
+}
+
+unsafe fn count_symtab(dyn_: *const Elf64Dyn, bias: usize) -> usize {
+    let hash = unsafe { dyn_lookup(dyn_, DT_HASH) } as usize;
+    if hash != 0 {
+        let h = (bias + hash) as *const u32;
+        // SAFETY: SysV hash layout: nbucket, nchain, ...
+        return unsafe { *h.add(1) } as usize;
+    }
+    let gnu = unsafe { dyn_lookup(dyn_, DT_GNU_HASH) } as usize;
+    if gnu != 0 {
+        return unsafe { gnu_hash_symcount((bias + gnu) as *const u32) };
+    }
+    0
+}
+
+unsafe fn lookup_symbol(m: &DlModule, name: &[u8]) -> Option<*mut c_void> {
+    if m.symtab.is_null() || m.strtab.is_null() {
+        return None;
+    }
+    let limit = if m.symcount == 0 { 4096 } else { m.symcount };
+    for i in 0..limit {
+        let sym = unsafe { *m.symtab.add(i) };
+        if sym.st_name == 0 {
+            if m.symcount == 0 && i > 64 {
+                break;
+            }
+            continue;
+        }
+        let sname = unsafe { m.strtab.add(sym.st_name as usize) };
+        let slen = unsafe { strlen(sname.cast()) };
+        if slen != name.len() {
+            continue;
+        }
+        if unsafe { memcmp(sname.cast(), name.as_ptr().cast(), slen) } != 0 {
+            continue;
+        }
+        let bind = sym.st_info >> 4;
+        let ty = sym.st_info & 0xf;
+        if bind == STB_LOCAL {
+            continue;
+        }
+        if ty == STT_TLS {
+            // TLS symbols resolve via TLS APIs, not as absolute addresses.
+            continue;
+        }
+        if sym.st_shndx == 0 {
+            continue;
+        }
+        // ET_EXEC symtab values are absolute VAs (`load_bias == 0`); ET_DYN /
+        // dlopened objects store relative `st_value` and need the bias.
+        return Some((m.load_bias.wrapping_add(sym.st_value as usize)) as *mut c_void);
+    }
+    None
+}
+
+unsafe fn resolve_sym_value(m: &DlModule, sym_idx: u32) -> usize {
+    if sym_idx == 0 || m.symtab.is_null() {
+        return 0;
+    }
+    let sym = unsafe { *m.symtab.add(sym_idx as usize) };
+    if sym.st_shndx == 0 {
+        // Undefined: resolve against already-loaded global modules / self.
+        if m.strtab.is_null() {
+            return 0;
+        }
+        let name = unsafe { cstr(m.strtab.add(sym.st_name as usize).cast()) }.unwrap_or(b"");
+        if name == b"__tls_get_addr" {
+            return __tls_get_addr as *const () as usize;
+        }
+        // Search globals (including the main executable dynsym).
+        ensure_main_module();
+        let count = MODULE_COUNT.load(Ordering::Acquire);
+        for id in 1..count.min(MAX_MODULES) {
+            let p = unsafe { (*MODULES.as_ptr())[id] };
+            if p.is_null() {
+                continue;
+            }
+            let other = unsafe { &*p };
+            if !other.global && id != m.modid {
+                continue;
+            }
+            if let Some(addr) = unsafe { lookup_symbol(other, name) } {
+                return addr as usize;
+            }
+        }
+        return 0;
+    }
+    if (sym.st_info & 0xf) == STT_TLS {
+        return sym.st_value as usize;
+    }
+    m.load_bias + sym.st_value as usize
+}
+
+unsafe fn apply_rela(m: &mut DlModule, rela: *const Elf64Rela, count: usize) -> bool {
+    for i in 0..count {
+        let r = unsafe { *rela.add(i) };
+        let typ = (r.r_info & 0xffff_ffff) as u32;
+        let sym_idx = (r.r_info >> 32) as u32;
+        let where_ = (m.load_bias + r.r_offset as usize) as *mut usize;
+        match typ {
+            x if x == R_RELATIVE => {
+                unsafe { *where_ = m.load_bias.wrapping_add(r.r_addend as usize) };
+            }
+            #[cfg(target_arch = "x86_64")]
+            x if x == R_64 || x == R_GLOB_DAT || x == R_JUMP_SLOT => {
+                let v = unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize);
+                unsafe { *where_ = v };
+            }
+            #[cfg(target_arch = "aarch64")]
+            x if x == R_ABS64 || x == R_GLOB_DAT || x == R_JUMP_SLOT => {
+                let v = unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize);
+                unsafe { *where_ = v };
+            }
+            #[cfg(target_arch = "x86_64")]
+            x if x == R_DTPMOD64 => {
+                unsafe { *where_ = m.modid };
+            }
+            #[cfg(target_arch = "x86_64")]
+            x if x == R_DTPOFF64 => {
+                let off =
+                    unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize);
+                unsafe { *where_ = off };
+            }
+            #[cfg(target_arch = "x86_64")]
+            x if x == R_TPOFF64 => {
+                // Static TLS only; dynamic modules should not produce TPOFF.
+                let off =
+                    unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize);
+                unsafe { *where_ = off };
+            }
+            #[cfg(target_arch = "aarch64")]
+            x if x == R_TLS_DTPMOD => {
+                unsafe { *where_ = m.modid };
+            }
+            #[cfg(target_arch = "aarch64")]
+            x if x == R_TLS_DTPREL => {
+                let off =
+                    unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize);
+                unsafe { *where_ = off };
+            }
+            #[cfg(target_arch = "aarch64")]
+            x if x == R_TLS_TPREL => {
+                let off =
+                    unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize);
+                unsafe { *where_ = off };
+            }
+            x if x == R_TLSDESC => {
+                let off = if sym_idx == 0 {
+                    r.r_addend as usize
+                } else {
+                    unsafe { resolve_sym_value(m, sym_idx) }.wrapping_add(r.r_addend as usize)
+                };
+                let arg = malloc(core::mem::size_of::<TlsDescArg>()).cast::<TlsDescArg>();
+                if arg.is_null() {
+                    return false;
+                }
+                unsafe {
+                    (*arg).modid = m.modid;
+                    (*arg).offset = off;
+                    let desc = where_ as *mut TlsDesc;
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        (*desc).entry = purelibc_tlsdesc_entry;
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        (*desc).entry = tlsdesc_resolver;
+                    }
+                    (*desc).arg = arg as usize;
+                }
+            }
+            _ => {
+                // Unsupported reloc: fail closed.
+                return false;
+            }
+        }
+    }
+    true
+}
+
+unsafe fn run_init(m: &DlModule) {
+    if let Some(f) = m.init_fn {
+        unsafe { f() };
+    }
+    if !m.init_array.is_null() {
+        for i in 0..m.init_array_len {
+            let f = unsafe { *m.init_array.add(i) };
+            if f != 0 && f != usize::MAX {
+                let fp: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
+                unsafe { fp() };
+            }
+        }
+    }
+}
+
+unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
+    let Some((file, file_len)) = (unsafe { read_file(path) }) else {
+        set_dlerror(Some(c"dlopen: cannot open shared object file"));
+        return None;
+    };
+    if file_len < core::mem::size_of::<Elf64Ehdr>() {
+        unsafe { free(file.cast()) };
+        set_dlerror(Some(c"dlopen: invalid ELF"));
+        return None;
+    }
+    let ehdr = unsafe { &*(file as *const Elf64Ehdr) };
+    if &ehdr.e_ident[0..4] != b"\x7fELF" || ehdr.e_ident[4] != 2 {
+        unsafe { free(file.cast()) };
+        set_dlerror(Some(c"dlopen: not ELF64"));
+        return None;
+    }
+    let phoff = ehdr.e_phoff as usize;
+    let phnum = ehdr.e_phnum as usize;
+    let phentsize = ehdr.e_phentsize as usize;
+    if phentsize != core::mem::size_of::<Elf64Phdr>() || phoff + phnum * phentsize > file_len {
+        unsafe { free(file.cast()) };
+        set_dlerror(Some(c"dlopen: bad program headers"));
+        return None;
+    }
+    let phdrs = unsafe { file.add(phoff) as *const Elf64Phdr };
+
+    let mut min_v = usize::MAX;
+    let mut max_v = 0usize;
+    for i in 0..phnum {
+        let ph = unsafe { *phdrs.add(i) };
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
+            continue;
+        }
+        let start = align_down(ph.p_vaddr as usize, PAGE);
+        let end = align_up(ph.p_vaddr as usize + ph.p_memsz as usize, PAGE);
+        min_v = min_v.min(start);
+        max_v = max_v.max(end);
+    }
+    if min_v == usize::MAX || max_v <= min_v {
+        unsafe { free(file.cast()) };
+        set_dlerror(Some(c"dlopen: no loadable segments"));
+        return None;
+    }
+    let map_len = max_v - min_v;
+    let map = unsafe {
+        mmap(
+            null_mut(),
+            map_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if map == MAP_FAILED {
+        unsafe { free(file.cast()) };
+        set_dlerror(Some(c"dlopen: mmap failed"));
+        return None;
+    }
+    let map_base = map.cast::<u8>();
+    let load_bias = map_base as usize - min_v;
+
+    for i in 0..phnum {
+        let ph = unsafe { *phdrs.add(i) };
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
+            continue;
+        }
+        let dest = (load_bias + ph.p_vaddr as usize) as *mut u8;
+        let fsz = ph.p_filesz as usize;
+        let msz = ph.p_memsz as usize;
+        if ph.p_offset as usize + fsz > file_len {
+            unsafe {
+                munmap(map_base.cast(), map_len);
+                free(file.cast());
+            }
+            set_dlerror(Some(c"dlopen: truncated segment"));
+            return None;
+        }
+        unsafe {
+            if fsz > 0 {
+                core::ptr::copy_nonoverlapping(file.add(ph.p_offset as usize), dest, fsz);
+            }
+            if msz > fsz {
+                core::ptr::write_bytes(dest.add(fsz), 0, msz - fsz);
+            }
+        }
+    }
+
+    let mod_mem = malloc(core::mem::size_of::<DlModule>()).cast::<DlModule>();
+    if mod_mem.is_null() {
+        unsafe {
+            munmap(map_base.cast(), map_len);
+            free(file.cast());
+        }
+        set_errno(ENOMEM);
+        set_dlerror(Some(c"dlopen: out of memory"));
+        return None;
+    }
+    unsafe {
+        core::ptr::write_bytes(mod_mem.cast::<u8>(), 0, core::mem::size_of::<DlModule>());
+    }
+    let m = unsafe { &mut *mod_mem };
+    // SAFETY: `path` is NUL-terminated.
+    let cpath = unsafe { CStr::from_ptr(path) };
+    if !store_path(&mut m.path, cpath) {
+        unsafe {
+            munmap(map_base.cast(), map_len);
+            free(file.cast());
+            free(mod_mem.cast());
+        }
+        set_dlerror(Some(c"dlopen: path too long"));
+        return None;
+    }
+    m.map_base = map_base;
+    m.map_len = map_len;
+    m.load_bias = load_bias;
+    m.refcount = 1;
+    m.global = global;
+    m.tls_align = 1;
+
+    for i in 0..phnum {
+        let ph = unsafe { *phdrs.add(i) };
+        if ph.p_type == PT_TLS && ph.p_memsz > 0 {
+            m.tls_image = (load_bias + ph.p_vaddr as usize) as *const u8;
+            m.tls_filesz = ph.p_filesz as usize;
+            m.tls_memsz = ph.p_memsz as usize;
+            let a = (ph.p_align as usize).max(1);
+            m.tls_align = if a.is_power_of_two() {
+                a
+            } else {
+                a.next_power_of_two()
+            };
+        }
+    }
+
+    let dyn_ = unsafe { find_dynamic(load_bias, phdrs, phnum) };
+    if dyn_.is_null() {
+        unsafe {
+            munmap(map_base.cast(), map_len);
+            free(file.cast());
+            free(mod_mem.cast());
+        }
+        set_dlerror(Some(c"dlopen: missing PT_DYNAMIC"));
+        return None;
+    }
+
+    let strtab_off = unsafe { dyn_lookup(dyn_, DT_STRTAB) } as usize;
+    let symtab_off = unsafe { dyn_lookup(dyn_, DT_SYMTAB) } as usize;
+    m.strtab = if strtab_off == 0 {
+        null()
+    } else {
+        (load_bias + strtab_off) as *const u8
+    };
+    m.symtab = if symtab_off == 0 {
+        null()
+    } else {
+        (load_bias + symtab_off) as *const Elf64Sym
+    };
+    m.symcount = unsafe { count_symtab(dyn_, load_bias) };
+    let gnu = unsafe { dyn_lookup(dyn_, DT_GNU_HASH) } as usize;
+    m.gnu_hash = if gnu == 0 {
+        null()
+    } else {
+        (load_bias + gnu) as *const u32
+    };
+    let hash = unsafe { dyn_lookup(dyn_, DT_HASH) } as usize;
+    m.sysv_hash = if hash == 0 {
+        null()
+    } else {
+        (load_bias + hash) as *const u32
+    };
+
+    let init = unsafe { dyn_lookup(dyn_, DT_INIT) } as usize;
+    if init != 0 {
+        m.init_fn = Some(unsafe {
+            core::mem::transmute::<usize, unsafe extern "C" fn()>(load_bias + init)
+        });
+    }
+    let init_array = unsafe { dyn_lookup(dyn_, DT_INIT_ARRAY) } as usize;
+    let init_arraysz = unsafe { dyn_lookup(dyn_, DT_INIT_ARRAYSZ) } as usize;
+    if init_array != 0 && init_arraysz != 0 {
+        m.init_array = (load_bias + init_array) as *const usize;
+        m.init_array_len = init_arraysz / core::mem::size_of::<usize>();
+    }
+
+    // Assign module id before relocs so TLS relocs see it.
+    let modid = MODULE_COUNT.fetch_add(1, Ordering::AcqRel);
+    if modid >= MAX_MODULES {
+        MODULE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        unsafe {
+            munmap(map_base.cast(), map_len);
+            free(file.cast());
+            free(mod_mem.cast());
+        }
+        set_dlerror(Some(c"dlopen: too many modules"));
+        return None;
+    }
+    m.modid = modid;
+
+    let rela = unsafe { dyn_lookup(dyn_, DT_RELA) } as usize;
+    let relasz = unsafe { dyn_lookup(dyn_, DT_RELASZ) } as usize;
+    if rela != 0 && relasz != 0 {
+        let count = relasz / core::mem::size_of::<Elf64Rela>();
+        if !unsafe { apply_rela(m, (load_bias + rela) as *const Elf64Rela, count) } {
+            MODULE_COUNT.store(modid, Ordering::Release);
+            unsafe {
+                munmap(map_base.cast(), map_len);
+                free(file.cast());
+                free(mod_mem.cast());
+            }
+            set_dlerror(Some(c"dlopen: unsupported relocation"));
+            return None;
+        }
+    }
+    let jmprel = unsafe { dyn_lookup(dyn_, DT_JMPREL) } as usize;
+    let pltrelsz = unsafe { dyn_lookup(dyn_, DT_PLTRELSZ) } as usize;
+    if jmprel != 0 && pltrelsz != 0 {
+        let count = pltrelsz / core::mem::size_of::<Elf64Rela>();
+        if !unsafe { apply_rela(m, (load_bias + jmprel) as *const Elf64Rela, count) } {
+            MODULE_COUNT.store(modid, Ordering::Release);
+            unsafe {
+                munmap(map_base.cast(), map_len);
+                free(file.cast());
+                free(mod_mem.cast());
+            }
+            set_dlerror(Some(c"dlopen: unsupported plt relocation"));
+            return None;
+        }
+    }
+    let _ = (DT_TLSDESC_PLT, DT_TLSDESC_GOT);
+
+    // Apply final segment protections.
+    for i in 0..phnum {
+        let ph = unsafe { *phdrs.add(i) };
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
+            continue;
+        }
+        let start = align_down(load_bias + ph.p_vaddr as usize, PAGE);
+        let end = align_up(load_bias + ph.p_vaddr as usize + ph.p_memsz as usize, PAGE);
+        let prot = prot_from_flags(ph.p_flags);
+        unsafe {
+            let _ = mprotect(start as *mut c_void, end - start, prot);
+        }
+    }
+
+    unsafe {
+        (*MODULES.as_ptr())[modid] = mod_mem;
+    }
+    DTV_GENERATION.fetch_add(1, Ordering::AcqRel);
+    // Allocate TLS for the calling thread eagerly so constructors see initialized TLS.
+    if m.tls_memsz > 0 {
+        let _ = unsafe { module_tls_block(modid) };
+    }
+    unsafe { run_init(m) };
+    unsafe { free(file.cast()) };
+    Some(mod_mem)
+}
+
+fn find_loaded(path: &[u8]) -> Option<*mut DlModule> {
+    let count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
+    for id in 2..count {
+        // SAFETY: published modules stay alive while referenced.
+        let p = unsafe { (*MODULES.as_ptr())[id] };
+        if p.is_null() {
+            continue;
+        }
+        let m = unsafe { &*p };
+        let plen = unsafe { strlen(path_cstr(m)) };
+        if plen == path.len()
+            && unsafe { memcmp(path_cstr(m).cast(), path.as_ptr().cast(), plen) } == 0
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// True when `val` looks like an absolute VA near the main image (ET_EXEC dyn tags).
+fn dyn_val_is_absolute(val: usize, phdr_addr: usize, load_bias: usize) -> bool {
+    if val == 0 {
+        return false;
+    }
+    val.wrapping_sub(phdr_addr) < (1 << 30)
+        || (load_bias != 0 && val.wrapping_sub(load_bias) < (1 << 30))
+}
+
+fn dyn_ptr<T>(val: usize, phdr_addr: usize, load_bias: usize) -> *const T {
+    if val == 0 {
+        return null();
+    }
+    if dyn_val_is_absolute(val, phdr_addr, load_bias) {
+        val as *const T
+    } else {
+        (load_bias.wrapping_add(val)) as *const T
+    }
+}
+
+unsafe fn read_at(fd: c_int, offset: usize, dst: *mut u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if lseek(fd, offset as i64, SEEK_SET) < 0 {
+        return false;
+    }
+    let mut got = 0usize;
+    while got < len {
+        let n = unsafe { read(fd, dst.add(got).cast(), len - got) };
+        if n <= 0 {
+            return false;
+        }
+        got += n as usize;
+    }
+    true
+}
+
+/// Load `.symtab`/`.strtab` from `/proc/self/exe` for fully-static images that have
+/// no `PT_DYNAMIC` (typical with `-static`; `--export-dynamic` still lacks dynsym).
+unsafe fn load_main_symtab_from_exe(m: &mut DlModule) -> bool {
+    let fd = unsafe {
+        openat_raw(
+            AT_FDCWD,
+            c"/proc/self/exe".as_ptr(),
+            O_RDONLY | O_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    let mut ehdr = Elf64Ehdr {
+        e_ident: [0; 16],
+        e_type: 0,
+        e_machine: 0,
+        e_version: 0,
+        e_entry: 0,
+        e_phoff: 0,
+        e_shoff: 0,
+        e_flags: 0,
+        e_ehsize: 0,
+        e_phentsize: 0,
+        e_phnum: 0,
+        e_shentsize: 0,
+        e_shnum: 0,
+        e_shstrndx: 0,
+    };
+    if !unsafe {
+        read_at(
+            fd,
+            0,
+            (&raw mut ehdr).cast::<u8>(),
+            core::mem::size_of::<Elf64Ehdr>(),
+        )
+    } {
+        unsafe { close(fd) };
+        return false;
+    }
+    if &ehdr.e_ident[0..4] != b"\x7fELF" || ehdr.e_ident[4] != 2 {
+        unsafe { close(fd) };
+        return false;
+    }
+    let shoff = ehdr.e_shoff as usize;
+    let shentsize = ehdr.e_shentsize as usize;
+    let shnum = ehdr.e_shnum as usize;
+    if shentsize != core::mem::size_of::<Elf64Shdr>() || shoff == 0 || shnum == 0 || shnum > 1024 {
+        unsafe { close(fd) };
+        return false;
+    }
+    let sh_bytes = shnum * shentsize;
+    let sh_mem = malloc(sh_bytes).cast::<u8>();
+    if sh_mem.is_null() || !unsafe { read_at(fd, shoff, sh_mem, sh_bytes) } {
+        if !sh_mem.is_null() {
+            unsafe { free(sh_mem.cast()) };
+        }
+        unsafe { close(fd) };
+        return false;
+    }
+    let shdrs = sh_mem as *const Elf64Shdr;
+    let mut sym_sh: Option<Elf64Shdr> = None;
+    for i in 0..shnum {
+        let sh = unsafe { *shdrs.add(i) };
+        if sh.sh_type == SHT_DYNSYM {
+            sym_sh = Some(sh);
+            break;
+        }
+        if sh.sh_type == SHT_SYMTAB && sym_sh.is_none() {
+            sym_sh = Some(sh);
+        }
+    }
+    let Some(sym_sh) = sym_sh else {
+        unsafe {
+            free(sh_mem.cast());
+            close(fd);
+        }
+        return false;
+    };
+    if (sym_sh.sh_link as usize) >= shnum
+        || sym_sh.sh_entsize as usize != core::mem::size_of::<Elf64Sym>()
+        || sym_sh.sh_size == 0
+        || sym_sh.sh_size > (64 << 20)
+    {
+        unsafe {
+            free(sh_mem.cast());
+            close(fd);
+        }
+        return false;
+    }
+    let str_sh = unsafe { *shdrs.add(sym_sh.sh_link as usize) };
+    let sym_off = sym_sh.sh_offset as usize;
+    let sym_sz = sym_sh.sh_size as usize;
+    let str_off = str_sh.sh_offset as usize;
+    let str_sz = str_sh.sh_size as usize;
+    if str_sz == 0 || str_sz > (64 << 20) {
+        unsafe {
+            free(sh_mem.cast());
+            close(fd);
+        }
+        return false;
+    }
+    let sym_mem = malloc(sym_sz).cast::<u8>();
+    let str_mem = malloc(str_sz).cast::<u8>();
+    let ok = !sym_mem.is_null()
+        && !str_mem.is_null()
+        && unsafe { read_at(fd, sym_off, sym_mem, sym_sz) }
+        && unsafe { read_at(fd, str_off, str_mem, str_sz) };
+    unsafe {
+        free(sh_mem.cast());
+        close(fd);
+    }
+    if !ok {
+        if !sym_mem.is_null() {
+            unsafe { free(sym_mem.cast()) };
+        }
+        if !str_mem.is_null() {
+            unsafe { free(str_mem.cast()) };
+        }
+        return false;
+    }
+    m.symtab = sym_mem.cast();
+    m.strtab = str_mem;
+    m.symcount = sym_sz / core::mem::size_of::<Elf64Sym>();
+    m.map_base = null_mut();
+    m.map_len = 0;
+    true
+}
+
+/// Registers the main executable as module id 1 so `dlsym` on the main handle /
+/// `RTLD_DEFAULT` can resolve exported symbols (e.g. `main`).
+fn ensure_main_module() {
+    // SAFETY: MODULES[1] is published once and never freed.
+    let existing = unsafe { (*MODULES.as_ptr())[1] };
+    if !existing.is_null() {
+        return;
+    }
+    let phdr_addr = getauxval(AT_PHDR) as usize;
+    let phent = getauxval(AT_PHENT) as usize;
+    let phnum = getauxval(AT_PHNUM) as usize;
+    let (load_bias, name_ptr) = main_load_bias_and_execfn();
+    let mod_mem = malloc(core::mem::size_of::<DlModule>()).cast::<DlModule>();
+    if mod_mem.is_null() {
+        return;
+    }
+    unsafe {
+        core::ptr::write_bytes(mod_mem.cast::<u8>(), 0, core::mem::size_of::<DlModule>());
+    }
+    let m = unsafe { &mut *mod_mem };
+    m.load_bias = load_bias;
+    m.refcount = 1;
+    m.global = true;
+    m.modid = 1;
+    m.tls_align = 1;
+    if !name_ptr.is_null() {
+        // SAFETY: `AT_EXECFN` is a live C string for the process.
+        let _ = unsafe { store_path(&mut m.path, CStr::from_ptr(name_ptr)) };
+    }
+
+    let mut filled = false;
+    if phdr_addr != 0 && phnum != 0 && phent == core::mem::size_of::<Elf64Phdr>() {
+        let phdrs = phdr_addr as *const Elf64Phdr;
+        let dyn_ = unsafe { find_dynamic(load_bias, phdrs, phnum) };
+        if !dyn_.is_null() {
+            let strtab = unsafe { dyn_lookup(dyn_, DT_STRTAB) } as usize;
+            let symtab = unsafe { dyn_lookup(dyn_, DT_SYMTAB) } as usize;
+            let gnu = unsafe { dyn_lookup(dyn_, DT_GNU_HASH) } as usize;
+            let hash = unsafe { dyn_lookup(dyn_, DT_HASH) } as usize;
+            m.strtab = dyn_ptr(strtab, phdr_addr, load_bias);
+            m.symtab = dyn_ptr(symtab, phdr_addr, load_bias);
+            m.gnu_hash = dyn_ptr(gnu, phdr_addr, load_bias);
+            m.sysv_hash = dyn_ptr(hash, phdr_addr, load_bias);
+            if !m.sysv_hash.is_null() {
+                // SAFETY: SysV hash is mapped with the executable.
+                m.symcount = unsafe { *m.sysv_hash.add(1) } as usize;
+            } else if !m.gnu_hash.is_null() {
+                m.symcount = unsafe { gnu_hash_symcount(m.gnu_hash) };
+            }
+            filled = !m.symtab.is_null() && !m.strtab.is_null() && m.symcount > 0;
+        }
+    }
+    if !filled {
+        filled = unsafe { load_main_symtab_from_exe(m) };
+    }
+    if !filled {
+        unsafe { free(mod_mem.cast()) };
+        return;
+    }
+    unsafe {
+        (*MODULES.as_ptr())[1] = mod_mem;
+    }
+}
+
+fn search_global_symbol(name: &[u8]) -> Option<*mut c_void> {
+    ensure_main_module();
+    let count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
+    for id in 1..count {
+        let p = unsafe { (*MODULES.as_ptr())[id] };
+        if p.is_null() {
+            continue;
+        }
+        let other = unsafe { &*p };
+        if !other.global {
+            continue;
+        }
+        if let Some(addr) = unsafe { lookup_symbol(other, name) } {
+            return Some(addr);
+        }
+    }
+    None
+}
+
+fn open_candidate(path: &[u8], flags: c_int) -> *mut c_void {
+    let mut buf = [0u8; MAX_PATH];
+    if path.len() + 1 > MAX_PATH {
+        set_dlerror(Some(c"dlopen: path too long"));
+        return null_mut();
+    }
+    buf[..path.len()].copy_from_slice(path);
+    buf[path.len()] = 0;
+    let _g = DL_LOCK.lock();
+    if let Some(existing) = find_loaded(path) {
+        unsafe { (*existing).refcount += 1 };
+        if (flags & RTLD_GLOBAL) != 0 {
+            unsafe { (*existing).global = true };
+        }
+        set_dlerror_locked(None);
+        return existing.cast();
+    }
+    let global = (flags & RTLD_GLOBAL) != 0;
+    drop(_g);
+    match unsafe { load_elf(buf.as_ptr().cast(), global) } {
+        Some(m) => {
+            let _g = DL_LOCK.lock();
+            set_dlerror_locked(None);
+            drop(_g);
+            m.cast()
+        }
+        None => null_mut(),
+    }
+}
+
+/// Opens dynamic object (`dlopen(3)`).
 ///
 /// # Safety
 ///
 /// `filename` must be null or a NUL-terminated string.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn dlopen(filename: *const c_char, _flags: c_int) -> *mut c_void {
+pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void {
     if filename.is_null() {
         set_dlerror(None);
         return SELF_HANDLE as *mut c_void;
     }
     // SAFETY: `filename` is non-null and NUL-terminated per caller contract.
-    if unsafe { cstr(filename) }.is_none() {
+    let Some(path) = (unsafe { cstr(filename) }) else {
         set_dlerror(Some(c"dlopen: invalid filename"));
         return null_mut();
+    };
+
+    // Absolute or explicit relative path: try as-is.
+    if path.first() == Some(&b'/') || path.contains(&b'/') {
+        return open_candidate(path, flags);
     }
-    set_dlerror(Some(
-        c"purelibc: dynamic loading of shared objects is unsupported in static builds",
-    ));
-    null_mut()
+
+    // Bare name: search `$ORIGIN` (executable directory) then cwd.
+    let mut origin = [0u8; MAX_PATH];
+    let mut origin_len = 0usize;
+    // SAFETY: read `/proc/self/exe` into a stack buffer.
+    let n = unsafe {
+        crate::unistd::readlink(
+            c"/proc/self/exe".as_ptr(),
+            origin.as_mut_ptr().cast(),
+            MAX_PATH - 1,
+        )
+    };
+    if n > 0 {
+        origin_len = n as usize;
+        // Strip final component.
+        while origin_len > 0 && origin[origin_len - 1] != b'/' {
+            origin_len -= 1;
+        }
+    }
+    if origin_len > 0 && origin_len + path.len() < MAX_PATH {
+        let mut cand = [0u8; MAX_PATH];
+        cand[..origin_len].copy_from_slice(&origin[..origin_len]);
+        cand[origin_len..origin_len + path.len()].copy_from_slice(path);
+        let h = open_candidate(&cand[..origin_len + path.len()], flags);
+        if !h.is_null() {
+            return h;
+        }
+    }
+    open_candidate(path, flags)
 }
 
 /// Closes a dynamic object handle (`dlclose(3)`).
@@ -89,11 +1458,26 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, _flags: c_int) -> *mut 
 pub extern "C" fn dlclose(handle: *mut c_void) -> c_int {
     if handle as usize == SELF_HANDLE {
         set_dlerror(None);
-        0
-    } else {
-        set_dlerror(Some(c"dlclose: invalid handle"));
-        -1
+        return 0;
     }
+    if handle.is_null() {
+        set_dlerror(Some(c"dlclose: invalid handle"));
+        return -1;
+    }
+    let _g = DL_LOCK.lock();
+    let m = handle.cast::<DlModule>();
+    // SAFETY: handle came from `dlopen`.
+    unsafe {
+        if (*m).refcount == 0 {
+            set_dlerror_locked(Some(c"dlclose: invalid handle"));
+            return -1;
+        }
+        (*m).refcount -= 1;
+        // Keep mappings alive for TLS lifetime simplicity (libc-test does not require
+        // full unload). Zero refcount still leaves the module registered.
+    }
+    set_dlerror_locked(None);
+    0
 }
 
 /// Looks up symbol `symbol` (`dlsym(3)`).
@@ -102,10 +1486,41 @@ pub extern "C" fn dlclose(handle: *mut c_void) -> c_int {
 ///
 /// `symbol` must be a NUL-terminated string.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn dlsym(_handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
+pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
     // SAFETY: `symbol` is null or NUL-terminated per caller contract.
-    let _ = unsafe { cstr(symbol) };
-    set_dlerror(Some(c"dlsym: symbol not found in static image"));
+    let Some(name) = (unsafe { cstr(symbol) }) else {
+        set_dlerror(Some(c"dlsym: invalid symbol"));
+        return null_mut();
+    };
+    if handle.is_null() || handle == RTLD_DEFAULT {
+        if let Some(addr) = search_global_symbol(name) {
+            set_dlerror(None);
+            return addr;
+        }
+        set_dlerror(Some(c"dlsym: symbol not found"));
+        return null_mut();
+    }
+    if handle == RTLD_NEXT {
+        set_dlerror(Some(c"dlsym: RTLD_NEXT unsupported"));
+        return null_mut();
+    }
+    if handle as usize == SELF_HANDLE {
+        // Main handle: executable dynsym + RTLD_GLOBAL modules (glibc/musl).
+        if let Some(addr) = search_global_symbol(name) {
+            set_dlerror(None);
+            return addr;
+        }
+        set_dlerror(Some(c"dlsym: symbol not found in static image"));
+        return null_mut();
+    }
+    let m = handle.cast::<DlModule>();
+    // SAFETY: handle from `dlopen`.
+    let modref = unsafe { &*m };
+    if let Some(addr) = unsafe { lookup_symbol(modref, name) } {
+        set_dlerror(None);
+        return addr;
+    }
+    set_dlerror(Some(c"dlsym: symbol not found"));
     null_mut()
 }
 

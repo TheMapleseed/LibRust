@@ -18,7 +18,9 @@ if [ "$#" -eq 0 ]; then
     set -- sh scripts/check.sh
 fi
 
-exec docker run --rm --platform "$PLATFORM" \
+# CAP_SYS_ADMIN is required for `scripts/run-libc-test.sh` (mount namespaces /
+# pivot_root). Keep the rest of the default Docker capability set.
+exec docker run --rm --platform "$PLATFORM" --cap-add=SYS_ADMIN --security-opt=seccomp=unconfined \
     -v "$ROOT":/work \
     -v purelibc-cargo-home:/usr/local/cargo/registry \
     -v "purelibc-target-$ARCH_TAG":/cargo-target \

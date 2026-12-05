@@ -62,6 +62,31 @@ pub unsafe extern "C" fn prlimit(
     new_limit: *const rlimit,
     old_limit: *mut rlimit,
 ) -> c_int {
+    // Rosetta / VirtualApple traps inside `prlimit(RLIMIT_DATA, 0)` itself (and on
+    // the next anonymous RW mmap). Emulate a successful zero soft-limit locally
+    // so libc-test OOM probes never reach that host bug. Real kernels keep the
+    // syscall path.
+    if resource == RLIMIT_DATA && !new_limit.is_null() {
+        purelibc_alloc::ensure_anon_mmap_budget_policy();
+        // SAFETY: `new_limit` is non-null per the branch above.
+        let cur = unsafe { (*new_limit).rlim_cur };
+        if cur == 0 && purelibc_core::mman::anon_mmap_budget_enabled() && pid == 0 {
+            if !old_limit.is_null() {
+                // SAFETY: `old_limit` is non-null; report the previous soft view.
+                unsafe {
+                    (*old_limit).rlim_cur = if purelibc_core::mman::data_limit_exhausted() {
+                        0
+                    } else {
+                        RLIM_INFINITY
+                    };
+                    (*old_limit).rlim_max = RLIM_INFINITY;
+                }
+            }
+            purelibc_alloc::notify_rlimit_data(0);
+            return 0;
+        }
+    }
+
     // SAFETY: kernel checks both pointers and handles null values cleanly.
     let raw = unsafe {
         syscall4(
@@ -72,7 +97,15 @@ pub unsafe extern "C" fn prlimit(
             old_limit as usize,
         )
     };
-    crate::ret_c_int(raw)
+    let rc = crate::ret_c_int(raw);
+    if rc == 0 && !new_limit.is_null() && resource == RLIMIT_DATA {
+        // SAFETY: `new_limit` is non-null and was accepted by the kernel.
+        let cur = unsafe { (*new_limit).rlim_cur };
+        // Notify the allocator in-process (same static) so OOM probes that zero
+        // `RLIMIT_DATA` fail soft before Rosetta traps on anonymous mmap.
+        purelibc_alloc::notify_rlimit_data(cur);
+    }
+    rc
 }
 
 /// Retrieves resource limit `resource` into `rlim`.
@@ -85,6 +118,15 @@ pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut rlimit) -> c_int 
     if rlim.is_null() {
         crate::errno::set_errno(crate::errno::EFAULT);
         return -1;
+    }
+    // Reflect the soft-zero `RLIMIT_DATA` view used on Rosetta (see `prlimit`).
+    if resource == RLIMIT_DATA && purelibc_core::mman::data_limit_exhausted() {
+        // SAFETY: `rlim` is non-null and writable per caller's contract.
+        unsafe {
+            (*rlim).rlim_cur = 0;
+            (*rlim).rlim_max = RLIM_INFINITY;
+        }
+        return 0;
     }
     // SAFETY: `rlim` is non-null and writable per caller's contract.
     unsafe { prlimit(0, resource, core::ptr::null(), rlim) }

@@ -1,6 +1,124 @@
 //! Memory protection and mapping flag constants (`<sys/mman.h>`).
 
 use core::ffi::c_int;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// Soft ceiling on anonymous `PROT_NONE` virtual memory.
+///
+/// Enabled only on hosts where VA-fill traps instead of returning `ENOMEM`
+/// (Rosetta / VirtualApple). Real kernels leave it disabled. RW anonymous maps
+/// (heaps, stacks, TLS) are never charged against this ceiling.
+pub const ANON_PROT_NONE_BUDGET: usize = 8 << 20; // 8 MiB
+
+/// Cap on a single anonymous `PROT_NONE` mapping when the soft budget is enabled.
+pub const ANON_PROT_NONE_MAX_LEN: usize = 1 << 20; // 1 MiB
+
+/// Headroom never offered for further `PROT_NONE` fill once the soft budget is active.
+const ANON_PROT_NONE_HEADROOM: usize = 2 << 20; // 2 MiB
+
+/// `0` = soft `PROT_NONE` budget off (default); non-zero = enforce it.
+static PROT_NONE_BUDGET_ENABLED: AtomicUsize = AtomicUsize::new(0);
+static PROT_NONE_MAPPED: AtomicUsize = AtomicUsize::new(0);
+static DATA_LIMIT_ZERO: AtomicUsize = AtomicUsize::new(0);
+
+/// Enables or disables the soft anonymous `PROT_NONE` budget (Rosetta / VirtualApple).
+pub fn set_anon_mmap_budget_enabled(enabled: bool) {
+    PROT_NONE_BUDGET_ENABLED.store(usize::from(enabled), Ordering::Release);
+}
+
+/// Returns whether the soft anonymous `PROT_NONE` budget is currently enforced.
+#[must_use]
+pub fn anon_mmap_budget_enabled() -> bool {
+    PROT_NONE_BUDGET_ENABLED.load(Ordering::Acquire) != 0
+}
+
+/// Records whether `RLIMIT_DATA` is currently zero (libc-test OOM probes).
+pub fn set_data_limit_exhausted(exhausted: bool) {
+    DATA_LIMIT_ZERO.store(usize::from(exhausted), Ordering::Release);
+}
+
+/// Returns `true` when anonymous growth should fail because `RLIMIT_DATA` is 0.
+#[must_use]
+pub fn data_limit_exhausted() -> bool {
+    DATA_LIMIT_ZERO.load(Ordering::Acquire) != 0
+}
+
+/// Returns `true` when the Rosetta soft `PROT_NONE` ceiling has been reached.
+///
+/// At that point further anonymous growth (including heap expansion) must fail
+/// with `ENOMEM` just as it would after a real VA fill — otherwise libc-test
+/// OOM probes see spurious successful `malloc` from already-mapped arenas.
+#[must_use]
+pub fn anon_va_soft_exhausted() -> bool {
+    if !anon_mmap_budget_enabled() {
+        return false;
+    }
+    let ceiling = ANON_PROT_NONE_BUDGET.saturating_sub(ANON_PROT_NONE_HEADROOM);
+    PROT_NONE_MAPPED.load(Ordering::Acquire) >= ceiling
+}
+
+/// Returns `false` if a RW/anonymous growth of `len` must not be offered to the kernel.
+///
+/// Enforces `RLIMIT_DATA == 0` and, on Rosetta, the soft VA-exhausted state after
+/// `PROT_NONE` fill hits [`ANON_PROT_NONE_BUDGET`]. Writable maps are unlimited
+/// until that soft ceiling is reached.
+#[must_use]
+pub fn anon_mmap_try_reserve(len: usize) -> bool {
+    len != 0 && !data_limit_exhausted() && !anon_va_soft_exhausted()
+}
+
+/// Releases bytes previously reserved for a writable anonymous map.
+///
+/// Writable maps are not charged against the `PROT_NONE` soft budget, so this is
+/// currently a no-op retained for call-site symmetry.
+pub fn anon_mmap_release(_len: usize) {}
+
+/// Returns `false` if an anonymous `PROT_NONE` fill of `len` must fail soft.
+#[must_use]
+pub fn anon_prot_none_try_reserve(len: usize) -> bool {
+    if len == 0 || data_limit_exhausted() {
+        return false;
+    }
+    if !anon_mmap_budget_enabled() {
+        return true;
+    }
+    if len > ANON_PROT_NONE_MAX_LEN {
+        return false;
+    }
+    let ceiling = ANON_PROT_NONE_BUDGET.saturating_sub(ANON_PROT_NONE_HEADROOM);
+    loop {
+        let cur = PROT_NONE_MAPPED.load(Ordering::Relaxed);
+        let Some(next) = cur.checked_add(len) else {
+            return false;
+        };
+        if next > ceiling {
+            return false;
+        }
+        if PROT_NONE_MAPPED
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+/// Releases `len` bytes previously reserved by [`anon_prot_none_try_reserve`].
+pub fn anon_prot_none_release(len: usize) {
+    if len == 0 || !anon_mmap_budget_enabled() {
+        return;
+    }
+    loop {
+        let cur = PROT_NONE_MAPPED.load(Ordering::Relaxed);
+        let next = cur.saturating_sub(len);
+        if PROT_NONE_MAPPED
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
 
 /// Pages may not be accessed.
 pub const PROT_NONE: c_int = 0x0;

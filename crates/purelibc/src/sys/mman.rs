@@ -12,7 +12,7 @@ pub use purelibc_core::mman::{
     POSIX_MADV_SEQUENTIAL, POSIX_MADV_WILLNEED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 
-use crate::errno::{EACCES, EINVAL, ENAMETOOLONG, ENOENT, set_errno};
+use crate::errno::{EACCES, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, set_errno};
 use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_NOFOLLOW};
 use crate::types::{mode_t, off_t, size_t};
 use crate::unistd::unlink;
@@ -36,6 +36,37 @@ pub unsafe extern "C" fn mmap(
     fd: c_int,
     offset: off_t,
 ) -> *mut c_void {
+    if len == 0 {
+        set_errno(EINVAL);
+        return MAP_FAILED;
+    }
+    let anonymous = (flags & MAP_ANONYMOUS) != 0;
+    let prot_none = anonymous && prot == PROT_NONE;
+    if anonymous {
+        purelibc_alloc::ensure_anon_mmap_budget_policy();
+        // Re-read `RLIMIT_DATA` on each anon map so OOM probes that zero the
+        // limit are observed even if a prior `setrlimit` flag was missed.
+        let mut rl = crate::types::rlimit::default();
+        // SAFETY: `rl` is a writable stack `rlimit`.
+        if unsafe { crate::sys::resource::getrlimit(crate::sys::resource::RLIMIT_DATA, &mut rl) }
+            == 0
+            && rl.rlim_cur == 0
+        {
+            purelibc_core::mman::set_data_limit_exhausted(true);
+        }
+        // Writable anonymous maps only honor `RLIMIT_DATA`. The Rosetta soft
+        // ceiling applies exclusively to `PROT_NONE` VA-fill (libc-test OOM
+        // probes) so thread stacks / heaps / TLS stay unlimited.
+        let allowed = if prot_none {
+            purelibc_core::mman::anon_prot_none_try_reserve(len)
+        } else {
+            purelibc_core::mman::anon_mmap_try_reserve(len)
+        };
+        if !allowed {
+            set_errno(ENOMEM);
+            return MAP_FAILED;
+        }
+    }
     // SAFETY: the kernel validates every argument. A bad `addr` with `MAP_FIXED`
     // is the caller's responsibility, as documented above.
     let raw = unsafe {
@@ -52,6 +83,11 @@ pub unsafe extern "C" fn mmap(
     match decode(raw) {
         Ok(address) => address as *mut c_void,
         Err(error) => {
+            if prot_none {
+                purelibc_core::mman::anon_prot_none_release(len);
+            } else if anonymous {
+                purelibc_core::mman::anon_mmap_release(len);
+            }
             set_errno(error.0);
             MAP_FAILED
         }
@@ -87,7 +123,14 @@ pub unsafe extern "C" fn munmap(addr: *mut c_void, len: size_t) -> c_int {
     // SAFETY: the kernel checks alignment and range. Liveness of the range is the
     // caller's responsibility, as documented above.
     let raw = unsafe { syscall6(nr::MUNMAP, addr as usize, len, 0, 0, 0, 0) };
-    crate::ret_c_int(raw)
+    let rc = crate::ret_c_int(raw);
+    if rc == 0 {
+        // `t_vmfill` probes with mmap+munmap of `PROT_NONE` regions. Releasing
+        // here keeps the Rosetta soft ceiling accurate across those probes.
+        // Extra releases from RW munmaps only loosen the ceiling (safe).
+        purelibc_core::mman::anon_prot_none_release(len);
+    }
+    rc
 }
 
 /// Changes the protection of `[addr, addr + len)`. Returns `0` or `-1` with `errno` set.

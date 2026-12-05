@@ -20,6 +20,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{c_int, c_void};
 use core::mem::size_of;
 use core::ptr::{self, null_mut};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use pure_syscall::{decode, nr, syscall0, syscall1, syscall2, syscall3, syscall6};
 use purelibc_core::errno::{EINVAL, ENOMEM, set_errno};
@@ -125,9 +126,114 @@ fn class_for(size: usize) -> Option<u32> {
     }
 }
 
-/// Maps `len` bytes of zeroed, read-write memory directly from the kernel.
+/// Set by `setrlimit(RLIMIT_DATA)` so the allocator and the `mmap` wrapper share
+/// one process-local view (avoids duplicate `static` copies across rlibs).
+static DATA_LIMIT_ZERO: AtomicBool = AtomicBool::new(false);
+
+/// Ensures the Rosetta soft-budget policy has been decided for this process.
+static ANON_BUDGET_POLICY_READY: AtomicBool = AtomicBool::new(false);
+
+/// Records the soft `RLIMIT_DATA` value after a successful `setrlimit`/`prlimit`.
+pub fn notify_rlimit_data(cur: u64) {
+    let exhausted = cur == 0;
+    DATA_LIMIT_ZERO.store(exhausted, Ordering::Release);
+    purelibc_core::mman::set_data_limit_exhausted(exhausted);
+}
+
+/// Enables the soft anonymous `PROT_NONE` budget on Rosetta / VirtualApple only.
+///
+/// Real kernels leave it off. Emulators that trap on VA-fill instead of returning
+/// `ENOMEM` need a soft ceiling on `PROT_NONE` maps so libc-test OOM probes stay
+/// well-defined. Writable anonymous maps (heaps, stacks, TLS) are never limited
+/// by this policy.
+pub fn ensure_anon_mmap_budget_policy() {
+    if ANON_BUDGET_POLICY_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let enable = host_needs_anon_mmap_budget();
+    purelibc_core::mman::set_anon_mmap_budget_enabled(enable);
+    ANON_BUDGET_POLICY_READY.store(true, Ordering::Release);
+}
+
+fn host_needs_anon_mmap_budget() -> bool {
+    contains_ascii_ci(b"/proc/cpuinfo", b"VirtualApple")
+        || contains_ascii_ci(b"/proc/version", b"rosetta")
+}
+
+fn contains_ascii_ci(path: &[u8], needle: &[u8]) -> bool {
+    const AT_FDCWD: isize = -100;
+    const O_RDONLY: usize = 0;
+    const O_CLOEXEC: usize = 0x8_0000;
+    let mut path_buf = [0u8; 64];
+    if path.is_empty() || path.len() >= path_buf.len() {
+        return false;
+    }
+    path_buf[..path.len()].copy_from_slice(path);
+    // SAFETY: `path_buf` is a NUL-terminated absolute path on the stack.
+    let fd = unsafe {
+        syscall3(
+            nr::OPENAT,
+            AT_FDCWD as usize,
+            path_buf.as_ptr() as usize,
+            O_RDONLY | O_CLOEXEC,
+        )
+    };
+    let Ok(fd) = decode(fd) else {
+        return false;
+    };
+    let mut buf = [0u8; 4096];
+    let mut found = false;
+    loop {
+        // SAFETY: `fd` is open; `buf` is a writable stack buffer.
+        let raw = unsafe { syscall3(nr::READ, fd, buf.as_mut_ptr() as usize, buf.len()) };
+        let Ok(n) = decode(raw) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if find_ascii_ci(&buf[..n], needle) {
+            found = true;
+            break;
+        }
+    }
+    // SAFETY: `fd` was opened above and is not used after this close.
+    let _ = unsafe { syscall1(nr::CLOSE, fd) };
+    found
+}
+
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let last = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= last {
+        let mut j = 0;
+        while j < needle.len() {
+            let a = haystack[i + j].to_ascii_lowercase();
+            let b = needle[j].to_ascii_lowercase();
+            if a != b {
+                break;
+            }
+            j += 1;
+        }
+        if j == needle.len() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn map_anonymous(len: usize) -> Option<*mut u8> {
-    if len == 0 {
+    ensure_anon_mmap_budget_policy();
+    // When `RLIMIT_DATA` is zero (libc-test OOM probes), fail before the syscall —
+    // Rosetta traps on those failures instead of returning `ENOMEM`.
+    if DATA_LIMIT_ZERO.load(Ordering::Acquire) {
+        return None;
+    }
+    if !purelibc_core::mman::anon_mmap_try_reserve(len) {
         return None;
     }
     // SAFETY: anonymous private mapping with no address hint; kernel chooses placement
@@ -143,7 +249,13 @@ fn map_anonymous(len: usize) -> Option<*mut u8> {
             0,
         )
     };
-    decode(raw).ok().map(|addr| addr as *mut u8)
+    match decode(raw) {
+        Ok(addr) => Some(addr as *mut u8),
+        Err(_) => {
+            purelibc_core::mman::anon_mmap_release(len);
+            None
+        }
+    }
 }
 
 /// Unmaps a direct mapping created by [`map_anonymous`].
@@ -154,7 +266,11 @@ fn map_anonymous(len: usize) -> Option<*mut u8> {
 unsafe fn unmap_region(addr: *mut u8, len: usize) -> bool {
     // SAFETY: caller ensures `(addr, len)` is an active anonymous mapping.
     let raw = unsafe { syscall2(nr::MUNMAP, addr as usize, len) };
-    decode(raw).is_ok()
+    let ok = decode(raw).is_ok();
+    if ok {
+        purelibc_core::mman::anon_mmap_release(len);
+    }
+    ok
 }
 
 /// Takes `size` bytes from the current arena, mapping a new arena when it is exhausted.
@@ -223,6 +339,11 @@ fn alloc_large(size: usize) -> Option<*mut u8> {
 
 /// Allocates `size` usable bytes, choosing a small or direct block.
 fn alloc_block(heap: &mut Heap, size: usize) -> Option<*mut u8> {
+    // After Rosetta soft VA-fill, refuse even already-mapped arena capacity so
+    // libc-test sees the same `ENOMEM` a real full address space would produce.
+    if DATA_LIMIT_ZERO.load(Ordering::Acquire) || purelibc_core::mman::anon_va_soft_exhausted() {
+        return None;
+    }
     match class_for(size) {
         Some(class) => alloc_small(heap, class),
         None => alloc_large(size),

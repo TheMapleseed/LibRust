@@ -123,6 +123,9 @@ const fn align_up(val: usize, align: usize) -> usize {
 }
 
 unsafe fn mmap_anon(len: usize) -> *mut c_void {
+    if !purelibc_core::mman::anon_mmap_try_reserve(len) {
+        return null_mut();
+    }
     // SAFETY: anonymous private RW mapping does not reference a file descriptor.
     let raw = unsafe {
         syscall6(
@@ -136,6 +139,7 @@ unsafe fn mmap_anon(len: usize) -> *mut c_void {
         )
     };
     if (-4095..0).contains(&raw) {
+        purelibc_core::mman::anon_mmap_release(len);
         null_mut()
     } else {
         raw as *mut c_void
@@ -151,7 +155,10 @@ unsafe fn mmap_anon(len: usize) -> *mut c_void {
 pub unsafe fn free_thread_tls(base: *mut c_void, len: usize) {
     if !base.is_null() && len > 0 {
         // SAFETY: caller guarantees `base..base+len` is a dead thread's `mmap` TLS block.
-        let _ = unsafe { pure_syscall::syscall2(nr::MUNMAP, base as usize, len) };
+        let raw = unsafe { pure_syscall::syscall2(nr::MUNMAP, base as usize, len) };
+        if !(-4095..0).contains(&raw) {
+            purelibc_core::mman::anon_mmap_release(len);
+        }
     }
 }
 
@@ -280,14 +287,8 @@ fn alloc_thread_tls_inner(stack_guard: usize, is_main: bool) -> Option<ThreadTls
     #[cfg(target_arch = "aarch64")]
     {
         let _ = (stack_guard, is_main);
-        if memsz == 0 {
-            return Some(ThreadTls {
-                tp: 0,
-                mmap_base: null_mut(),
-                mmap_len: 0,
-                tls_data: 0,
-            });
-        }
+        // Always allocate a TCB so `tpidr_el0` is non-null and dynamic TLS (DTV at
+        // `*tp`) works even when the main executable has no `PT_TLS`.
         let alloc_align = raw_align.max(16);
         let gap = align_up(16, raw_align) + misalign;
         let needed = gap + memsz;
@@ -296,15 +297,15 @@ fn alloc_thread_tls_inner(stack_guard: usize, is_main: bool) -> Option<ThreadTls
         } else {
             0
         };
-        let mmap_len = align_up(needed + extra, PAGE_SIZE);
+        let mmap_len = align_up(needed.max(16) + extra, PAGE_SIZE);
         // SAFETY: anonymous private mapping request.
         let mmap_base = unsafe { mmap_anon(mmap_len) };
         if mmap_base.is_null() {
             return None;
         }
         let tp = align_up(mmap_base as usize, alloc_align);
-        let tls_data = tp + gap;
-        if filesz > 0 && image != 0 {
+        let tls_data = if memsz > 0 { tp + gap } else { 0 };
+        if memsz > 0 && filesz > 0 && image != 0 {
             // SAFETY: `image..image+filesz` is the ELF `.tdata` template; `tls_data..tls_data+filesz`
             // lies within `mmap_base..mmap_base+mmap_len`.
             unsafe {

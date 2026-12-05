@@ -22,8 +22,8 @@ typedef enum {
     P_PGID = 2
 } idtype_t;
 
-#define WIFCONTINUED(status) ((status) == 0xffff)
-#define WCOREDUMP(status) (((status) & 0x80) != 0)
+#define WIFCONTINUED(status) (((status) == 0xffff) ? 1 : 0)
+#define WCOREDUMP(status) ((((status) & 0x80) != 0) ? 1 : 0)
 
 pid_t wait(int *wstatus);
 pid_t waitpid(pid_t pid, int *wstatus, int options);
