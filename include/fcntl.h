@@ -8,6 +8,10 @@
 extern "C" {
 #endif
 
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+
 #define O_RDONLY 00
 #define O_WRONLY 01
 #define O_RDWR 02
@@ -21,8 +25,12 @@ extern "C" {
 #define O_NDELAY O_NONBLOCK
 #define O_DSYNC 010000
 #define O_SYNC 04010000
+#define O_RSYNC O_SYNC
+#define O_TTY_INIT 0
 #define O_CLOEXEC 02000000
 #define O_PATH 010000000
+#define O_EXEC O_PATH
+#define O_SEARCH O_PATH
 
 #if defined(__aarch64__)
 #define O_DIRECTORY 040000
@@ -35,6 +43,22 @@ extern "C" {
 #define O_DIRECT 040000
 #define O_TMPFILE 020200000
 #endif
+
+#define S_ISUID 04000
+#define S_ISGID 02000
+#define S_ISVTX 01000
+#define S_IRWXU 00700
+#define S_IRUSR 00400
+#define S_IWUSR 00200
+#define S_IXUSR 00100
+#define S_IRWXG 00070
+#define S_IRGRP 00040
+#define S_IWGRP 00020
+#define S_IXGRP 00010
+#define S_IRWXO 00007
+#define S_IROTH 00004
+#define S_IWOTH 00002
+#define S_IXOTH 00001
 
 #define AT_FDCWD (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100
@@ -60,6 +84,13 @@ extern "C" {
 #define F_WRLCK 1
 #define F_UNLCK 2
 
+#define POSIX_FADV_NORMAL 0
+#define POSIX_FADV_RANDOM 1
+#define POSIX_FADV_SEQUENTIAL 2
+#define POSIX_FADV_WILLNEED 3
+#define POSIX_FADV_DONTNEED 4
+#define POSIX_FADV_NOREUSE 5
+
 #define SPLICE_F_MOVE 1U
 #define SPLICE_F_NONBLOCK 2U
 #define SPLICE_F_MORE 4U
@@ -79,7 +110,9 @@ int openat(int dirfd, const char *pathname, int flags, ...);
 int openat64(int dirfd, const char *pathname, int flags, ...);
 int creat(const char *pathname, mode_t mode);
 int fcntl(int fd, int cmd, ...);
+int posix_fadvise(int fd, off_t offset, off_t len, int advice);
 int posix_fallocate(int fd, off_t offset, off_t len);
+int posix_fallocate64(int fd, off_t offset, off_t len);
 ssize_t splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out, size_t len, unsigned int flags);
 
 #ifdef __cplusplus

@@ -26,7 +26,9 @@ compile_error!(
      require their system C runtime, so a libc-free build is not possible there."
 );
 
+pub mod aio;
 pub mod arpa;
+pub mod complex;
 #[cfg(feature = "crt")]
 pub mod crt;
 pub mod ctype;
@@ -37,21 +39,29 @@ pub mod fcntl;
 pub mod fenv;
 pub(crate) mod ffi;
 pub mod fnmatch;
+pub mod ftw;
 pub mod glob;
 pub mod grp;
+pub mod iconv;
 pub mod link;
 pub mod locale;
 pub mod malloc;
 pub mod math;
+pub mod mntent;
+pub mod monetary;
+pub mod mqueue;
 pub mod net;
 pub mod netdb;
 pub mod netinet;
+pub mod nl_types;
 pub mod poll;
 pub mod pthread;
 pub mod pwd;
 pub mod regex;
+pub mod resolv;
 pub mod sched;
 pub mod search;
+pub mod semaphore;
 pub mod setjmp;
 pub mod signal;
 pub mod spawn;
@@ -60,12 +70,15 @@ pub mod stdlib;
 pub mod string;
 pub use purelibc_alloc::sync;
 pub mod sys;
+pub mod syslog;
 pub mod termios;
 pub mod time;
 pub mod types;
 pub mod unistd;
+pub mod utmpx;
 pub mod wchar;
 pub mod wctype;
+pub mod wordexp;
 
 use pure_syscall::decode;
 use types::{c_int, ssize_t};

@@ -90,12 +90,53 @@ pub fn mbrtowc_slice(state: &mut mbstate_t, bytes: &[u8]) -> MbDecode {
     MbDecode::Char(pos, val)
 }
 
-/// Encodes Unicode codepoint `wc` as UTF-8 into `out`, returning byte count.
+/// Encodes Unicode codepoint `wc` into `out`, returning byte count.
+/// When `utf8` is `false` (`"C"` locale), only `0..=0x7F` and byte-preserving
+/// surrogates `0xDF80..=0xDFFF` map to a single byte; all others return `None`.
 #[must_use]
-pub fn wcrtomb_slice(wc: u32, out: &mut [u8; 4]) -> Option<usize> {
+pub fn wcrtomb_slice_locale(wc: u32, utf8: bool, out: &mut [u8; 4]) -> Option<usize> {
+    if !utf8 {
+        if wc < 0x80 {
+            out[0] = wc as u8;
+            return Some(1);
+        }
+        if (0xdf80..=0xdfff).contains(&wc) {
+            out[0] = (wc - 0xdf00) as u8;
+            return Some(1);
+        }
+        return None;
+    }
     let ch = char::from_u32(wc)?;
     let s = ch.encode_utf8(out);
     Some(s.len())
+}
+
+/// Encodes Unicode codepoint `wc` as UTF-8 into `out`, returning byte count.
+#[must_use]
+pub fn wcrtomb_slice(wc: u32, out: &mut [u8; 4]) -> Option<usize> {
+    wcrtomb_slice_locale(wc, true, out)
+}
+
+/// Decodes up to `bytes.len()` bytes according to active locale (`utf8 = true` for UTF-8,
+/// `false` for POSIX `"C"` single-byte locale mapping `0x80..=0xFF` -> `0xDF80..=0xDFFF`).
+pub fn mbrtowc_slice_locale(state: &mut mbstate_t, bytes: &[u8], utf8: bool) -> MbDecode {
+    if !utf8 {
+        if bytes.is_empty() {
+            return MbDecode::Incomplete;
+        }
+        *state = mbstate_t::default();
+        let b = bytes[0];
+        if b == 0 {
+            return MbDecode::Nul;
+        }
+        let cp = if b < 0x80 {
+            u32::from(b)
+        } else {
+            0xdf00 | u32::from(b)
+        };
+        return MbDecode::Char(1, cp);
+    }
+    mbrtowc_slice(state, bytes)
 }
 
 /// Class constants returned by `wctype(3)`.
@@ -272,7 +313,11 @@ pub fn towupper_cp(wc: wint_t) -> wint_t {
 }
 
 /// Parses wide integer slice matching `wcstol` / `wcstoul` semantics.
+/// Returns `(value, is_invalid_base, overflow, consumed)`.
 pub fn parse_wide_int(src: &[wchar_t], base: c_int, signed: bool) -> (u64, bool, bool, size_t) {
+    if base != 0 && !(2..=36).contains(&base) {
+        return (0, true, false, 0);
+    }
     // Convert ASCII prefix up to 256 codepoints (or end of digits) and delegate to `strtol`.
     let mut i = 0usize;
     #[allow(
@@ -310,7 +355,7 @@ pub fn parse_wide_int(src: &[wchar_t], base: c_int, signed: bool) -> (u64, bool,
 /// Signed helper returning `(c_long, overflow, consumed)` for `wcstol`.
 #[must_use]
 pub fn wcstol_slice(src: &[wchar_t], base: c_int) -> (c_long, bool, size_t) {
-    let (val, _neg, ov, consumed) = parse_wide_int(src, base, true);
+    let (val, _bad_base, ov, consumed) = parse_wide_int(src, base, true);
     (val as i64 as c_long, ov, consumed)
 }
 
@@ -333,6 +378,108 @@ pub fn wcstoul_slice(src: &[wchar_t], base: c_int) -> (c_ulong, bool, size_t) {
 pub fn wcstoull_slice(src: &[wchar_t], base: c_int) -> (c_ulonglong, bool, size_t) {
     let (val, _neg, ov, consumed) = parse_wide_int(src, base, false);
     (val as c_ulonglong, ov, consumed)
+}
+
+/// Returns display column width of Unicode scalar `cp` (`wcwidth(3)` semantics):
+/// `0` for NUL and zero-width/combining marks, `-1` for non-printable controls,
+/// `2` for East Asian Wide / Fullwidth / emoji blocks, and `1` otherwise.
+#[must_use]
+pub const fn wcwidth_cp(cp: u32) -> c_int {
+    if cp == 0 {
+        return 0;
+    }
+    if cp < 0x20 || (cp >= 0x7f && cp < 0xa0) {
+        return -1;
+    }
+    // Common zero-width combining and format characters.
+    if (cp >= 0x0300 && cp <= 0x036f)
+        || (cp >= 0x0483 && cp <= 0x0489)
+        || (cp >= 0x0591 && cp <= 0x05bd)
+        || cp == 0x05bf
+        || (cp >= 0x05c1 && cp <= 0x05c2)
+        || (cp >= 0x05c4 && cp <= 0x05c5)
+        || cp == 0x05c7
+        || (cp >= 0x0610 && cp <= 0x061a)
+        || (cp >= 0x064b && cp <= 0x065f)
+        || cp == 0x0670
+        || (cp >= 0x06d6 && cp <= 0x06dc)
+        || (cp >= 0x06df && cp <= 0x06e4)
+        || (cp >= 0x06e7 && cp <= 0x06e8)
+        || (cp >= 0x06ea && cp <= 0x06ed)
+        || cp == 0x0711
+        || (cp >= 0x0730 && cp <= 0x074a)
+        || (cp >= 0x07a6 && cp <= 0x07b0)
+        || (cp >= 0x07eb && cp <= 0x07f3)
+        || (cp >= 0x0900 && cp <= 0x0902)
+        || cp == 0x093c
+        || (cp >= 0x0941 && cp <= 0x0948)
+        || cp == 0x094d
+        || (cp >= 0x0951 && cp <= 0x0957)
+        || (cp >= 0x0962 && cp <= 0x0963)
+        || cp == 0x200b
+        || cp == 0x200c
+        || cp == 0x200d
+        || (cp >= 0x202a && cp <= 0x202e)
+        || (cp >= 0x2060 && cp <= 0x2064)
+        || (cp >= 0x20d0 && cp <= 0x20ff)
+        || (cp >= 0xfe00 && cp <= 0xfe0f)
+        || (cp >= 0xfe20 && cp <= 0xfe2f)
+        || cp == 0xfeff
+        || (cp >= 0xe0100 && cp <= 0xe01ef)
+    {
+        return 0;
+    }
+    // East Asian Wide / Fullwidth / CJK / Hangul / Pictographs.
+    if (cp >= 0x1100 && cp <= 0x115f)
+        || cp == 0x231a
+        || cp == 0x231b
+        || (cp >= 0x2329 && cp <= 0x232a)
+        || (cp >= 0x23e9 && cp <= 0x23ec)
+        || cp == 0x23f0
+        || cp == 0x23f3
+        || (cp >= 0x25fd && cp <= 0x25fe)
+        || (cp >= 0x2614 && cp <= 0x2615)
+        || (cp >= 0x2648 && cp <= 0x2653)
+        || cp == 0x267f
+        || cp == 0x2693
+        || cp == 0x26a1
+        || (cp >= 0x26aa && cp <= 0x26ab)
+        || (cp >= 0x26bd && cp <= 0x26be)
+        || (cp >= 0x26c4 && cp <= 0x26c5)
+        || cp == 0x26ce
+        || cp == 0x26d4
+        || cp == 0x26ea
+        || (cp >= 0x26f2 && cp <= 0x26f3)
+        || cp == 0x26f5
+        || cp == 0x26fa
+        || cp == 0x26fd
+        || cp == 0x2705
+        || (cp >= 0x270a && cp <= 0x270b)
+        || cp == 0x2728
+        || cp == 0x274c
+        || cp == 0x274e
+        || (cp >= 0x2753 && cp <= 0x2755)
+        || cp == 0x2757
+        || (cp >= 0x2795 && cp <= 0x2797)
+        || cp == 0x27b0
+        || cp == 0x27bf
+        || (cp >= 0x2b1b && cp <= 0x2b1c)
+        || cp == 0x2b50
+        || cp == 0x2b55
+        || (cp >= 0x2e80 && cp <= 0xa4cf && cp != 0x303f)
+        || (cp >= 0xac00 && cp <= 0xd7a3)
+        || (cp >= 0xf900 && cp <= 0xfaff)
+        || (cp >= 0xfe10 && cp <= 0xfe19)
+        || (cp >= 0xfe30 && cp <= 0xfe6f)
+        || (cp >= 0xff01 && cp <= 0xff60)
+        || (cp >= 0xffe0 && cp <= 0xffe6)
+        || (cp >= 0x1f300 && cp <= 0x1f64f)
+        || (cp >= 0x1f900 && cp <= 0x1f9ff)
+        || (cp >= 0x20000 && cp <= 0x3fffd)
+    {
+        return 2;
+    }
+    1
 }
 
 #[cfg(test)]

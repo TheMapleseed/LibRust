@@ -33,6 +33,15 @@ extern "C" {
 #define MADV_WILLNEED 3
 #define MADV_DONTNEED 4
 
+#define MCL_CURRENT 1
+#define MCL_FUTURE 2
+
+#define POSIX_MADV_NORMAL 0
+#define POSIX_MADV_RANDOM 1
+#define POSIX_MADV_SEQUENTIAL 2
+#define POSIX_MADV_WILLNEED 3
+#define POSIX_MADV_DONTNEED 4
+
 #define MFD_CLOEXEC 0x0001U
 #define MFD_ALLOW_SEALING 0x0002U
 #define MFD_HUGETLB 0x0004U
@@ -44,6 +53,13 @@ int mprotect(void *addr, size_t len, int prot);
 void *mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...);
 int msync(void *addr, size_t len, int flags);
 int madvise(void *addr, size_t len, int advice);
+int posix_madvise(void *addr, size_t len, int advice);
+int mlock(const void *addr, size_t len);
+int munlock(const void *addr, size_t len);
+int mlockall(int flags);
+int munlockall(void);
+int shm_open(const char *name, int oflag, mode_t mode);
+int shm_unlink(const char *name);
 int memfd_create(const char *name, unsigned int flags);
 
 #ifdef __cplusplus

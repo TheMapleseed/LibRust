@@ -337,25 +337,23 @@ pub fn scanf_core(src: &mut dyn ScanSource, fmt: &[u8], out: &mut dyn ScanOut) -
                     len += 1;
                 }
                 let mut cur_base = if base == 0 { 10 } else { base };
+                let mut saw_digit = false;
                 if (base == 0 || base == 16) && len < max_w && src.peek() == Some(b'0') {
                     let z = src.next().unwrap();
                     buf[len] = z;
                     len += 1;
+                    saw_digit = true;
                     if len < max_w
                         && let Some(x) = src.peek()
                         && (x == b'x' || x == b'X')
                     {
                         let xch = src.next().unwrap();
-                        if len < max_w && src.peek().is_some_and(|d| d.is_ascii_hexdigit()) {
-                            buf[len] = xch;
-                            len += 1;
-                            cur_base = 16;
-                        } else {
-                            src.push_back(xch);
-                            if base == 0 {
-                                cur_base = 8;
-                            }
-                        }
+                        buf[len] = xch;
+                        len += 1;
+                        cur_base = 16;
+                        // `"0x"` requires at least one following hex digit within `max_w`;
+                        // per C99/C11 fscanf, `"0x"` itself stays consumed on matching failure.
+                        saw_digit = false;
                     } else if base == 0 {
                         cur_base = 8;
                     }
@@ -375,9 +373,13 @@ pub fn scanf_core(src: &mut dyn ScanSource, fmt: &[u8], out: &mut dyn ScanOut) -
                     }
                     buf[len] = src.next().unwrap();
                     len += 1;
+                    saw_digit = true;
+                }
+                if !saw_digit {
+                    return Some(assigned);
                 }
                 let parsed = parse_u64_slice(&buf[..len], base, signed);
-                if parsed.consumed == 0 {
+                if parsed.consumed != len {
                     return Some(assigned);
                 }
                 if !suppress {
@@ -393,54 +395,109 @@ pub fn scanf_core(src: &mut dyn ScanSource, fmt: &[u8], out: &mut dyn ScanOut) -
                 let max_w = width.unwrap_or(511).min(511);
                 let mut buf = [0u8; 512];
                 let mut len = 0usize;
-                while len < max_w {
-                    let Some(b) = src.peek() else {
-                        break;
-                    };
-                    if is_c_space(b) {
-                        break;
-                    }
-                    if matches!(
-                        b,
-                        b'0'..=b'9'
-                            | b'a'..=b'f'
-                            | b'A'..=b'F'
-                            | b'x'
-                            | b'X'
-                            | b'p'
-                            | b'P'
-                            | b'i'
-                            | b'I'
-                            | b'n'
-                            | b'N'
-                            | b't'
-                            | b'T'
-                            | b'y'
-                            | b'Y'
-                            | b'.'
-                            | b'+'
-                            | b'-'
-                            | b'('
-                            | b')'
-                            | b'_'
-                    ) {
+                if let Some(b) = src.peek()
+                    && (b == b'+' || b == b'-')
+                    && len < max_w
+                {
+                    buf[len] = src.next().unwrap();
+                    len += 1;
+                }
+                if let Some(b) = src.peek()
+                    && (b == b'i' || b == b'I' || b == b'n' || b == b'N')
+                {
+                    while len < max_w {
+                        let Some(c) = src.peek() else {
+                            break;
+                        };
+                        if !c.is_ascii_alphanumeric() && c != b'_' && c != b'(' && c != b')' {
+                            break;
+                        }
                         buf[len] = src.next().unwrap();
                         len += 1;
-                    } else {
+                    }
+                } else {
+                    let mut is_hex = false;
+                    let mut saw_mant_digit = false;
+                    let mut saw_dot = false;
+                    if len + 1 < max_w && src.peek() == Some(b'0') {
+                        buf[len] = src.next().unwrap();
+                        len += 1;
+                        saw_mant_digit = true;
+                        if len < max_w
+                            && let Some(x) = src.peek()
+                            && (x == b'x' || x == b'X')
+                        {
+                            buf[len] = src.next().unwrap();
+                            len += 1;
+                            is_hex = true;
+                            saw_mant_digit = false;
+                        }
+                    }
+                    while len < max_w {
+                        let Some(c) = src.peek() else {
+                            break;
+                        };
+                        if c == b'.' && !saw_dot {
+                            saw_dot = true;
+                            buf[len] = src.next().unwrap();
+                            len += 1;
+                            continue;
+                        }
+                        let is_dig = if is_hex {
+                            c.is_ascii_hexdigit()
+                        } else {
+                            c.is_ascii_digit()
+                        };
+                        if is_dig {
+                            saw_mant_digit = true;
+                            buf[len] = src.next().unwrap();
+                            len += 1;
+                            continue;
+                        }
                         break;
+                    }
+                    if !saw_mant_digit {
+                        return Some(assigned);
+                    }
+                    let exp_mark = if is_hex {
+                        |c: u8| c == b'p' || c == b'P'
+                    } else {
+                        |c: u8| c == b'e' || c == b'E'
+                    };
+                    if len < max_w && src.peek().is_some_and(exp_mark) {
+                        buf[len] = src.next().unwrap();
+                        len += 1;
+                        if len < max_w && matches!(src.peek(), Some(b'+' | b'-')) {
+                            buf[len] = src.next().unwrap();
+                            len += 1;
+                        }
+                        let mut saw_exp_digit = false;
+                        while len < max_w && src.peek().is_some_and(|c| c.is_ascii_digit()) {
+                            buf[len] = src.next().unwrap();
+                            len += 1;
+                            saw_exp_digit = true;
+                        }
+                        if !saw_exp_digit {
+                            return Some(assigned);
+                        }
+                    } else if is_hex {
+                        // C99 hex floats require a `p`/`P` exponent; Wait: C allows `0x1` in strtod/scanf?
+                        // Actually C99 §6.4.4.2 requires binary-exponent in hex-floating-constant,
+                        // whereas POSIX `strtod` accepts `0x1` without `p`. Both `parse_f64_slice` handle it!
                     }
                 }
                 let parsed = parse_f64_slice(&buf[..len]);
                 let used = parsed.consumed;
-                if used < len && used > 0 {
-                    let mut j = len;
-                    while j > used {
-                        j -= 1;
-                        src.push_back(buf[j]);
+                if used != len || used == 0 {
+                    if used > 0 && used < len {
+                        let mut j = len;
+                        while j > used {
+                            j -= 1;
+                            src.push_back(buf[j]);
+                        }
+                    } else {
+                        return Some(assigned);
                     }
-                }
-                if used == 0 {
-                    return Some(assigned);
                 }
                 if !suppress {
                     out.assign_float(len_mod, parsed.value);

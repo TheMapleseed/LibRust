@@ -36,6 +36,8 @@ pub type time_t = i64;
 pub type suseconds_t = c_long;
 /// Clock identifier (`clockid_t`).
 pub type clockid_t = c_int;
+/// Processor time ticks (`clock_t`).
+pub type clock_t = c_long;
 /// Count of 512-byte blocks (`blkcnt_t`).
 pub type blkcnt_t = i64;
 /// Resource limit value (`rlim_t`).
@@ -52,6 +54,22 @@ pub type uintptr_t = usize;
 pub type intmax_t = i64;
 /// Widest unsigned integer (`uintmax_t`).
 pub type uintmax_t = u64;
+/// General identifier (`id_t`), matching Linux `unsigned int`.
+pub type id_t = u32;
+/// SysV IPC key (`key_t`).
+pub type key_t = i32;
+/// Per-process POSIX timer handle (`timer_t`).
+pub type timer_t = *mut c_void;
+/// Filesystem block count (`fsblkcnt_t`).
+pub type fsblkcnt_t = u64;
+/// Filesystem file/inode count (`fsfilcnt_t`).
+pub type fsfilcnt_t = u64;
+/// Message queue count (`msgqnum_t`).
+pub type msgqnum_t = c_ulong;
+/// Message queue length (`msglen_t`).
+pub type msglen_t = c_ulong;
+/// Shared memory attach count (`shmatt_t`).
+pub type shmatt_t = c_ulong;
 
 /// Hard-link count (`nlink_t`): `unsigned long` on x86_64, `unsigned int` on aarch64.
 #[cfg(target_arch = "x86_64")]
@@ -176,6 +194,64 @@ pub struct siginfo_t {
     _pad0: c_int,
     /// Union payload (`_kill`, `_sigchld`, `_sigfault`, etc.).
     pub _fields: [u64; 14],
+}
+
+/// Signal notification value (`union sigval`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union sigval {
+    /// Integer payload.
+    pub sival_int: c_int,
+    /// Pointer payload.
+    pub sival_ptr: *mut c_void,
+}
+
+impl Default for sigval {
+    fn default() -> Self {
+        Self {
+            sival_ptr: core::ptr::null_mut(),
+        }
+    }
+}
+
+/// Thread-notification parameters inside `struct sigevent`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SigevThread {
+    /// Callback invoked on `SIGEV_THREAD` delivery.
+    pub _function: Option<unsafe extern "C" fn(sigval)>,
+    /// Optional thread attributes pointer.
+    pub _attribute: *mut crate::pthread::pthread_attr_t,
+}
+
+/// Union payload inside `struct sigevent`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union SigevUn {
+    /// Kernel padding to 64 bytes total.
+    pub _pad: [c_int; 12],
+    /// `SIGEV_THREAD` parameters.
+    pub _sigev_thread: SigevThread,
+}
+
+impl Default for SigevUn {
+    fn default() -> Self {
+        Self { _pad: [0; 12] }
+    }
+}
+
+/// Asynchronous event notification descriptor (`struct sigevent`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct sigevent {
+    /// User-supplied notification value.
+    pub sigev_value: sigval,
+    /// Signal number (for `SIGEV_SIGNAL`).
+    pub sigev_signo: c_int,
+    /// Notification method (`SIGEV_NONE`, `SIGEV_SIGNAL`, `SIGEV_THREAD`).
+    pub sigev_notify: c_int,
+    /// Notification-specific parameters.
+    pub _sigev_un: SigevUn,
 }
 
 /// Signal handler specification (`struct sigaction`).
@@ -472,6 +548,8 @@ const _: () = {
     assert!(size_of::<sigset_t>() == 128);
     assert!(size_of::<stack_t>() == 24);
     assert!(size_of::<siginfo_t>() == 128);
+    assert!(size_of::<sigval>() == 8);
+    assert!(size_of::<sigevent>() == 64);
     assert!(size_of::<sigaction>() == 152);
     assert!(offset_of!(sigaction, sa_mask) == 8);
     assert!(offset_of!(sigaction, sa_flags) == 136);

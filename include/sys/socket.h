@@ -51,8 +51,13 @@ typedef unsigned short sa_family_t;
 #define SO_LINGER 13
 #define SO_REUSEPORT 15
 #define SO_PEERCRED 17
+#define SO_RCVLOWAT 18
+#define SO_SNDLOWAT 19
 #define SO_RCVTIMEO 20
 #define SO_SNDTIMEO 21
+#define SO_ACCEPTCONN 30
+
+#define SOMAXCONN 4096
 
 #define MSG_OOB 0x0001
 #define MSG_PEEK 0x0002
@@ -97,15 +102,19 @@ struct ucred {
 struct msghdr {
     void *msg_name;
     socklen_t msg_namelen;
+    int __pad1;
     struct iovec *msg_iov;
-    size_t msg_iovlen;
+    int msg_iovlen;
+    int __pad2;
     void *msg_control;
-    size_t msg_controllen;
+    socklen_t msg_controllen;
+    int __pad3;
     int msg_flags;
 };
 
 struct cmsghdr {
-    size_t cmsg_len;
+    socklen_t cmsg_len;
+    int __pad1;
     int cmsg_level;
     int cmsg_type;
 };
@@ -120,12 +129,12 @@ struct cmsghdr {
          : (struct cmsghdr *)0)
 #define CMSG_NXTHDR(mhdr, cmsg) __purelibc_cmsg_nxthdr((mhdr), (cmsg))
 
-static __inline__ struct cmsghdr *__purelibc_cmsg_nxthdr(
+static inline struct cmsghdr *__purelibc_cmsg_nxthdr(
     const struct msghdr *__mhdr,
     const struct cmsghdr *__cmsg
 ) {
-    unsigned char *__base;
-    unsigned char *__end;
+    const unsigned char *__base;
+    const unsigned char *__end;
     unsigned char *__next;
     size_t __len;
     if (__cmsg == (const struct cmsghdr *)0) {
@@ -134,9 +143,9 @@ static __inline__ struct cmsghdr *__purelibc_cmsg_nxthdr(
     if ((size_t)__cmsg->cmsg_len < sizeof(struct cmsghdr)) {
         return (struct cmsghdr *)0;
     }
-    __base = (unsigned char *)__mhdr->msg_control;
-    __end = __base + __mhdr->msg_controllen;
-    __len = CMSG_ALIGN(__cmsg->cmsg_len);
+    __base = (const unsigned char *)__mhdr->msg_control;
+    __end = __base + (size_t)__mhdr->msg_controllen;
+    __len = CMSG_ALIGN((size_t)__cmsg->cmsg_len);
     __next = (unsigned char *)__cmsg + __len;
     if (__next + sizeof(struct cmsghdr) > __end) {
         return (struct cmsghdr *)0;
@@ -174,6 +183,7 @@ ssize_t recvfrom(
 );
 ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags);
 int shutdown(int sockfd, int how);
+int sockatmark(int sockfd);
 int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen);
 int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen);
 

@@ -92,10 +92,20 @@ pub const SO_LINGER: c_int = 13;
 pub const SO_REUSEPORT: c_int = 15;
 /// Peer credentials (`SO_PEERCRED`).
 pub const SO_PEERCRED: c_int = 17;
+/// Receive low-water mark (`SO_RCVLOWAT`).
+pub const SO_RCVLOWAT: c_int = 18;
+/// Send low-water mark (`SO_SNDLOWAT`).
+pub const SO_SNDLOWAT: c_int = 19;
 /// Receive timeout (`SO_RCVTIMEO`).
 pub const SO_RCVTIMEO: c_int = 20;
 /// Send timeout (`SO_SNDTIMEO`).
 pub const SO_SNDTIMEO: c_int = 21;
+/// Socket has had `listen()` called (`SO_ACCEPTCONN`).
+pub const SO_ACCEPTCONN: c_int = 30;
+/// Maximum `listen()` backlog queue length (`SOMAXCONN`).
+pub const SOMAXCONN: c_int = 4096;
+/// `ioctl` request: test whether socket is at out-of-band mark (`SIOCATMARK`).
+pub const SIOCATMARK: c_ulong = 0x8905;
 
 /// Process out-of-band data (`MSG_OOB`).
 pub const MSG_OOB: c_int = 0x0001;
@@ -152,12 +162,24 @@ pub const IP_ADD_MEMBERSHIP: c_int = 35;
 /// Leave IPv4 multicast group (`IP_DROP_MEMBERSHIP`).
 pub const IP_DROP_MEMBERSHIP: c_int = 36;
 
-/// Restrict IPv6 socket to IPv6 only (`IPV6_V6ONLY`).
-pub const IPV6_V6ONLY: c_int = 26;
+/// IPv6 unicast hop limit (`IPV6_UNICAST_HOPS`).
+pub const IPV6_UNICAST_HOPS: c_int = 16;
+/// IPv6 multicast interface (`IPV6_MULTICAST_IF`).
+pub const IPV6_MULTICAST_IF: c_int = 17;
+/// IPv6 multicast hop limit (`IPV6_MULTICAST_HOPS`).
+pub const IPV6_MULTICAST_HOPS: c_int = 18;
+/// IPv6 multicast loopback (`IPV6_MULTICAST_LOOP`).
+pub const IPV6_MULTICAST_LOOP: c_int = 19;
 /// Join IPv6 multicast group (`IPV6_ADD_MEMBERSHIP`).
 pub const IPV6_ADD_MEMBERSHIP: c_int = 20;
 /// Leave IPv6 multicast group (`IPV6_DROP_MEMBERSHIP`).
 pub const IPV6_DROP_MEMBERSHIP: c_int = 21;
+/// POSIX alias for `IPV6_ADD_MEMBERSHIP` (`IPV6_JOIN_GROUP`).
+pub const IPV6_JOIN_GROUP: c_int = IPV6_ADD_MEMBERSHIP;
+/// POSIX alias for `IPV6_DROP_MEMBERSHIP` (`IPV6_LEAVE_GROUP`).
+pub const IPV6_LEAVE_GROUP: c_int = IPV6_DROP_MEMBERSHIP;
+/// Restrict IPv6 socket to IPv6 only (`IPV6_V6ONLY`).
+pub const IPV6_V6ONLY: c_int = 26;
 
 /// Disable Nagle algorithm (`TCP_NODELAY`).
 pub const TCP_NODELAY: c_int = 1;
@@ -342,6 +364,32 @@ pub struct msghdr {
     pub msg_name: *mut c_void,
     /// Peer address length.
     pub msg_namelen: socklen_t,
+    /// LP64 padding before `msg_iov`.
+    pub __pad1: c_int,
+    /// Scatter/gather I/O vectors.
+    pub msg_iov: *mut crate::types::iovec,
+    /// Number of elements in `msg_iov`.
+    pub msg_iovlen: c_int,
+    /// LP64 padding after `msg_iovlen`.
+    pub __pad2: c_int,
+    /// Ancillary control data buffer.
+    pub msg_control: *mut c_void,
+    /// Ancillary buffer byte length.
+    pub msg_controllen: socklen_t,
+    /// LP64 padding after `msg_controllen`.
+    pub __pad3: c_int,
+    /// Received message flags.
+    pub msg_flags: c_int,
+}
+
+/// Linux kernel ABI message header (`struct user_msghdr`) for `sendmsg`/`recvmsg` syscalls.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KernelMsghdr {
+    /// Optional peer address.
+    pub msg_name: *mut c_void,
+    /// Peer address length.
+    pub msg_namelen: socklen_t,
     /// Scatter/gather I/O vectors.
     pub msg_iov: *mut crate::types::iovec,
     /// Number of elements in `msg_iov`.
@@ -359,7 +407,9 @@ pub struct msghdr {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct cmsghdr {
     /// Length of this ancillary object including header.
-    pub cmsg_len: size_t,
+    pub cmsg_len: socklen_t,
+    /// LP64 padding matching kernel `size_t` `cmsg_len`.
+    pub __pad1: c_int,
     /// Originating protocol (`SOL_SOCKET`, ...).
     pub cmsg_level: c_int,
     /// Protocol-specific message type (`SCM_RIGHTS`, ...).
@@ -395,6 +445,10 @@ pub const NI_NOFQDN: c_int = 0x04;
 pub const NI_NAMEREQD: c_int = 0x08;
 /// Look up datagram service (`NI_DGRAM`).
 pub const NI_DGRAM: c_int = 0x10;
+/// Return numeric IPv6 scope ID (`NI_NUMERICSCOPE`).
+pub const NI_NUMERICSCOPE: c_int = 0x20;
+/// Lowest unreserved privileged port boundary (`IPPORT_RESERVED`).
+pub const IPPORT_RESERVED: u16 = 1024;
 
 /// Maximum host buffer size for `getnameinfo` (`NI_MAXHOST`).
 pub const NI_MAXHOST: usize = 1025;
@@ -465,6 +519,72 @@ impl Default for addrinfo {
 
 /// Interface name buffer length (`IF_NAMESIZE` / `IFNAMSIZ`).
 pub const IF_NAMESIZE: usize = 16;
+
+/// Network interface index/name pair (`struct if_nameindex`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct if_nameindex {
+    /// Interface index (`1..`), or `0` for sentinel terminator.
+    pub if_index: c_uint,
+    /// Interface name C string, or null for sentinel terminator.
+    pub if_name: *mut c_char,
+}
+
+/// Host entry (`struct hostent`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct hostent {
+    /// Official name of host.
+    pub h_name: *mut c_char,
+    /// Null-terminated alias list.
+    pub h_aliases: *mut *mut c_char,
+    /// Host address type (`AF_INET`).
+    pub h_addrtype: c_int,
+    /// Length of address in bytes.
+    pub h_length: c_int,
+    /// Null-terminated list of network addresses.
+    pub h_addr_list: *mut *mut c_char,
+}
+
+/// Network database entry (`struct netent`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct netent {
+    /// Official name of network.
+    pub n_name: *mut c_char,
+    /// Null-terminated alias list.
+    pub n_aliases: *mut *mut c_char,
+    /// Network address type (`AF_INET`).
+    pub n_addrtype: c_int,
+    /// Network number in host byte order.
+    pub n_net: u32,
+}
+
+/// Protocol database entry (`struct protoent`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct protoent {
+    /// Official protocol name.
+    pub p_name: *mut c_char,
+    /// Null-terminated alias list.
+    pub p_aliases: *mut *mut c_char,
+    /// Protocol number.
+    pub p_proto: c_int,
+}
+
+/// Service database entry (`struct servent`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct servent {
+    /// Official service name.
+    pub s_name: *mut c_char,
+    /// Null-terminated alias list.
+    pub s_aliases: *mut *mut c_char,
+    /// Port number in network byte order.
+    pub s_port: c_int,
+    /// Protocol name (e.g. `"tcp"`, `"udp"`).
+    pub s_proto: *mut c_char,
+}
 
 /// Maps an `EAI_*` error code to a static human-readable message.
 #[must_use]
@@ -834,9 +954,27 @@ pub fn split_ipv6_scope(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
     }
 }
 
-/// Formats `bytes` in RFC 5952 canonical compressed lowercase IPv6 notation.
+/// Formats `bytes` in RFC 5952 canonical compressed lowercase IPv6 notation
+/// (including `::ffff:a.b.c.d` IPv4-mapped notation per POSIX `inet_ntop`).
 #[must_use]
 pub fn format_ipv6(bytes: &[u8; 16], out: &mut [u8]) -> Option<usize> {
+    // Check IPv4-mapped IPv6 address `::ffff:a.b.c.d` or deprecated IPv4-compatible `::a.b.c.d` (> ::1).
+    let is_v4_mapped = bytes[..10] == [0u8; 10] && bytes[10] == 0xff && bytes[11] == 0xff;
+    let is_v4_compat = bytes[..12] == [0u8; 12]
+        && (bytes[12] != 0 || bytes[13] != 0 || bytes[14] != 0 || bytes[15] > 1);
+    if is_v4_mapped || is_v4_compat {
+        let prefix: &[u8] = if is_v4_mapped { b"::ffff:" } else { b"::" };
+        if out.len() <= prefix.len() {
+            return None;
+        }
+        out[..prefix.len()].copy_from_slice(prefix);
+        let v4_len = format_ipv4(
+            [bytes[12], bytes[13], bytes[14], bytes[15]],
+            &mut out[prefix.len()..],
+        )?;
+        return Some(prefix.len() + v4_len);
+    }
+
     let mut groups = [0u16; 8];
     for i in 0..8 {
         groups[i] = u16::from_be_bytes([bytes[i * 2], bytes[i * 2 + 1]]);

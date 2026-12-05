@@ -70,9 +70,23 @@ impl LongDouble {
 
 /// Packs `(neg, sig, exp2, sticky)` into an exact `LongDouble` rounded to `MANT_BITS`
 /// using round-to-nearest-ties-to-even, returning `(value, range_error)`.
-pub fn pack_ldbl(neg: bool, mut sig: u128, mut exp2: i32, mut sticky: bool) -> (LongDouble, bool) {
+pub fn pack_ldbl(neg: bool, sig: u128, exp2: i32, sticky: bool) -> (LongDouble, bool) {
+    let (v, range_err, _inexact) =
+        pack_ldbl_mode(neg, sig, exp2, sticky, crate::math::RoundMode::ToNearest);
+    (v, range_err)
+}
+
+/// Packs `(neg, sig, exp2, sticky)` into `LongDouble` using the specified rounding mode,
+/// returning `(value, range_error, inexact)`.
+pub fn pack_ldbl_mode(
+    neg: bool,
+    mut sig: u128,
+    mut exp2: i32,
+    mut sticky: bool,
+    mode: crate::math::RoundMode,
+) -> (LongDouble, bool, bool) {
     if sig == 0 {
-        return (LongDouble::zero(neg), false);
+        return (LongDouble::zero(neg), false, false);
     }
 
     let lz = sig.leading_zeros() as i32;
@@ -94,7 +108,21 @@ pub fn pack_ldbl(neg: bool, mut sig: u128, mut exp2: i32, mut sticky: bool) -> (
     if unbiased < min_exp {
         let extra = min_exp - unbiased;
         if extra > MANT_BITS as i32 {
-            return (LongDouble::zero(neg), true);
+            let away = (mode == crate::math::RoundMode::Downward && neg)
+                || (mode == crate::math::RoundMode::Upward && !neg);
+            let out = if away {
+                LongDouble {
+                    neg,
+                    is_zero: false,
+                    is_inf: false,
+                    is_nan: false,
+                    sig: 1,
+                    exp2: min_exp - (MANT_BITS as i32 - 1),
+                }
+            } else {
+                LongDouble::zero(neg)
+            };
+            return (out, true, true);
         }
         shift += extra;
         unbiased = min_exp - 1;
@@ -103,13 +131,21 @@ pub fn pack_ldbl(neg: bool, mut sig: u128, mut exp2: i32, mut sticky: bool) -> (
     let round_pos = (shift - 1) as u32;
     let round_mask = 1u128 << round_pos;
     let sticky_mask = round_mask - 1;
-    if (sig & sticky_mask) != 0 {
+    let dropped_low = (sig & sticky_mask) != 0;
+    let round = (sig & round_mask) != 0;
+    if dropped_low {
         sticky = true;
     }
-    let round = (sig & round_mask) != 0;
+    let inexact = sticky || round;
     let mut mant = sig >> (shift as u32);
 
-    if round && (sticky || (mant & 1) != 0) {
+    let round_up = match mode {
+        crate::math::RoundMode::ToNearest => round && (sticky || (mant & 1) != 0),
+        crate::math::RoundMode::TowardZero => false,
+        crate::math::RoundMode::Downward => neg && inexact,
+        crate::math::RoundMode::Upward => !neg && inexact,
+    };
+    if round_up {
         mant += 1;
         if unbiased == min_exp - 1 && mant == (1u128 << (MANT_BITS - 1)) {
             unbiased = min_exp;
@@ -120,10 +156,30 @@ pub fn pack_ldbl(neg: bool, mut sig: u128, mut exp2: i32, mut sticky: bool) -> (
     }
 
     if unbiased > 16383 {
-        return (LongDouble::infinity(neg), true);
+        let trunc_max = (mode == crate::math::RoundMode::TowardZero)
+            || (mode == crate::math::RoundMode::Downward && !neg)
+            || (mode == crate::math::RoundMode::Upward && neg);
+        let val = if trunc_max {
+            let max_sig = if MANT_BITS == 64 {
+                u128::from(u64::MAX)
+            } else {
+                (1u128 << 113) - 1
+            };
+            LongDouble {
+                neg,
+                is_zero: false,
+                is_inf: false,
+                is_nan: false,
+                sig: max_sig,
+                exp2: 16383 - (MANT_BITS as i32 - 1),
+            }
+        } else {
+            LongDouble::infinity(neg)
+        };
+        return (val, true, true);
     }
     if mant == 0 {
-        return (LongDouble::zero(neg), true);
+        return (LongDouble::zero(neg), true, inexact);
     }
 
     let final_exp2 = if unbiased == min_exp - 1 {
@@ -131,7 +187,7 @@ pub fn pack_ldbl(neg: bool, mut sig: u128, mut exp2: i32, mut sticky: bool) -> (
     } else {
         unbiased - (MANT_BITS as i32 - 1)
     };
-    let range_err = unbiased == min_exp - 1 && mant == 0;
+    let range_err = unbiased == min_exp - 1 && inexact;
     (
         LongDouble {
             neg,
@@ -142,6 +198,7 @@ pub fn pack_ldbl(neg: bool, mut sig: u128, mut exp2: i32, mut sticky: bool) -> (
             exp2: final_exp2,
         },
         range_err,
+        inexact,
     )
 }
 
@@ -300,6 +357,236 @@ pub fn dec_to_ldbl(digits: &[u8], p10: i32, neg: bool) -> (LongDouble, bool) {
         sticky = true;
     }
     pack_ldbl(neg, sig, e2, sticky)
+}
+
+/// Packs `(neg, sig, exp2, sticky)` into an exact IEEE binary32 `f32` using
+/// round-to-nearest-ties-to-even, returning `(value, range_error)`.
+pub fn pack_f32(neg: bool, mut sig: u64, mut exp2: i32, mut sticky: bool) -> (f32, bool) {
+    let sign_bit = u32::from(neg) << 31;
+    if sig == 0 {
+        return (f32::from_bits(sign_bit), false);
+    }
+
+    let lz = sig.leading_zeros() as i32;
+    if lz == 0 {
+        if (sig & 1) != 0 {
+            sticky = true;
+        }
+        sig >>= 1;
+        exp2 += 1;
+    } else if lz > 1 {
+        sig <<= (lz - 1) as u32;
+        exp2 -= lz - 1;
+    }
+
+    // `sig` now has MSB at bit 62 (`shift` = 39 to get 24-bit mantissa).
+    let mut unbiased = exp2 + 62;
+    let mut shift = 39i32;
+
+    if unbiased < -126 {
+        let extra = -126 - unbiased;
+        if extra > 25 {
+            return (f32::from_bits(sign_bit), true);
+        }
+        shift += extra;
+        unbiased = -127;
+    }
+
+    let round_pos = (shift - 1) as u32;
+    let round_mask = 1u64 << round_pos;
+    let sticky_mask = round_mask - 1;
+    if (sig & sticky_mask) != 0 {
+        sticky = true;
+    }
+    let round = (sig & round_mask) != 0;
+    let mut mant = (sig >> (shift as u32)) as u32;
+
+    if round && (sticky || (mant & 1) != 0) {
+        mant += 1;
+        if unbiased == -127 && mant == (1u32 << 23) {
+            unbiased = -126;
+        } else if mant == (1u32 << 24) {
+            mant >>= 1;
+            unbiased += 1;
+        }
+    }
+
+    if unbiased > 127 {
+        return (f32::from_bits(sign_bit | (0xffu32 << 23)), true);
+    }
+    if unbiased == -127 {
+        let underflow = mant == 0;
+        return (f32::from_bits(sign_bit | mant), underflow);
+    }
+
+    let biased = (unbiased + 127) as u32;
+    let bits = sign_bit | (biased << 23) | (mant & ((1u32 << 23) - 1));
+    (f32::from_bits(bits), false)
+}
+
+/// Converts significant decimal digits `digits[..]` (`digits[0] != b'0'`) where
+/// the least-significant digit is at `10^p10` directly into IEEE binary32 `f32`
+/// without intermediate `f64` double-rounding.
+pub fn dec_to_f32(digits: &[u8], p10: i32, neg: bool) -> (f32, bool) {
+    if digits.is_empty() {
+        return (if neg { -0.0 } else { 0.0 }, false);
+    }
+    let ndig = digits.len() as i32;
+    let hi10 = p10.saturating_add(ndig).saturating_sub(1);
+    if hi10 > 45 {
+        return (
+            if neg {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            },
+            true,
+        );
+    }
+    if hi10 < -52 {
+        return (if neg { -0.0 } else { 0.0 }, true);
+    }
+
+    const BASE: u64 = 1_000_000_000;
+    const POW10: [u32; 9] = [
+        1,
+        10,
+        100,
+        1_000,
+        10_000,
+        100_000,
+        1_000_000,
+        10_000_000,
+        100_000_000,
+    ];
+    const R: usize = 16;
+    let mut x = [0u32; 40];
+    let mut a = x.len();
+    let mut z = 0usize;
+
+    for (idx, &dch) in digits.iter().enumerate() {
+        let d = u32::from(dch - b'0');
+        if d == 0 {
+            continue;
+        }
+        let pos = p10 + (ndig - 1 - idx as i32);
+        let limb = ((R as i32) - pos.div_euclid(9)) as usize;
+        let p = POW10[pos.rem_euclid(9) as usize];
+        x[limb] += d * p;
+        if limb < a {
+            a = limb;
+        }
+        if limb + 1 > z {
+            z = limb + 1;
+        }
+    }
+    if a >= z {
+        return (if neg { -0.0 } else { 0.0 }, false);
+    }
+
+    let read_int_u64 = |buf: &[u32; 40], lo: usize| -> Option<u64> {
+        if lo > R {
+            return Some(0);
+        }
+        if R - lo >= 3 {
+            return None;
+        }
+        let mut acc: u64 = 0;
+        for &limb in &buf[lo..=R] {
+            acc = acc.checked_mul(BASE)?;
+            acc = acc.checked_add(u64::from(limb))?;
+        }
+        Some(acc)
+    };
+
+    // Keep 26+ bits above radix (`limit_lo = 2^25`, `limit_hi = 2^26`, matching `pack_f32`!).
+    const F32_BITS: u32 = 24;
+    let limit_hi = 1u64 << (F32_BITS + 2);
+    let limit_lo = 1u64 << (F32_BITS + 1);
+    let fast_div_thresh = 1u64 << (F32_BITS + 11);
+
+    let mut e2: i32 = 0;
+    let mut sticky = false;
+
+    loop {
+        let too_big = match read_int_u64(&x, a) {
+            None => true,
+            Some(v) => v >= limit_hi,
+        };
+        if !too_big {
+            break;
+        }
+        let sh: u32 = match read_int_u64(&x, a) {
+            None => 9,
+            Some(v) if v >= fast_div_thresh => 9,
+            Some(_) => 1,
+        };
+        let div = 1u64 << sh;
+        let mut rem: u64 = 0;
+        for limb in &mut x[a..z] {
+            let v = rem * BASE + u64::from(*limb);
+            *limb = (v / div) as u32;
+            rem = v % div;
+        }
+        if rem != 0 {
+            if z <= R + 3 {
+                x[z] = (rem * (BASE >> sh)) as u32;
+                z += 1;
+            } else {
+                sticky = true;
+            }
+        }
+        while a < z && a <= R && x[a] == 0 {
+            a += 1;
+        }
+        while z > R + 3 {
+            if x[z - 1] != 0 {
+                sticky = true;
+            }
+            z -= 1;
+        }
+        while z > a + 1 && x[z - 1] == 0 {
+            z -= 1;
+        }
+        e2 += sh as i32;
+    }
+
+    loop {
+        let int_val = read_int_u64(&x, a).unwrap_or(u64::MAX);
+        if int_val >= limit_lo {
+            break;
+        }
+        let sh: u32 = if a > R || int_val < (1u64 << 2) {
+            24
+        } else {
+            1
+        };
+        let mut carry: u64 = 0;
+        let mut i = z;
+        while i > a {
+            i -= 1;
+            let v = (u64::from(x[i]) << sh) + carry;
+            x[i] = (v % BASE) as u32;
+            carry = v / BASE;
+        }
+        if carry > 0 {
+            a -= 1;
+            x[a] = carry as u32;
+        }
+        while z > a + 1 && x[z - 1] == 0 {
+            z -= 1;
+        }
+        e2 -= sh as i32;
+        if e2 < -200 {
+            return (if neg { -0.0 } else { 0.0 }, true);
+        }
+    }
+
+    let sig = read_int_u64(&x, a).unwrap_or(0);
+    if z > R + 1 && x[R + 1..z].iter().any(|&v| v != 0) {
+        sticky = true;
+    }
+    pack_f32(neg, sig, e2, sticky)
 }
 
 /// Decodes an IEEE binary128 `long double` from its raw 128-bit representation.

@@ -181,6 +181,24 @@ mod arch {
         }
         0
     }
+
+    pub(super) fn hw_sqrt(x: f64) -> f64 {
+        let out: f64;
+        // SAFETY: scalar `sqrtsd` reads only `x` in an XMM register.
+        unsafe {
+            asm!("sqrtsd {0}, {1}", out(xmm_reg) out, in(xmm_reg) x, options(nomem, nostack))
+        };
+        out
+    }
+
+    pub(super) fn hw_sqrtf(x: f32) -> f32 {
+        let out: f32;
+        // SAFETY: scalar `sqrtss` reads only `x` in an XMM register.
+        unsafe {
+            asm!("sqrtss {0}, {1}", out(xmm_reg) out, in(xmm_reg) x, options(nomem, nostack))
+        };
+        out
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -313,12 +331,38 @@ mod arch {
         }
         0
     }
+
+    pub(super) fn hw_sqrt(x: f64) -> f64 {
+        let out: f64;
+        // SAFETY: scalar `fsqrt` operates solely on FP/SIMD scalar register.
+        unsafe { asm!("fsqrt {0:d}, {1:d}", out(vreg) out, in(vreg) x, options(nomem, nostack)) };
+        out
+    }
+
+    pub(super) fn hw_sqrtf(x: f32) -> f32 {
+        let out: f32;
+        // SAFETY: scalar `fsqrt` operates solely on FP/SIMD scalar register.
+        unsafe { asm!("fsqrt {0:s}, {1:s}", out(vreg) out, in(vreg) x, options(nomem, nostack)) };
+        out
+    }
 }
 
 pub use arch::{
     FE_ALL_EXCEPT, FE_DIVBYZERO, FE_DOWNWARD, FE_INEXACT, FE_INVALID, FE_OVERFLOW, FE_TONEAREST,
     FE_TOWARDZERO, FE_UNDERFLOW, FE_UPWARD, fenv_t, fexcept_t,
 };
+
+/// Evaluates IEEE-754 hardware square root (`sqrt`).
+#[inline]
+pub fn sqrt_f64(x: f64) -> f64 {
+    arch::hw_sqrt(x)
+}
+
+/// Evaluates IEEE-754 hardware single-precision square root (`sqrtf`).
+#[inline]
+pub fn sqrt_f32(x: f32) -> f32 {
+    arch::hw_sqrtf(x)
+}
 
 /// Returns the current IEEE rounding direction (`fegetround`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]

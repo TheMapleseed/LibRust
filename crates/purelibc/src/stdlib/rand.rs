@@ -5,11 +5,12 @@ use core::ffi::{c_char, c_int, c_long, c_uint, c_ushort};
 
 pub use purelibc_core::rand::RAND_MAX;
 use purelibc_core::rand::{
-    RandomMeta, new_default_random_buf, rand_r_step, rand64_step, seed48_from_long, step48,
-    step48_words, to_drand48, to_lrand48, to_mrand48,
+    RandomMeta, new_default_random_buf, rand_r_step, rand64_step, seed48_from_long, step48_custom,
+    step48_words_custom, to_drand48, to_lrand48, to_mrand48,
 };
 
 use crate::errno::{EINVAL, set_errno};
+use crate::ffi::SyncCell;
 use crate::sync::SpinLock;
 use crate::types::size_t;
 
@@ -171,26 +172,97 @@ pub unsafe extern "C" fn setstate(state: *mut c_char) -> *mut c_char {
     old
 }
 
-static SEED48: SpinLock<u64> = SpinLock::new(0);
+struct Lcg48State {
+    x: u64,
+    mul: u64,
+    add: u16,
+}
+
+impl Lcg48State {
+    const fn new() -> Self {
+        Self {
+            x: 0,
+            mul: 0x5_DEEC_E66D,
+            add: 0xB,
+        }
+    }
+
+    fn step(&mut self) -> u64 {
+        step48_custom(&mut self.x, self.mul, self.add)
+    }
+}
+
+static SEED48: SpinLock<Lcg48State> = SpinLock::new(Lcg48State::new());
+static SEED48_PREV: SyncCell<[c_ushort; 3]> = SyncCell::new([0; 3]);
 
 #[inline]
 unsafe fn step48_buf(xsubi: *mut c_ushort) -> u64 {
+    let (mul, add) = {
+        let s = SEED48.lock();
+        (s.mul, s.add)
+    };
     // SAFETY: `xsubi` points to 3 `c_ushort` words per POSIX contract.
-    step48_words(unsafe { &mut *xsubi.cast::<[c_ushort; 3]>() })
+    step48_words_custom(unsafe { &mut *xsubi.cast::<[c_ushort; 3]>() }, mul, add)
 }
 
 /// Seeds the global 48-bit LCG from `seedval` (`srand48(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn srand48(seedval: c_long) {
     let mut s = SEED48.lock();
-    *s = seed48_from_long(seedval);
+    s.x = seed48_from_long(seedval);
+    s.mul = 0x5_DEEC_E66D;
+    s.add = 0xB;
+}
+
+/// Seeds the global 48-bit LCG with 48-bit `seed16v`, returning previous seed (`seed48(3)`).
+///
+/// # Safety
+///
+/// `seed16v` must point to 3 readable `unsigned short` words.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn seed48(seed16v: *mut c_ushort) -> *mut c_ushort {
+    let mut s = SEED48.lock();
+    let prev = s.x;
+    let prev_words = [
+        prev as c_ushort,
+        (prev >> 16) as c_ushort,
+        (prev >> 32) as c_ushort,
+    ];
+    // SAFETY: `SEED48_PREV` is a static 3-word buffer per POSIX `seed48` specification.
+    unsafe { *SEED48_PREV.as_ptr() = prev_words };
+    if !seed16v.is_null() {
+        // SAFETY: `seed16v` points to 3 readable `c_ushort` words per caller contract.
+        let words = unsafe { *seed16v.cast::<[c_ushort; 3]>() };
+        s.x = u64::from(words[0]) | (u64::from(words[1]) << 16) | (u64::from(words[2]) << 32);
+    }
+    s.mul = 0x5_DEEC_E66D;
+    s.add = 0xB;
+    SEED48_PREV.as_ptr().cast()
+}
+
+/// Configures full 48-bit LCG state, multiplier, and addend (`lcong48(3)`).
+///
+/// # Safety
+///
+/// `param` must point to 7 readable `unsigned short` words.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn lcong48(param: *mut c_ushort) {
+    if param.is_null() {
+        return;
+    }
+    // SAFETY: `param` points to 7 readable `c_ushort` words per caller contract.
+    let p = unsafe { *param.cast::<[c_ushort; 7]>() };
+    let mut s = SEED48.lock();
+    s.x = u64::from(p[0]) | (u64::from(p[1]) << 16) | (u64::from(p[2]) << 32);
+    s.mul = u64::from(p[3]) | (u64::from(p[4]) << 16) | (u64::from(p[5]) << 32);
+    s.add = p[6];
 }
 
 /// Returns a non-negative 31-bit integer from the global 48-bit LCG (`lrand48(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn lrand48() -> c_long {
     let mut s = SEED48.lock();
-    to_lrand48(step48(&mut s))
+    to_lrand48(s.step())
 }
 
 /// Returns a non-negative 31-bit integer using caller-provided `xsubi` (`nrand48(3)`).
@@ -208,7 +280,7 @@ pub unsafe extern "C" fn nrand48(xsubi: *mut c_ushort) -> c_long {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn mrand48() -> c_long {
     let mut s = SEED48.lock();
-    to_mrand48(step48(&mut s))
+    to_mrand48(s.step())
 }
 
 /// Returns a signed 32-bit integer using caller-provided `xsubi` (`jrand48(3)`).
@@ -226,7 +298,7 @@ pub unsafe extern "C" fn jrand48(xsubi: *mut c_ushort) -> c_long {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn drand48() -> f64 {
     let mut s = SEED48.lock();
-    to_drand48(step48(&mut s))
+    to_drand48(s.step())
 }
 
 /// Returns a `double` in `[0.0, 1.0)` using caller-provided `xsubi` (`erand48(3)`).

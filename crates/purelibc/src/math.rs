@@ -1,20 +1,23 @@
 //! Pure-Rust IEEE-754 math library (`<math.h>`), delegating safe core math to
-//! [`purelibc_core::math`] and `long double` ABI shims to [`purelibc_arch::ldbl`].
+//! [`purelibc_core::math`], hardware square root to [`purelibc_arch::fenv`], and
+//! `long double` ABI shims to [`purelibc_arch::ldbl`].
 
 use core::ffi::{c_char, c_double, c_float, c_int, c_long, c_longlong};
 
-use purelibc_core::math::{self as core_math, RoundMode};
-
+pub use purelibc_arch::ldbl::signgam;
 #[cfg(target_arch = "aarch64")]
-pub use purelibc_arch::ldbl::{copysignl, fabsl, scalbnl};
+pub use purelibc_arch::ldbl::{
+    acosl, asinhl, asinl, atan2l, atanhl, atanl, cbrtl, ceill, copysignl, coshl, cosl, erfcl, erfl,
+    exp2l, exp10l, expl, expm1l, fabsl, fdiml, floorl, fmal, fmaxl, fminl, fmodl, frexpl, hypotl,
+    ilogbl, ldexpl, lgammal, lgammal_r, llrintl, llroundl, log1pl, log2l, log10l, logbl, logl,
+    lrintl, lroundl, modfl, nanl, nearbyintl, nextafterl, nexttoward, nexttowardf, nexttowardl,
+    pow10l, powl, remainderl, remquol, rintl, roundl, scalblnl, scalbnl, sincosl, sinhl, sinl,
+    sqrtl, tanhl, tanl, tgammal, truncl,
+};
+use purelibc_core::math::{self as core_math, RoundMode};
 
 use crate::fenv::{FE_DOWNWARD, FE_TOWARDZERO, FE_UPWARD, fegetround};
 use crate::ffi::{cstr, write_out};
-
-/// Legacy global sign of `lgamma(x)` (`signgam`).
-#[allow(non_upper_case_globals)]
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub static mut signgam: c_int = 0;
 
 #[inline]
 fn active_round_mode() -> RoundMode {
@@ -24,6 +27,38 @@ fn active_round_mode() -> RoundMode {
         FE_TOWARDZERO => RoundMode::TowardZero,
         _ => RoundMode::ToNearest,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn nudge_f32_subnormal(v: f64, factor: f64) -> c_float {
+    (core::hint::black_box(v) * core::hint::black_box(factor)) as c_float
+}
+
+#[inline]
+fn narrow_f32_below(v: f64) -> c_float {
+    const BELOW_ONE: f64 = f64::from_bits(0x3fef_ffff_ffff_ffff);
+    if v != 0.0 && core_math::f64_abs(v) < f64::from(f32::MIN_POSITIVE) {
+        let f = v as c_float;
+        if v == f64::from(f) {
+            return nudge_f32_subnormal(v, BELOW_ONE);
+        }
+        return f;
+    }
+    v as c_float
+}
+
+#[inline]
+fn narrow_f32_above(v: f64) -> c_float {
+    const ABOVE_ONE: f64 = f64::from_bits(0x3ff0_0000_0000_0001);
+    if v != 0.0 && core_math::f64_abs(v) < f64::from(f32::MIN_POSITIVE) {
+        let f = v as c_float;
+        if v == f64::from(f) {
+            return nudge_f32_subnormal(v, ABOVE_ONE);
+        }
+        return f;
+    }
+    v as c_float
 }
 
 /// Absolute value (`fabs`).
@@ -53,13 +88,13 @@ pub extern "C" fn copysignf(x: c_float, y: c_float) -> c_float {
 /// Square root (`sqrt`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sqrt(x: c_double) -> c_double {
-    core_math::f64_sqrt(x)
+    purelibc_arch::fenv::sqrt_f64(x)
 }
 
 /// Single-precision square root (`sqrtf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sqrtf(x: c_float) -> c_float {
-    core_math::f32_sqrt(x)
+    purelibc_arch::fenv::sqrt_f32(x)
 }
 
 /// Cube root (`cbrt`).
@@ -149,13 +184,21 @@ pub extern "C" fn roundevenf(x: c_float) -> c_float {
 /// Round according to active rounding direction (`rint`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn rint(x: c_double) -> c_double {
-    core_math::f64_rint_mode(x, active_round_mode())
+    let r = core_math::f64_rint_mode(x, active_round_mode());
+    if x.is_finite() && r != x {
+        core_math::raise_inexact_f64();
+    }
+    r
 }
 
 /// Single-precision `rintf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn rintf(x: c_float) -> c_float {
-    core_math::f32_rint_mode(x, active_round_mode())
+    let r = core_math::f32_rint_mode(x, active_round_mode());
+    if x.is_finite() && r != x {
+        core_math::raise_inexact_f32();
+    }
+    r
 }
 
 /// Round according to active rounding direction without raising `FE_INEXACT` (`nearbyint`).
@@ -173,51 +216,49 @@ pub extern "C" fn nearbyintf(x: c_float) -> c_float {
 /// Round to `long` using active rounding mode (`lrint`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn lrint(x: c_double) -> c_long {
-    core_math::f64_to_i64_saturating(core_math::f64_rint_mode(x, active_round_mode())) as c_long
+    core_math::f64_rint_to_i64(x, active_round_mode()) as c_long
 }
 
 /// Single-precision `lrintf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn lrintf(x: c_float) -> c_long {
-    core_math::f64_to_i64_saturating(f64::from(core_math::f32_rint_mode(x, active_round_mode())))
-        as c_long
+    core_math::f32_rint_to_i64(x, active_round_mode()) as c_long
 }
 
 /// Round to `long long` using active rounding mode (`llrint`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn llrint(x: c_double) -> c_longlong {
-    core_math::f64_to_i64_saturating(core_math::f64_rint_mode(x, active_round_mode())) as c_longlong
+    core_math::f64_rint_to_i64(x, active_round_mode()) as c_longlong
 }
 
 /// Single-precision `llrintf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn llrintf(x: c_float) -> c_longlong {
-    core_math::f64_to_i64_saturating(f64::from(core_math::f32_rint_mode(x, active_round_mode())))
-        as c_longlong
+    core_math::f32_rint_to_i64(x, active_round_mode()) as c_longlong
 }
 
 /// Round to `long`, ties away from zero (`lround`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn lround(x: c_double) -> c_long {
-    core_math::f64_to_i64_saturating(core_math::f64_round(x)) as c_long
+    core_math::f64_round_to_i64(x) as c_long
 }
 
 /// Single-precision `lroundf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn lroundf(x: c_float) -> c_long {
-    core_math::f64_to_i64_saturating(f64::from(core_math::f32_round(x))) as c_long
+    core_math::f32_round_to_i64(x) as c_long
 }
 
 /// Round to `long long`, ties away from zero (`llround`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn llround(x: c_double) -> c_longlong {
-    core_math::f64_to_i64_saturating(core_math::f64_round(x)) as c_longlong
+    core_math::f64_round_to_i64(x) as c_longlong
 }
 
 /// Single-precision `llroundf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn llroundf(x: c_float) -> c_longlong {
-    core_math::f64_to_i64_saturating(f64::from(core_math::f32_round(x))) as c_longlong
+    core_math::f32_round_to_i64(x) as c_longlong
 }
 
 /// Positive difference (`fdim`).
@@ -259,13 +300,37 @@ pub extern "C" fn fminf(x: c_float, y: c_float) -> c_float {
 /// Fused multiply-add `(x * y) + z` (`fma`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fma(x: c_double, y: c_double, z: c_double) -> c_double {
-    core_math::f64_fma(x, y, z)
+    core_math::f64_fma_mode(x, y, z, active_round_mode())
 }
 
 /// Single-precision fused multiply-add (`fmaf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fmaf(x: c_float, y: c_float, z: c_float) -> c_float {
-    core_math::f32_fma(x, y, z)
+    core_math::f32_fma_mode(x, y, z, active_round_mode())
+}
+
+/// IEEE-754 remainder (`remainder`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn remainder(x: c_double, y: c_double) -> c_double {
+    core_math::f64_remquo(x, y).0
+}
+
+/// Single-precision IEEE-754 remainder (`remainderf`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn remainderf(x: c_float, y: c_float) -> c_float {
+    core_math::f32_remquo(x, y).0
+}
+
+/// Legacy alias for `remainder` (`drem`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn drem(x: c_double, y: c_double) -> c_double {
+    remainder(x, y)
+}
+
+/// Legacy alias for `remainderf` (`dremf`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn dremf(x: c_float, y: c_float) -> c_float {
+    remainderf(x, y)
 }
 
 /// Remainder and quotient bits (`remquo`).
@@ -330,6 +395,18 @@ pub extern "C" fn ldexp(x: c_double, exp: c_int) -> c_double {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ldexpf(x: c_float, exp: c_int) -> c_float {
     core_math::scalbnf(x, exp)
+}
+
+/// Legacy POSIX `scalb(x, exp)`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn scalb(x: c_double, exp: c_double) -> c_double {
+    core_math::f64_scalb(x, exp)
+}
+
+/// Legacy POSIX `scalbf(x, exp)`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn scalbf(x: c_float, exp: c_float) -> c_float {
+    core_math::f32_scalb(x, exp)
 }
 
 /// Splits `x` into normalized fraction `[0.5, 1)` and integral power of 2 in `*exp` (`frexp`).
@@ -451,7 +528,7 @@ pub extern "C" fn sin(x: c_double) -> c_double {
 /// Single-precision sine (`sinf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sinf(x: c_float) -> c_float {
-    core_math::sin(f64::from(x)) as c_float
+    narrow_f32_below(core_math::sin(f64::from(x)))
 }
 
 /// Cosine (`cos`).
@@ -466,6 +543,39 @@ pub extern "C" fn cosf(x: c_float) -> c_float {
     core_math::cos(f64::from(x)) as c_float
 }
 
+/// Simultaneous sine and cosine (`sincos`).
+///
+/// # Safety
+///
+/// `sinp` and `cosp` must be null or writable for `c_double`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sincos(x: c_double, sinp: *mut c_double, cosp: *mut c_double) {
+    let s = core_math::sin(x);
+    let c = core_math::cos(x);
+    // SAFETY: `sinp` and `cosp` are null or writable per caller contract.
+    unsafe {
+        write_out(sinp, s);
+        write_out(cosp, c);
+    }
+}
+
+/// Simultaneous single-precision sine and cosine (`sincosf`).
+///
+/// # Safety
+///
+/// `sinp` and `cosp` must be null or writable for `c_float`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sincosf(x: c_float, sinp: *mut c_float, cosp: *mut c_float) {
+    let xf = f64::from(x);
+    let s = narrow_f32_below(core_math::sin(xf));
+    let c = core_math::cos(xf) as c_float;
+    // SAFETY: `sinp` and `cosp` are null or writable per caller contract.
+    unsafe {
+        write_out(sinp, s);
+        write_out(cosp, c);
+    }
+}
+
 /// Tangent (`tan`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tan(x: c_double) -> c_double {
@@ -475,7 +585,7 @@ pub extern "C" fn tan(x: c_double) -> c_double {
 /// Single-precision tangent (`tanf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tanf(x: c_float) -> c_float {
-    core_math::tan(f64::from(x)) as c_float
+    narrow_f32_above(core_math::tan(f64::from(x)))
 }
 
 /// Arc tangent (`atan`).
@@ -487,7 +597,7 @@ pub extern "C" fn atan(x: c_double) -> c_double {
 /// Single-precision arc tangent (`atanf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn atanf(x: c_float) -> c_float {
-    core_math::atan(f64::from(x)) as c_float
+    narrow_f32_below(core_math::atan(f64::from(x)))
 }
 
 /// Two-argument arc tangent `atan2(y, x)`.
@@ -499,7 +609,7 @@ pub extern "C" fn atan2(y: c_double, x: c_double) -> c_double {
 /// Single-precision two-argument arc tangent (`atan2f`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn atan2f(y: c_float, x: c_float) -> c_float {
-    core_math::atan2(f64::from(y), f64::from(x)) as c_float
+    narrow_f32_below(core_math::atan2(f64::from(y), f64::from(x)))
 }
 
 /// Arc sine (`asin`).
@@ -511,7 +621,7 @@ pub extern "C" fn asin(x: c_double) -> c_double {
 /// Single-precision arc sine (`asinf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn asinf(x: c_float) -> c_float {
-    core_math::asin(f64::from(x)) as c_float
+    narrow_f32_above(core_math::asin(f64::from(x)))
 }
 
 /// Arc cosine (`acos`).
@@ -550,6 +660,30 @@ pub extern "C" fn exp2f(x: c_float) -> c_float {
     core_math::exp2(f64::from(x)) as c_float
 }
 
+/// Base-10 exponential (`exp10`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn exp10(x: c_double) -> c_double {
+    core_math::exp10(x)
+}
+
+/// Single-precision base-10 exponential (`exp10f`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn exp10f(x: c_float) -> c_float {
+    core_math::exp10(f64::from(x)) as c_float
+}
+
+/// Legacy GNU alias for `exp10` (`pow10`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn pow10(x: c_double) -> c_double {
+    core_math::exp10(x)
+}
+
+/// Legacy GNU alias for `exp10f` (`pow10f`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn pow10f(x: c_float) -> c_float {
+    core_math::exp10(f64::from(x)) as c_float
+}
+
 /// Accurate `exp(x) - 1` (`expm1`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn expm1(x: c_double) -> c_double {
@@ -559,7 +693,12 @@ pub extern "C" fn expm1(x: c_double) -> c_double {
 /// Single-precision accurate `exp(x) - 1` (`expm1f`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn expm1f(x: c_float) -> c_float {
-    core_math::expm1(f64::from(x)) as c_float
+    let v = core_math::expm1(f64::from(x));
+    if x < 0.0 {
+        narrow_f32_below(v)
+    } else {
+        narrow_f32_above(v)
+    }
 }
 
 /// Natural logarithm (`log`).
@@ -607,7 +746,12 @@ pub extern "C" fn log1p(x: c_double) -> c_double {
 /// Single-precision accurate `log(1 + x)` (`log1pf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn log1pf(x: c_float) -> c_float {
-    core_math::log1p(f64::from(x)) as c_float
+    let v = core_math::log1p(f64::from(x));
+    if x < 0.0 {
+        narrow_f32_above(v)
+    } else {
+        narrow_f32_below(v)
+    }
 }
 
 /// Power function `x^y` (`pow`).
@@ -631,7 +775,7 @@ pub extern "C" fn sinh(x: c_double) -> c_double {
 /// Single-precision hyperbolic sine (`sinhf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sinhf(x: c_float) -> c_float {
-    core_math::sinh(f64::from(x)) as c_float
+    narrow_f32_above(core_math::sinh(f64::from(x)))
 }
 
 /// Hyperbolic cosine (`cosh`).
@@ -655,7 +799,7 @@ pub extern "C" fn tanh(x: c_double) -> c_double {
 /// Single-precision hyperbolic tangent (`tanhf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tanhf(x: c_float) -> c_float {
-    core_math::tanh(f64::from(x)) as c_float
+    narrow_f32_below(core_math::tanh(f64::from(x)))
 }
 
 /// Inverse hyperbolic sine (`asinh`).
@@ -667,7 +811,7 @@ pub extern "C" fn asinh(x: c_double) -> c_double {
 /// Single-precision `asinhf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn asinhf(x: c_float) -> c_float {
-    core_math::f64_asinh(f64::from(x)) as c_float
+    narrow_f32_below(core_math::f64_asinh(f64::from(x)))
 }
 
 /// Inverse hyperbolic cosine (`acosh`).
@@ -691,7 +835,7 @@ pub extern "C" fn atanh(x: c_double) -> c_double {
 /// Single-precision `atanhf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn atanhf(x: c_float) -> c_float {
-    core_math::f64_atanh(f64::from(x)) as c_float
+    narrow_f32_above(core_math::f64_atanh(f64::from(x)))
 }
 
 /// Euclidean norm `sqrt(x^2 + y^2)` without spurious overflow/underflow (`hypot`).
@@ -715,7 +859,7 @@ pub extern "C" fn erf(x: c_double) -> c_double {
 /// Single-precision error function (`erff`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn erff(x: c_float) -> c_float {
-    core_math::f64_erf(f64::from(x)) as c_float
+    narrow_f32_above(core_math::f64_erf(f64::from(x)))
 }
 
 /// Complementary error function (`erfc`).
@@ -786,6 +930,78 @@ pub extern "C" fn tgammaf(x: c_float) -> c_float {
     core_math::f64_tgamma(f64::from(x)) as c_float
 }
 
+/// Bessel function of the first kind of order 0 (`j0`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn j0(x: c_double) -> c_double {
+    core_math::f64_j0(x)
+}
+
+/// Single-precision Bessel function `j0f`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn j0f(x: c_float) -> c_float {
+    core_math::f64_j0(f64::from(x)) as c_float
+}
+
+/// Bessel function of the first kind of order 1 (`j1`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn j1(x: c_double) -> c_double {
+    core_math::f64_j1(x)
+}
+
+/// Single-precision Bessel function `j1f`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn j1f(x: c_float) -> c_float {
+    narrow_f32_below(core_math::f64_j1(f64::from(x)))
+}
+
+/// Bessel function of the first kind of order `n` (`jn`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn jn(n: c_int, x: c_double) -> c_double {
+    core_math::f64_jn(n, x)
+}
+
+/// Single-precision Bessel function `jnf`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn jnf(n: c_int, x: c_float) -> c_float {
+    core_math::f64_jn(n, f64::from(x)) as c_float
+}
+
+/// Bessel function of the second kind of order 0 (`y0`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn y0(x: c_double) -> c_double {
+    core_math::f64_y0(x)
+}
+
+/// Single-precision Bessel function `y0f`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn y0f(x: c_float) -> c_float {
+    core_math::f64_y0(f64::from(x)) as c_float
+}
+
+/// Bessel function of the second kind of order 1 (`y1`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn y1(x: c_double) -> c_double {
+    core_math::f64_y1(x)
+}
+
+/// Single-precision Bessel function `y1f`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn y1f(x: c_float) -> c_float {
+    core_math::f64_y1(f64::from(x)) as c_float
+}
+
+/// Bessel function of the second kind of order `n` (`yn`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn yn(n: c_int, x: c_double) -> c_double {
+    core_math::f64_yn(n, x)
+}
+
+/// Single-precision Bessel function `ynf`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn ynf(n: c_int, x: c_float) -> c_float {
+    core_math::f64_yn(n, f64::from(x)) as c_float
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,6 +1024,8 @@ mod tests {
         assert!((pow(2.0, 10.0) - 1024.0).abs() < 1e-12);
         assert!((pow(-2.0, 3.0) + 8.0).abs() < 1e-12);
         assert!((hypot(3.0, 4.0) - 5.0).abs() < 1e-15);
+        assert!((remainder(13.0, 4.0) - 1.0).abs() < 1e-15);
+        assert!((j0(0.0) - 1.0).abs() < 1e-15);
     }
 
     #[test]

@@ -360,6 +360,21 @@ pub unsafe extern "C" fn strcoll(a: *const c_char, b: *const c_char) -> c_int {
     unsafe { strcmp(a, b) }
 }
 
+/// Locale-parameterized `strcoll_l`.
+///
+/// # Safety
+///
+/// See [`strcoll`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strcoll_l(
+    a: *const c_char,
+    b: *const c_char,
+    _loc: crate::locale::locale_t,
+) -> c_int {
+    // SAFETY: forwarded to `strcoll`.
+    unsafe { strcoll(a, b) }
+}
+
 /// Transforms `src` for `"C"` locale sorting into `dest` (up to `n` bytes).
 ///
 /// # Safety
@@ -376,6 +391,22 @@ pub unsafe extern "C" fn strxfrm(dest: *mut c_char, src: *const c_char, n: size_
     len
 }
 
+/// Locale-parameterized `strxfrm_l`.
+///
+/// # Safety
+///
+/// See [`strxfrm`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strxfrm_l(
+    dest: *mut c_char,
+    src: *const c_char,
+    n: size_t,
+    _loc: crate::locale::locale_t,
+) -> size_t {
+    // SAFETY: forwarded to `strxfrm`.
+    unsafe { strxfrm(dest, src, n) }
+}
+
 /// Case-insensitive string comparison (`<strings.h>`).
 ///
 /// # Safety
@@ -388,6 +419,21 @@ pub unsafe extern "C" fn strcasecmp(a: *const c_char, b: *const c_char) -> c_int
         unsafe { CStr::from_ptr(a) }.to_bytes(),
         unsafe { CStr::from_ptr(b) }.to_bytes(),
     )
+}
+
+/// Locale-parameterized `strcasecmp_l`.
+///
+/// # Safety
+///
+/// See [`strcasecmp`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strcasecmp_l(
+    a: *const c_char,
+    b: *const c_char,
+    _loc: crate::locale::locale_t,
+) -> c_int {
+    // SAFETY: forwarded to `strcasecmp`.
+    unsafe { strcasecmp(a, b) }
 }
 
 /// Bounded case-insensitive string comparison (`<strings.h>`).
@@ -414,6 +460,22 @@ pub unsafe extern "C" fn strncasecmp(a: *const c_char, b: *const c_char, n: size
     casecmp_bytes_n(sa, sb, n)
 }
 
+/// Locale-parameterized `strncasecmp_l`.
+///
+/// # Safety
+///
+/// See [`strncasecmp`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strncasecmp_l(
+    a: *const c_char,
+    b: *const c_char,
+    n: size_t,
+    _loc: crate::locale::locale_t,
+) -> c_int {
+    // SAFETY: forwarded to `strncasecmp`.
+    unsafe { strncasecmp(a, b, n) }
+}
+
 /// Copies NUL-terminated string `src` to `dest`, returning a pointer to the NUL terminator.
 ///
 /// # Safety
@@ -422,12 +484,20 @@ pub unsafe extern "C" fn strncasecmp(a: *const c_char, b: *const c_char, n: size
 /// must not overlap.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn stpcpy(dest: *mut c_char, src: *const c_char) -> *mut c_char {
-    // SAFETY: `src` is NUL-terminated.
-    let len = unsafe { strlen(src) };
-    // SAFETY: `dest` fits `len + 1` bytes per contract.
-    unsafe { memcpy(dest.cast(), src.cast(), len + 1) };
-    // SAFETY: `dest + len` points to the copied NUL terminator.
-    unsafe { dest.add(len) }
+    // Use volatile byte loop so LLVM LibCallSimplifier cannot fold `stpcpy`
+    // into a recursive `strcpy` call and delete the body to `ret`.
+    let mut i = 0usize;
+    loop {
+        // SAFETY: `src` is NUL-terminated and `dest` has matching writable capacity.
+        let ch = unsafe { core::ptr::read_volatile(src.add(i)) };
+        // SAFETY: `i <= strlen(src)` within caller bounds.
+        unsafe { core::ptr::write_volatile(dest.add(i), ch) };
+        if ch == 0 {
+            // SAFETY: `dest + i` points to the copied NUL terminator.
+            return unsafe { dest.add(i) };
+        }
+        i += 1;
+    }
 }
 
 /// Copies NUL-terminated string `src` to `dest`, returning `dest`.
@@ -437,11 +507,17 @@ pub unsafe extern "C" fn stpcpy(dest: *mut c_char, src: *const c_char) -> *mut c
 /// See [`stpcpy`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn strcpy(dest: *mut c_char, src: *const c_char) -> *mut c_char {
-    // SAFETY: forwarded to `stpcpy`.
-    unsafe {
-        let _ = stpcpy(dest, src);
+    let mut i = 0usize;
+    loop {
+        // SAFETY: `src` is NUL-terminated and `dest` has matching writable capacity.
+        let ch = unsafe { core::ptr::read_volatile(src.add(i)) };
+        // SAFETY: `i <= strlen(src)` within caller bounds.
+        unsafe { core::ptr::write_volatile(dest.add(i), ch) };
+        if ch == 0 {
+            return dest;
+        }
+        i += 1;
     }
-    dest
 }
 
 /// Copies up to `n` bytes from `src` to `dest`, NUL-padding the remainder, and
@@ -496,10 +572,19 @@ pub unsafe extern "C" fn strncpy(dest: *mut c_char, src: *const c_char, n: size_
 /// `dest` and `src` must be NUL-terminated and `dest` must have enough capacity.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn strcat(dest: *mut c_char, src: *const c_char) -> *mut c_char {
+    // Volatile copy prevents LLVM LibCallSimplifier from folding `strcat` to a self-call / `ret`.
     // SAFETY: `dest` is NUL-terminated; `dest + strlen(dest)` points to the NUL.
     unsafe {
         let end = dest.add(strlen(dest));
-        let _ = strcpy(end, src);
+        let mut i = 0usize;
+        loop {
+            let ch = core::ptr::read_volatile(src.add(i));
+            core::ptr::write_volatile(end.add(i), ch);
+            if ch == 0 {
+                break;
+            }
+            i += 1;
+        }
     }
     dest
 }
@@ -514,10 +599,17 @@ pub unsafe extern "C" fn strncat(dest: *mut c_char, src: *const c_char, n: size_
     // SAFETY: `dest` is NUL-terminated; `src` is readable up to NUL or `n` bytes.
     unsafe {
         let dest_len = strlen(dest);
-        let src_len = strnlen(src, n);
         let tail = dest.add(dest_len);
-        memcpy(tail.cast(), src.cast(), src_len);
-        *tail.add(src_len) = 0;
+        let mut i = 0usize;
+        while i < n {
+            let ch = core::ptr::read_volatile(src.add(i));
+            if ch == 0 {
+                break;
+            }
+            core::ptr::write_volatile(tail.add(i), ch);
+            i += 1;
+        }
+        core::ptr::write_volatile(tail.add(i), 0);
     }
     dest
 }
@@ -920,6 +1012,12 @@ pub extern "C" fn strerror(errnum: c_int) -> *mut c_char {
         set_errno(EINVAL);
     }
     buf_ptr
+}
+
+/// Locale-parameterized `strerror_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn strerror_l(errnum: c_int, _loc: crate::locale::locale_t) -> *mut c_char {
+    strerror(errnum)
 }
 
 /// Returns a human-readable string describing signal `sig`.

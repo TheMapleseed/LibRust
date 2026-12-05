@@ -3,11 +3,14 @@
 #define _NETDB_H
 
 #include <bits/types.h>
+#include <stdint.h>
 #include <sys/socket.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define IPPORT_RESERVED 1024
 
 #define AI_PASSIVE 0x0001
 #define AI_CANONNAME 0x0002
@@ -22,6 +25,7 @@ extern "C" {
 #define NI_NOFQDN 0x04
 #define NI_NAMEREQD 0x08
 #define NI_DGRAM 0x10
+#define NI_NUMERICSCOPE 0x20
 
 #define NI_MAXHOST 1025
 #define NI_MAXSERV 32
@@ -38,6 +42,35 @@ extern "C" {
 #define EAI_MEMORY (-10)
 #define EAI_SYSTEM (-11)
 #define EAI_OVERFLOW (-12)
+
+struct hostent {
+    char *h_name;
+    char **h_aliases;
+    int h_addrtype;
+    int h_length;
+    char **h_addr_list;
+};
+#define h_addr h_addr_list[0]
+
+struct netent {
+    char *n_name;
+    char **n_aliases;
+    int n_addrtype;
+    uint32_t n_net;
+};
+
+struct protoent {
+    char *p_name;
+    char **p_aliases;
+    int p_proto;
+};
+
+struct servent {
+    char *s_name;
+    char **s_aliases;
+    int s_port;
+    char *s_proto;
+};
 
 struct addrinfo {
     int ai_flags;
@@ -67,6 +100,25 @@ int getnameinfo(
     socklen_t servlen,
     int flags
 );
+
+void sethostent(int stayopen);
+void endhostent(void);
+struct hostent *gethostent(void);
+void setnetent(int stayopen);
+void endnetent(void);
+struct netent *getnetent(void);
+struct netent *getnetbyaddr(uint32_t net, int type);
+struct netent *getnetbyname(const char *name);
+void setprotoent(int stayopen);
+void endprotoent(void);
+struct protoent *getprotoent(void);
+struct protoent *getprotobyname(const char *name);
+struct protoent *getprotobynumber(int proto);
+void setservent(int stayopen);
+void endservent(void);
+struct servent *getservent(void);
+struct servent *getservbyname(const char *name, const char *proto);
+struct servent *getservbyport(int port, const char *proto);
 
 #ifdef __cplusplus
 }

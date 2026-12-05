@@ -1,11 +1,49 @@
-//! Architecture-specific `long double` ABI shims (`va_list`, `strtold`, `copysignl`,
-//! `fabsl`, `scalbnl`) for `x86_64` (80-bit x87) and `aarch64` (128-bit IEEE binary128).
+//! Architecture-specific `long double` and `long double _Complex` ABI shims
+//! for `x86_64` (80-bit x87) and `aarch64` (128-bit IEEE binary128).
 
-use core::ffi::{CStr, VaList, c_char};
+use core::ffi::{CStr, VaList, c_char, c_int};
+#[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
+use core::ffi::{c_double, c_float, c_long, c_longlong};
 
+#[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
+use purelibc_core::complex::{
+    C128, c128_abs, c128_acos, c128_acosh, c128_arg, c128_asin, c128_asinh, c128_atan, c128_atanh,
+    c128_conj, c128_cos, c128_cosh, c128_exp, c128_log, c128_pow, c128_proj, c128_sin, c128_sinh,
+    c128_sqrt, c128_tan, c128_tanh,
+};
 use purelibc_core::errno::set_errno;
 use purelibc_core::ldbl::LongDouble;
+#[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
+use purelibc_core::math::RoundMode;
+#[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
+use purelibc_core::mathl::{self, Fp128};
 use purelibc_core::strtod::parse_ldbl_slice;
+
+#[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
+use crate::fenv::{FE_DOWNWARD, FE_TOWARDZERO, FE_UPWARD, fegetround};
+
+/// Legacy global sign of `lgamma(x)` / `lgammal(x)` (`signgam`).
+#[allow(non_upper_case_globals)]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub static mut signgam: c_int = 0;
+
+/// Platform C `wchar_t` type (`i32` on `x86_64`, `u32` on `aarch64`).
+#[cfg(target_arch = "x86_64")]
+pub type ArchWchar = i32;
+/// Platform C `wchar_t` type (`i32` on `x86_64`, `u32` on `aarch64`).
+#[cfg(target_arch = "aarch64")]
+pub type ArchWchar = u32;
+
+#[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
+#[inline]
+fn arch_round_mode() -> RoundMode {
+    match fegetround() {
+        FE_DOWNWARD => RoundMode::Downward,
+        FE_UPWARD => RoundMode::Upward,
+        FE_TOWARDZERO => RoundMode::TowardZero,
+        _ => RoundMode::ToNearest,
+    }
+}
 
 /// Parses `long double` from C string `nptr`, storing end pointer and `errno` on range error.
 ///
@@ -30,13 +68,75 @@ unsafe fn parse_ldbl_cstr(nptr: *const c_char, endptr: *mut *mut c_char) -> Long
     parsed.value
 }
 
+/// Parses `long double` from wide string `nptr` (`wcstold(3)`).
+///
+/// # Safety
+///
+/// `nptr` must be null or NUL-terminated; `endptr` must be null or writable.
+unsafe fn parse_ldbl_wcstr(nptr: *const ArchWchar, endptr: *mut *mut ArchWchar) -> LongDouble {
+    if nptr.is_null() {
+        return LongDouble::zero(false);
+    }
+    let mut buf = [0u8; 1024];
+    let mut len = 0usize;
+    while len < buf.len() {
+        // SAFETY: caller guarantees `nptr` is NUL-terminated before reading past end.
+        let raw_cp = unsafe { *nptr.add(len) };
+        if !(raw_cp > 0 && raw_cp < 0x80) {
+            break;
+        }
+        buf[len] = raw_cp as u8;
+        len += 1;
+    }
+    let parsed = parse_ldbl_slice(&buf[..len]);
+    if !endptr.is_null() {
+        // SAFETY: `endptr` is writable and `parsed.consumed <= len`.
+        unsafe { *endptr = nptr.add(parsed.consumed).cast_mut() };
+    }
+    if let Some(err) = parsed.errno {
+        set_errno(err);
+    }
+    parsed.value
+}
+
+#[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
+#[inline]
+fn ldbl_unary(x: LongDouble, f: fn(Fp128) -> Fp128) -> LongDouble {
+    f(Fp128::from_ldbl(x)).to_ldbl_mode(arch_round_mode(), false)
+}
+
+#[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
+#[inline]
+fn ldbl_binary(x: LongDouble, y: LongDouble, f: fn(Fp128, Fp128) -> Fp128) -> LongDouble {
+    f(Fp128::from_ldbl(x), Fp128::from_ldbl(y)).to_ldbl_mode(arch_round_mode(), false)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "export-symbols"))]
+#[inline]
+fn ldbl_complex_unary(
+    z: (LongDouble, LongDouble),
+    f: fn(C128) -> C128,
+) -> (LongDouble, LongDouble) {
+    let r = f(C128::new(Fp128::from_ldbl(z.0), Fp128::from_ldbl(z.1)));
+    (r.re.to_ldbl(), r.im.to_ldbl())
+}
+
 #[cfg(target_arch = "aarch64")]
 mod arch {
     use super::*;
     use core::arch::aarch64::uint64x2_t;
-    use core::ffi::c_int;
     use purelibc_core::ldbl::{from_raw_u128, to_raw_u128};
     use purelibc_core::math::{copysignl_f128_bits, fabsl_f128_bits, scalbnl_f128_bits};
+
+    /// `long double _Complex` AAPCS64 HFA wrapper (`[uint64x2_t; 2]` passed in `q0`/`q1`).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct LongDoubleComplex {
+        /// Real part.
+        pub re: uint64x2_t,
+        /// Imaginary part.
+        pub im: uint64x2_t,
+    }
 
     #[inline]
     fn to_u128(v: uint64x2_t) -> u128 {
@@ -50,6 +150,29 @@ mod arch {
         let lanes = [bits as u64, (bits >> 64) as u64];
         // SAFETY: `[u64; 2]` and `uint64x2_t` have identical 16-byte layout on aarch64.
         unsafe { core::mem::transmute(lanes) }
+    }
+
+    #[inline]
+    fn to_ld(v: uint64x2_t) -> LongDouble {
+        from_raw_u128(to_u128(v))
+    }
+
+    #[inline]
+    fn from_ld(v: LongDouble) -> uint64x2_t {
+        from_u128(to_raw_u128(v))
+    }
+
+    #[inline]
+    fn to_c128(z: LongDoubleComplex) -> C128 {
+        C128::new(Fp128::from_ldbl(to_ld(z.re)), Fp128::from_ldbl(to_ld(z.im)))
+    }
+
+    #[inline]
+    fn from_c128(c: C128) -> LongDoubleComplex {
+        LongDoubleComplex {
+            re: from_ld(c.re.to_ldbl()),
+            im: from_ld(c.im.to_ldbl()),
+        }
     }
 
     #[repr(C)]
@@ -95,11 +218,25 @@ mod arch {
     #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
     pub unsafe extern "C" fn strtold(nptr: *const c_char, endptr: *mut *mut c_char) -> uint64x2_t {
         // SAFETY: `parse_ldbl_cstr` honors `nptr`/`endptr` contracts.
-        let val = unsafe { parse_ldbl_cstr(nptr, endptr) };
-        from_u128(to_raw_u128(val))
+        from_ld(unsafe { parse_ldbl_cstr(nptr, endptr) })
     }
 
-    /// `long double` sign transfer (`copysignl`) on `aarch64` (IEEE binary128 in `q0`/`q1`).
+    /// Converts wide string `nptr` to IEEE binary128 `long double` (`wcstold(3)`) on `aarch64`.
+    ///
+    /// # Safety
+    ///
+    /// `nptr` must point to a NUL-terminated wide string; `endptr` must be null or writable.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn wcstold(
+        nptr: *const ArchWchar,
+        endptr: *mut *mut ArchWchar,
+    ) -> uint64x2_t {
+        // SAFETY: `parse_ldbl_wcstr` honors `nptr`/`endptr` contracts.
+        from_ld(unsafe { parse_ldbl_wcstr(nptr, endptr) })
+    }
+
+    /// `long double` sign transfer (`copysignl`) on `aarch64`.
     #[allow(improper_ctypes_definitions)]
     #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
     pub extern "C" fn copysignl(x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
@@ -119,6 +256,397 @@ mod arch {
     pub extern "C" fn scalbnl(x: uint64x2_t, n: c_int) -> uint64x2_t {
         from_u128(scalbnl_f128_bits(to_u128(x), n))
     }
+
+    /// `long double` binary scaling (`ldexpl`) on `aarch64`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn ldexpl(x: uint64x2_t, exp: c_int) -> uint64x2_t {
+        scalbnl(x, exp)
+    }
+
+    /// `long double` binary scaling (`scalblnl`) on `aarch64`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn scalblnl(x: uint64x2_t, n: c_long) -> uint64x2_t {
+        let clamped = n.clamp(i64::from(c_int::MIN), i64::from(c_int::MAX)) as c_int;
+        scalbnl(x, clamped)
+    }
+
+    /// `long double` square root (`sqrtl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn sqrtl(x: uint64x2_t) -> uint64x2_t {
+        from_ld(mathl::ldbl_sqrt_mode(to_ld(x), arch_round_mode()))
+    }
+
+    /// `long double` rounding according to active rounding mode (`rintl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn rintl(x: uint64x2_t) -> uint64x2_t {
+        from_ld(mathl::ldbl_rint_mode(to_ld(x), arch_round_mode(), true))
+    }
+
+    /// `long double` silent rounding (`nearbyintl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn nearbyintl(x: uint64x2_t) -> uint64x2_t {
+        from_ld(mathl::ldbl_rint_mode(to_ld(x), arch_round_mode(), false))
+    }
+
+    /// Rounds `long double` to `long` using active rounding mode (`lrintl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn lrintl(x: uint64x2_t) -> c_long {
+        mathl::ldbl_to_i64(to_ld(x), Some(arch_round_mode())) as c_long
+    }
+
+    /// Rounds `long double` to `long long` using active rounding mode (`llrintl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn llrintl(x: uint64x2_t) -> c_longlong {
+        mathl::ldbl_to_i64(to_ld(x), Some(arch_round_mode())) as c_longlong
+    }
+
+    /// Rounds `long double` to `long`, ties away from zero (`lroundl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn lroundl(x: uint64x2_t) -> c_long {
+        mathl::ldbl_to_i64(to_ld(x), None) as c_long
+    }
+
+    /// Rounds `long double` to `long long`, ties away from zero (`llroundl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn llroundl(x: uint64x2_t) -> c_longlong {
+        mathl::ldbl_to_i64(to_ld(x), None) as c_longlong
+    }
+
+    /// `long double` fused multiply-add (`fmal`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn fmal(x: uint64x2_t, y: uint64x2_t, z: uint64x2_t) -> uint64x2_t {
+        from_ld(mathl::ldbl_fma_mode(
+            to_ld(x),
+            to_ld(y),
+            to_ld(z),
+            arch_round_mode(),
+        ))
+    }
+
+    /// Binary exponent as `c_int` (`ilogbl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn ilogbl(x: uint64x2_t) -> c_int {
+        mathl::ldbl_ilogb(to_ld(x))
+    }
+
+    /// Unbiased exponent as `long double` (`logbl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn logbl(x: uint64x2_t) -> uint64x2_t {
+        from_ld(mathl::ldbl_logb(to_ld(x)))
+    }
+
+    /// Positive difference (`fdiml`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn fdiml(x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
+        from_ld(mathl::ldbl_fdim_mode(to_ld(x), to_ld(y), arch_round_mode()))
+    }
+
+    /// IEEE `fmaxl`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn fmaxl(x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
+        from_ld(mathl::ldbl_fmax(to_ld(x), to_ld(y)))
+    }
+
+    /// IEEE `fminl`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn fminl(x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
+        from_ld(mathl::ldbl_fmin(to_ld(x), to_ld(y)))
+    }
+
+    /// IEEE remainder (`remainderl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn remainderl(x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
+        let (r, _) = mathl::remquo(Fp128::from_ldbl(to_ld(x)), Fp128::from_ldbl(to_ld(y)));
+        from_ld(r.to_ldbl())
+    }
+
+    /// Remainder and quotient bits (`remquol`).
+    ///
+    /// # Safety
+    ///
+    /// `quo` must be null or writable for `c_int`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn remquol(x: uint64x2_t, y: uint64x2_t, quo: *mut c_int) -> uint64x2_t {
+        let (r, q) = mathl::remquo(Fp128::from_ldbl(to_ld(x)), Fp128::from_ldbl(to_ld(y)));
+        if !quo.is_null() {
+            // SAFETY: `quo` is non-null and writable per caller contract.
+            unsafe { *quo = q };
+        }
+        from_ld(r.to_ldbl())
+    }
+
+    /// Splits `long double` into `[0.5, 1)` and power-of-2 exponent (`frexpl`).
+    ///
+    /// # Safety
+    ///
+    /// `exp` must be null or writable for `c_int`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn frexpl(x: uint64x2_t, exp: *mut c_int) -> uint64x2_t {
+        let (m, e) = mathl::ldbl_frexp(to_ld(x));
+        if !exp.is_null() {
+            // SAFETY: `exp` is non-null and writable per caller contract.
+            unsafe { *exp = e };
+        }
+        from_ld(m)
+    }
+
+    /// Splits `long double` into integer (`*iptr`) and fractional part (`modfl`).
+    ///
+    /// # Safety
+    ///
+    /// `iptr` must be null or writable for `long double`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn modfl(x: uint64x2_t, iptr: *mut uint64x2_t) -> uint64x2_t {
+        let (frac, int_part) = mathl::ldbl_modf(to_ld(x));
+        if !iptr.is_null() {
+            // SAFETY: `iptr` is non-null and writable per caller contract.
+            unsafe { *iptr = from_ld(int_part) };
+        }
+        from_ld(frac)
+    }
+
+    /// Next representable `long double` after `x` toward `y` (`nextafterl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn nextafterl(x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
+        from_ld(mathl::ldbl_nextafter(to_ld(x), to_ld(y)))
+    }
+
+    /// Next representable `long double` after `x` toward `y` (`nexttowardl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn nexttowardl(x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
+        nextafterl(x, y)
+    }
+
+    /// Next representable `double` after `x` toward `long double y` (`nexttoward`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn nexttoward(x: c_double, y: uint64x2_t) -> c_double {
+        mathl::f64_nexttoward(x, to_ld(y))
+    }
+
+    /// Next representable `float` after `x` toward `long double y` (`nexttowardf`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn nexttowardf(x: c_float, y: uint64x2_t) -> c_float {
+        mathl::f32_nexttoward(x, to_ld(y))
+    }
+
+    /// Quiet NaN (`nanl`).
+    ///
+    /// # Safety
+    ///
+    /// `tagp` must be null or point to a NUL-terminated tag string.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn nanl(tagp: *const c_char) -> uint64x2_t {
+        let tag = if tagp.is_null() {
+            None
+        } else {
+            // SAFETY: caller guarantees `tagp` is NUL-terminated when non-null.
+            Some(unsafe { CStr::from_ptr(tagp) }.to_bytes())
+        };
+        from_ld(mathl::ldbl_nan_from_bytes(tag))
+    }
+
+    /// Simultaneous sine and cosine (`sincosl`).
+    ///
+    /// # Safety
+    ///
+    /// `sinp` and `cosp` must be null or writable for `long double`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn sincosl(x: uint64x2_t, sinp: *mut uint64x2_t, cosp: *mut uint64x2_t) {
+        let mode = arch_round_mode();
+        let (s, c) = mathl::sincos(Fp128::from_ldbl(to_ld(x)));
+        if !sinp.is_null() {
+            // SAFETY: `sinp` is non-null and writable per caller contract.
+            unsafe { *sinp = from_ld(s.to_ldbl_mode(mode, false)) };
+        }
+        if !cosp.is_null() {
+            // SAFETY: `cosp` is non-null and writable per caller contract.
+            unsafe { *cosp = from_ld(c.to_ldbl_mode(mode, false)) };
+        }
+    }
+
+    /// Reentrant natural log of `|Gamma(x)|` (`lgammal_r`).
+    ///
+    /// # Safety
+    ///
+    /// `signp` must be null or writable for `c_int`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn lgammal_r(x: uint64x2_t, signp: *mut c_int) -> uint64x2_t {
+        let (v, s) = mathl::lgamma_r(Fp128::from_ldbl(to_ld(x)));
+        if !signp.is_null() {
+            // SAFETY: `signp` is non-null and writable per caller contract.
+            unsafe { *signp = s };
+        }
+        from_ld(v.to_ldbl())
+    }
+
+    /// Natural log of `|Gamma(x)|` storing sign in `signgam` (`lgammal`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn lgammal(x: uint64x2_t) -> uint64x2_t {
+        let (v, s) = mathl::lgamma_r(Fp128::from_ldbl(to_ld(x)));
+        // SAFETY: `signgam` is the POSIX global integer updated by `lgammal`.
+        unsafe { signgam = s };
+        from_ld(v.to_ldbl())
+    }
+
+    macro_rules! aarch64_ldbl_unary {
+        ($($c_name:ident => $fn_name:path),* $(,)?) => {
+            $(
+                /// `long double` mathematical operation on `aarch64`.
+                #[allow(improper_ctypes_definitions)]
+                #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+                pub extern "C" fn $c_name(x: uint64x2_t) -> uint64x2_t {
+                    from_ld(ldbl_unary(to_ld(x), $fn_name))
+                }
+            )*
+        };
+    }
+
+    macro_rules! aarch64_ldbl_binary {
+        ($($c_name:ident => $fn_name:path),* $(,)?) => {
+            $(
+                /// Binary `long double` mathematical operation on `aarch64`.
+                #[allow(improper_ctypes_definitions)]
+                #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+                pub extern "C" fn $c_name(x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
+                    from_ld(ldbl_binary(to_ld(x), to_ld(y), $fn_name))
+                }
+            )*
+        };
+    }
+
+    aarch64_ldbl_unary!(
+        cbrtl => mathl::cbrt,
+        floorl => mathl::floor,
+        ceill => mathl::ceil,
+        truncl => mathl::trunc,
+        roundl => mathl::round_away,
+        sinl => mathl::sin,
+        cosl => mathl::cos,
+        tanl => mathl::tan,
+        atanl => mathl::atan,
+        asinl => mathl::asin,
+        acosl => mathl::acos,
+        expl => mathl::exp,
+        exp2l => mathl::exp2,
+        exp10l => mathl::exp10,
+        pow10l => mathl::exp10,
+        expm1l => mathl::expm1,
+        logl => mathl::log,
+        log2l => mathl::log2,
+        log10l => mathl::log10,
+        log1pl => mathl::log1p,
+        sinhl => mathl::sinh,
+        coshl => mathl::cosh,
+        tanhl => mathl::tanh,
+        asinhl => mathl::asinh,
+        acoshl => mathl::acosh,
+        atanhl => mathl::atanh,
+        erfl => mathl::erf,
+        erfcl => mathl::erfc,
+        tgammal => mathl::tgamma,
+    );
+
+    aarch64_ldbl_binary!(
+        fmodl => mathl::fmod,
+        atan2l => mathl::atan2,
+        powl => mathl::pow,
+        hypotl => mathl::hypot,
+    );
+
+    /// Complex `long double` absolute value (`cabsl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn cabsl(z: LongDoubleComplex) -> uint64x2_t {
+        from_ld(c128_abs(to_c128(z)).to_ldbl())
+    }
+
+    /// Complex `long double` phase angle (`cargl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn cargl(z: LongDoubleComplex) -> uint64x2_t {
+        from_ld(c128_arg(to_c128(z)).to_ldbl())
+    }
+
+    /// Complex `long double` real part (`creall`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn creall(z: LongDoubleComplex) -> uint64x2_t {
+        z.re
+    }
+
+    /// Complex `long double` imaginary part (`cimagl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn cimagl(z: LongDoubleComplex) -> uint64x2_t {
+        z.im
+    }
+
+    /// Complex `long double` power (`cpowl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn cpowl(x: LongDoubleComplex, y: LongDoubleComplex) -> LongDoubleComplex {
+        from_c128(c128_pow(to_c128(x), to_c128(y)))
+    }
+
+    macro_rules! aarch64_complex_unary {
+        ($($c_name:ident => $fn_name:path),* $(,)?) => {
+            $(
+                /// Complex `long double` unary function (`aarch64`).
+                #[allow(improper_ctypes_definitions)]
+                #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+                pub extern "C" fn $c_name(z: LongDoubleComplex) -> LongDoubleComplex {
+                    from_c128($fn_name(to_c128(z)))
+                }
+            )*
+        };
+    }
+
+    aarch64_complex_unary!(
+        conjl => c128_conj,
+        cprojl => c128_proj,
+        cexpl => c128_exp,
+        clogl => c128_log,
+        csqrtl => c128_sqrt,
+        csinl => c128_sin,
+        ccosl => c128_cos,
+        ctanl => c128_tan,
+        casinl => c128_asin,
+        cacosl => c128_acos,
+        catanl => c128_atan,
+        csinhl => c128_sinh,
+        ccoshl => c128_cosh,
+        ctanhl => c128_tanh,
+        casinhl => c128_asinh,
+        cacoshl => c128_acosh,
+        catanhl => c128_atanh,
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -126,6 +654,48 @@ mod arch {
     use super::*;
     use core::arch::global_asm;
     use purelibc_core::ldbl::{from_x87_bytes, to_x87_bytes};
+
+    /// Contiguous stack layout for `long double _Complex` on SysV `x86_64` (`[u8; 32]`:
+    /// bytes `0..10` = real, `16..26` = imaginary).
+    #[repr(C)]
+    pub struct X87ComplexSlot {
+        /// Real part (80-bit x87 extended).
+        pub re: [u8; 10],
+        _pad_re: [u8; 6],
+        /// Imaginary part (80-bit x87 extended).
+        pub im: [u8; 10],
+        _pad_im: [u8; 6],
+    }
+
+    #[cfg(feature = "export-symbols")]
+    #[inline]
+    unsafe fn read_x87(p: *const [u8; 10]) -> LongDouble {
+        // SAFETY: caller ensures `p` points to 10 readable x87 bytes.
+        from_x87_bytes(unsafe { *p })
+    }
+
+    #[inline]
+    unsafe fn write_x87(p: *mut [u8; 10], v: LongDouble) {
+        // SAFETY: caller ensures `p` points to 10 writable x87 bytes.
+        unsafe { *p = to_x87_bytes(v) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    #[inline]
+    unsafe fn read_c128_slot(p: *const X87ComplexSlot) -> (LongDouble, LongDouble) {
+        // SAFETY: caller ensures `p` points to valid `X87ComplexSlot`.
+        unsafe { (read_x87(&raw const (*p).re), read_x87(&raw const (*p).im)) }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    #[inline]
+    unsafe fn write_c128_slot(p: *mut X87ComplexSlot, re: LongDouble, im: LongDouble) {
+        // SAFETY: caller ensures `p` points to writable `X87ComplexSlot`.
+        unsafe {
+            write_x87(&raw mut (*p).re, re);
+            write_x87(&raw mut (*p).im, im);
+        }
+    }
 
     #[repr(C)]
     struct VaListX86_64 {
@@ -166,8 +736,652 @@ mod arch {
         // SAFETY: `parse_ldbl_cstr` honors `nptr`/`endptr` contracts and `out` is writable.
         let val = unsafe { parse_ldbl_cstr(nptr, endptr) };
         // SAFETY: `out` points to 10 writable stack bytes.
-        unsafe { *out = to_x87_bytes(val) };
+        unsafe { write_x87(out, val) };
     }
+
+    /// Helper writing 80-bit x87 `long double` bytes for `wcstold` on `x86_64`.
+    ///
+    /// # Safety
+    ///
+    /// `nptr` must be null or NUL-terminated; `endptr` null or writable; `out` writable.
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn purelibc_wcstold_bytes(
+        nptr: *const ArchWchar,
+        endptr: *mut *mut ArchWchar,
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: caller upholds `nptr`, `endptr`, and `out` pointer validity.
+        let val = unsafe { parse_ldbl_wcstr(nptr, endptr) };
+        // SAFETY: `out` points to 10 writable stack bytes.
+        unsafe { write_x87(out, val) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_nanl_bytes(tagp: *const c_char, out: *mut [u8; 10]) {
+        let tag = if tagp.is_null() {
+            None
+        } else {
+            // SAFETY: `tagp` is non-null and NUL-terminated per caller contract.
+            Some(unsafe { CStr::from_ptr(tagp) }.to_bytes())
+        };
+        // SAFETY: `out` is writable for 10 bytes.
+        unsafe { write_x87(out, mathl::ldbl_nan_from_bytes(tag)) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_sqrtl_bytes(x: *const [u8; 10], out: *mut [u8; 10]) {
+        // SAFETY: `x` and `out` point to 10-byte x87 stack buffers.
+        let v = mathl::ldbl_sqrt_mode(unsafe { read_x87(x) }, arch_round_mode());
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_rintl_bytes(x: *const [u8; 10], out: *mut [u8; 10]) {
+        // SAFETY: `x` and `out` point to 10-byte x87 stack buffers.
+        let v = mathl::ldbl_rint_mode(unsafe { read_x87(x) }, arch_round_mode(), true);
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_nearbyintl_bytes(x: *const [u8; 10], out: *mut [u8; 10]) {
+        // SAFETY: `x` and `out` point to 10-byte x87 stack buffers.
+        let v = mathl::ldbl_rint_mode(unsafe { read_x87(x) }, arch_round_mode(), false);
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_logbl_bytes(x: *const [u8; 10], out: *mut [u8; 10]) {
+        // SAFETY: `x` and `out` point to 10-byte x87 stack buffers.
+        let v = mathl::ldbl_logb(unsafe { read_x87(x) });
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_lgammal_bytes(x: *const [u8; 10], out: *mut [u8; 10]) {
+        // SAFETY: `x` is readable and `signgam` is the POSIX global integer.
+        let (v, s) = mathl::lgamma_r(Fp128::from_ldbl(unsafe { read_x87(x) }));
+        // SAFETY: `signgam` is updated by `lgammal` per POSIX.
+        unsafe { signgam = s };
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v.to_ldbl()) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_lrintl_val(x: *const [u8; 10]) -> c_long {
+        // SAFETY: `x` points to 10 readable bytes.
+        mathl::ldbl_to_i64(unsafe { read_x87(x) }, Some(arch_round_mode())) as c_long
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_llrintl_val(x: *const [u8; 10]) -> c_longlong {
+        // SAFETY: `x` points to 10 readable bytes.
+        mathl::ldbl_to_i64(unsafe { read_x87(x) }, Some(arch_round_mode())) as c_longlong
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_lroundl_val(x: *const [u8; 10]) -> c_long {
+        // SAFETY: `x` points to 10 readable bytes.
+        mathl::ldbl_to_i64(unsafe { read_x87(x) }, None) as c_long
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_llroundl_val(x: *const [u8; 10]) -> c_longlong {
+        // SAFETY: `x` points to 10 readable bytes.
+        mathl::ldbl_to_i64(unsafe { read_x87(x) }, None) as c_longlong
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_ilogbl_val(x: *const [u8; 10]) -> c_int {
+        // SAFETY: `x` points to 10 readable bytes.
+        mathl::ldbl_ilogb(unsafe { read_x87(x) })
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_fmal_bytes(
+        x: *const [u8; 10],
+        y: *const [u8; 10],
+        z: *const [u8; 10],
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: `x`, `y`, `z`, and `out` point to 10-byte x87 stack buffers.
+        let v = mathl::ldbl_fma_mode(
+            unsafe { read_x87(x) },
+            unsafe { read_x87(y) },
+            unsafe { read_x87(z) },
+            arch_round_mode(),
+        );
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_fdiml_bytes(
+        x: *const [u8; 10],
+        y: *const [u8; 10],
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: `x`, `y`, `out` point to 10-byte x87 buffers.
+        let v = mathl::ldbl_fdim_mode(
+            unsafe { read_x87(x) },
+            unsafe { read_x87(y) },
+            arch_round_mode(),
+        );
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_fmaxl_bytes(
+        x: *const [u8; 10],
+        y: *const [u8; 10],
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: `x`, `y`, `out` point to 10-byte x87 buffers.
+        let v = mathl::ldbl_fmax(unsafe { read_x87(x) }, unsafe { read_x87(y) });
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_fminl_bytes(
+        x: *const [u8; 10],
+        y: *const [u8; 10],
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: `x`, `y`, `out` point to 10-byte x87 buffers.
+        let v = mathl::ldbl_fmin(unsafe { read_x87(x) }, unsafe { read_x87(y) });
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_remainderl_bytes(
+        x: *const [u8; 10],
+        y: *const [u8; 10],
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: `x`, `y`, `out` point to 10-byte x87 buffers.
+        let (r, _) = mathl::remquo(
+            Fp128::from_ldbl(unsafe { read_x87(x) }),
+            Fp128::from_ldbl(unsafe { read_x87(y) }),
+        );
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, r.to_ldbl()) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_nextafterl_bytes(
+        x: *const [u8; 10],
+        y: *const [u8; 10],
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: `x`, `y`, `out` point to 10-byte x87 buffers.
+        let v = mathl::ldbl_nextafter(unsafe { read_x87(x) }, unsafe { read_x87(y) });
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_nexttoward_val(y: *const [u8; 10], x: c_double) -> c_double {
+        // SAFETY: `y` points to 10 readable x87 bytes.
+        mathl::f64_nexttoward(x, unsafe { read_x87(y) })
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_nexttowardf_val(y: *const [u8; 10], x: c_float) -> c_float {
+        // SAFETY: `y` points to 10 readable x87 bytes.
+        mathl::f32_nexttoward(x, unsafe { read_x87(y) })
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_scalblnl_bytes(
+        x: *const [u8; 10],
+        n: c_long,
+        out: *mut [u8; 10],
+    ) {
+        let clamped = n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        // SAFETY: `x` is readable and `out` is writable.
+        let v = mathl::scalbn(Fp128::from_ldbl(unsafe { read_x87(x) }), clamped)
+            .to_ldbl_mode(arch_round_mode(), false);
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_frexpl_bytes(
+        x: *const [u8; 10],
+        exp: *mut c_int,
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: `x` is readable, `exp` is null or writable.
+        let (m, e) = mathl::ldbl_frexp(unsafe { read_x87(x) });
+        if !exp.is_null() {
+            // SAFETY: `exp` is non-null and writable.
+            unsafe { *exp = e };
+        }
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, m) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_modfl_bytes(
+        x: *const [u8; 10],
+        iptr: *mut [u8; 10],
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: `x` is readable.
+        let (frac, int_part) = mathl::ldbl_modf(unsafe { read_x87(x) });
+        if !iptr.is_null() {
+            // SAFETY: `iptr` is non-null and writable for 10 bytes.
+            unsafe { write_x87(iptr, int_part) };
+        }
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, frac) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_lgammal_r_bytes(
+        x: *const [u8; 10],
+        signp: *mut c_int,
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: `x` is readable.
+        let (v, s) = mathl::lgamma_r(Fp128::from_ldbl(unsafe { read_x87(x) }));
+        if !signp.is_null() {
+            // SAFETY: `signp` is non-null and writable.
+            unsafe { *signp = s };
+        }
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v.to_ldbl()) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_remquol_bytes(
+        x: *const [u8; 10],
+        y: *const [u8; 10],
+        quo: *mut c_int,
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: `x`, `y`, `out` point to 10-byte x87 buffers.
+        let (r, q) = mathl::remquo(
+            Fp128::from_ldbl(unsafe { read_x87(x) }),
+            Fp128::from_ldbl(unsafe { read_x87(y) }),
+        );
+        if !quo.is_null() {
+            // SAFETY: `quo` is non-null and writable.
+            unsafe { *quo = q };
+        }
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, r.to_ldbl()) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_sincosl_bytes(
+        x: *const [u8; 10],
+        sinp: *mut [u8; 10],
+        cosp: *mut [u8; 10],
+    ) {
+        let mode = arch_round_mode();
+        // SAFETY: `x` is readable.
+        let (s, c) = mathl::sincos(Fp128::from_ldbl(unsafe { read_x87(x) }));
+        if !sinp.is_null() {
+            // SAFETY: `sinp` is non-null and writable.
+            unsafe { write_x87(sinp, s.to_ldbl_mode(mode, false)) };
+        }
+        if !cosp.is_null() {
+            // SAFETY: `cosp` is non-null and writable.
+            unsafe { write_x87(cosp, c.to_ldbl_mode(mode, false)) };
+        }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_cabsl_bytes(z: *const X87ComplexSlot, out: *mut [u8; 10]) {
+        // SAFETY: `z` is valid `X87ComplexSlot` and `out` is writable.
+        let (re, im) = unsafe { read_c128_slot(z) };
+        let v = c128_abs(C128::new(Fp128::from_ldbl(re), Fp128::from_ldbl(im))).to_ldbl();
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_cargl_bytes(z: *const X87ComplexSlot, out: *mut [u8; 10]) {
+        // SAFETY: `z` is valid `X87ComplexSlot` and `out` is writable.
+        let (re, im) = unsafe { read_c128_slot(z) };
+        let v = c128_arg(C128::new(Fp128::from_ldbl(re), Fp128::from_ldbl(im))).to_ldbl();
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, v) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_creall_bytes(z: *const X87ComplexSlot, out: *mut [u8; 10]) {
+        // SAFETY: `z` is valid `X87ComplexSlot` and `out` is writable.
+        let (re, _) = unsafe { read_c128_slot(z) };
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, re) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_cimagl_bytes(z: *const X87ComplexSlot, out: *mut [u8; 10]) {
+        // SAFETY: `z` is valid `X87ComplexSlot` and `out` is writable.
+        let (_, im) = unsafe { read_c128_slot(z) };
+        // SAFETY: `out` is writable.
+        unsafe { write_x87(out, im) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_cpowl_bytes(
+        x: *const X87ComplexSlot,
+        y: *const X87ComplexSlot,
+        out: *mut X87ComplexSlot,
+    ) {
+        // SAFETY: `x`, `y` are readable slots, `out` is writable slot.
+        let (xr, xi) = unsafe { read_c128_slot(x) };
+        // SAFETY: `y` is readable slot.
+        let (yr, yi) = unsafe { read_c128_slot(y) };
+        let res = c128_pow(
+            C128::new(Fp128::from_ldbl(xr), Fp128::from_ldbl(xi)),
+            C128::new(Fp128::from_ldbl(yr), Fp128::from_ldbl(yi)),
+        );
+        // SAFETY: `out` is writable slot.
+        unsafe { write_c128_slot(out, res.re.to_ldbl(), res.im.to_ldbl()) };
+    }
+
+    macro_rules! x86_ldbl_unary_rust {
+        ($($c_name:ident => $helper_name:ident => $math_fn:path),* $(,)?) => {
+            $(
+                #[cfg(feature = "export-symbols")]
+                unsafe extern "C" fn $helper_name(x: *const [u8; 10], out: *mut [u8; 10]) {
+                    // SAFETY: `x` and `out` point to 10-byte x87 buffers.
+                    let v = ldbl_unary(unsafe { read_x87(x) }, $math_fn);
+                    // SAFETY: `out` is writable.
+                    unsafe { write_x87(out, v) };
+                }
+
+                #[cfg(feature = "export-symbols")]
+                global_asm!(
+                    concat!(
+                        ".text\n",
+                        ".globl ", stringify!($c_name), "\n",
+                        ".type ", stringify!($c_name), ",@function\n",
+                        stringify!($c_name), ":\n",
+                        "sub rsp, 24\n",
+                        "lea rdi, [rsp + 32]\n",
+                        "lea rsi, [rsp]\n",
+                        "call {helper}\n",
+                        "fld tbyte ptr [rsp]\n",
+                        "add rsp, 24\n",
+                        "ret\n",
+                    ),
+                    helper = sym $helper_name,
+                );
+            )*
+        };
+    }
+
+    macro_rules! x86_ldbl_unary_custom {
+        ($($c_name:ident => $helper_name:ident),* $(,)?) => {
+            $(
+                #[cfg(feature = "export-symbols")]
+                global_asm!(
+                    concat!(
+                        ".text\n",
+                        ".globl ", stringify!($c_name), "\n",
+                        ".type ", stringify!($c_name), ",@function\n",
+                        stringify!($c_name), ":\n",
+                        "sub rsp, 24\n",
+                        "lea rdi, [rsp + 32]\n",
+                        "lea rsi, [rsp]\n",
+                        "call {helper}\n",
+                        "fld tbyte ptr [rsp]\n",
+                        "add rsp, 24\n",
+                        "ret\n",
+                    ),
+                    helper = sym $helper_name,
+                );
+            )*
+        };
+    }
+
+    macro_rules! x86_ldbl_binary_rust {
+        ($($c_name:ident => $helper_name:ident => $math_fn:path),* $(,)?) => {
+            $(
+                #[cfg(feature = "export-symbols")]
+                unsafe extern "C" fn $helper_name(
+                    x: *const [u8; 10],
+                    y: *const [u8; 10],
+                    out: *mut [u8; 10],
+                ) {
+                    // SAFETY: `x`, `y`, `out` point to 10-byte x87 buffers.
+                    let v = ldbl_binary(unsafe { read_x87(x) }, unsafe { read_x87(y) }, $math_fn);
+                    // SAFETY: `out` is writable.
+                    unsafe { write_x87(out, v) };
+                }
+
+                #[cfg(feature = "export-symbols")]
+                global_asm!(
+                    concat!(
+                        ".text\n",
+                        ".globl ", stringify!($c_name), "\n",
+                        ".type ", stringify!($c_name), ",@function\n",
+                        stringify!($c_name), ":\n",
+                        "sub rsp, 24\n",
+                        "lea rdi, [rsp + 32]\n",
+                        "lea rsi, [rsp + 48]\n",
+                        "lea rdx, [rsp]\n",
+                        "call {helper}\n",
+                        "fld tbyte ptr [rsp]\n",
+                        "add rsp, 24\n",
+                        "ret\n",
+                    ),
+                    helper = sym $helper_name,
+                );
+            )*
+        };
+    }
+
+    macro_rules! x86_ldbl_binary_custom {
+        ($($c_name:ident => $helper_name:ident),* $(,)?) => {
+            $(
+                #[cfg(feature = "export-symbols")]
+                global_asm!(
+                    concat!(
+                        ".text\n",
+                        ".globl ", stringify!($c_name), "\n",
+                        ".type ", stringify!($c_name), ",@function\n",
+                        stringify!($c_name), ":\n",
+                        "sub rsp, 24\n",
+                        "lea rdi, [rsp + 32]\n",
+                        "lea rsi, [rsp + 48]\n",
+                        "lea rdx, [rsp]\n",
+                        "call {helper}\n",
+                        "fld tbyte ptr [rsp]\n",
+                        "add rsp, 24\n",
+                        "ret\n",
+                    ),
+                    helper = sym $helper_name,
+                );
+            )*
+        };
+    }
+
+    macro_rules! x86_ldbl_to_int {
+        ($($c_name:ident => $helper_name:ident),* $(,)?) => {
+            $(
+                #[cfg(feature = "export-symbols")]
+                global_asm!(
+                    concat!(
+                        ".text\n",
+                        ".globl ", stringify!($c_name), "\n",
+                        ".type ", stringify!($c_name), ",@function\n",
+                        stringify!($c_name), ":\n",
+                        "lea rdi, [rsp + 8]\n",
+                        "jmp {helper}\n",
+                    ),
+                    helper = sym $helper_name,
+                );
+            )*
+        };
+    }
+
+    macro_rules! x86_ldbl_ptr_out {
+        ($($c_name:ident => $helper_name:ident),* $(,)?) => {
+            $(
+                #[cfg(feature = "export-symbols")]
+                global_asm!(
+                    concat!(
+                        ".text\n",
+                        ".globl ", stringify!($c_name), "\n",
+                        ".type ", stringify!($c_name), ",@function\n",
+                        stringify!($c_name), ":\n",
+                        "sub rsp, 24\n",
+                        "mov rsi, rdi\n",
+                        "lea rdi, [rsp + 32]\n",
+                        "lea rdx, [rsp]\n",
+                        "call {helper}\n",
+                        "fld tbyte ptr [rsp]\n",
+                        "add rsp, 24\n",
+                        "ret\n",
+                    ),
+                    helper = sym $helper_name,
+                );
+            )*
+        };
+    }
+
+    macro_rules! x86_complex_unary {
+        ($($c_name:ident => $helper_name:ident => $math_fn:path),* $(,)?) => {
+            $(
+                #[cfg(feature = "export-symbols")]
+                unsafe extern "C" fn $helper_name(
+                    z: *const X87ComplexSlot,
+                    out: *mut X87ComplexSlot,
+                ) {
+                    // SAFETY: `z` is readable, `out` is writable.
+                    let (re, im) = ldbl_complex_unary(unsafe { read_c128_slot(z) }, $math_fn);
+                    // SAFETY: `out` is writable.
+                    unsafe { write_c128_slot(out, re, im) };
+                }
+
+                #[cfg(feature = "export-symbols")]
+                global_asm!(
+                    concat!(
+                        ".text\n",
+                        ".globl ", stringify!($c_name), "\n",
+                        ".type ", stringify!($c_name), ",@function\n",
+                        stringify!($c_name), ":\n",
+                        "sub rsp, 40\n",
+                        "lea rdi, [rsp + 48]\n",
+                        "lea rsi, [rsp]\n",
+                        "call {helper}\n",
+                        "fld tbyte ptr [rsp + 16]\n",
+                        "fld tbyte ptr [rsp]\n",
+                        "add rsp, 40\n",
+                        "ret\n",
+                    ),
+                    helper = sym $helper_name,
+                );
+            )*
+        };
+    }
+
+    x86_ldbl_unary_rust!(
+        cbrtl => purelibc_cbrtl_bytes => mathl::cbrt,
+        floorl => purelibc_floorl_bytes => mathl::floor,
+        ceill => purelibc_ceill_bytes => mathl::ceil,
+        truncl => purelibc_truncl_bytes => mathl::trunc,
+        roundl => purelibc_roundl_bytes => mathl::round_away,
+        sinl => purelibc_sinl_bytes => mathl::sin,
+        cosl => purelibc_cosl_bytes => mathl::cos,
+        tanl => purelibc_tanl_bytes => mathl::tan,
+        atanl => purelibc_atanl_bytes => mathl::atan,
+        asinl => purelibc_asinl_bytes => mathl::asin,
+        acosl => purelibc_acosl_bytes => mathl::acos,
+        expl => purelibc_expl_bytes => mathl::exp,
+        exp2l => purelibc_exp2l_bytes => mathl::exp2,
+        exp10l => purelibc_exp10l_bytes => mathl::exp10,
+        pow10l => purelibc_pow10l_bytes => mathl::exp10,
+        expm1l => purelibc_expm1l_bytes => mathl::expm1,
+        logl => purelibc_logl_bytes => mathl::log,
+        log2l => purelibc_log2l_bytes => mathl::log2,
+        log10l => purelibc_log10l_bytes => mathl::log10,
+        log1pl => purelibc_log1pl_bytes => mathl::log1p,
+        sinhl => purelibc_sinhl_bytes => mathl::sinh,
+        coshl => purelibc_coshl_bytes => mathl::cosh,
+        tanhl => purelibc_tanhl_bytes => mathl::tanh,
+        asinhl => purelibc_asinhl_bytes => mathl::asinh,
+        acoshl => purelibc_acoshl_bytes => mathl::acosh,
+        atanhl => purelibc_atanhl_bytes => mathl::atanh,
+        erfl => purelibc_erfl_bytes => mathl::erf,
+        erfcl => purelibc_erfcl_bytes => mathl::erfc,
+        tgammal => purelibc_tgammal_bytes => mathl::tgamma,
+    );
+
+    x86_ldbl_unary_custom!(
+        sqrtl => purelibc_sqrtl_bytes,
+        rintl => purelibc_rintl_bytes,
+        nearbyintl => purelibc_nearbyintl_bytes,
+        logbl => purelibc_logbl_bytes,
+        lgammal => purelibc_lgammal_bytes,
+        cabsl => purelibc_cabsl_bytes,
+        cargl => purelibc_cargl_bytes,
+        creall => purelibc_creall_bytes,
+        cimagl => purelibc_cimagl_bytes,
+    );
+
+    x86_ldbl_binary_rust!(
+        fmodl => purelibc_fmodl_bytes => mathl::fmod,
+        atan2l => purelibc_atan2l_bytes => mathl::atan2,
+        powl => purelibc_powl_bytes => mathl::pow,
+        hypotl => purelibc_hypotl_bytes => mathl::hypot,
+    );
+
+    x86_ldbl_binary_custom!(
+        fdiml => purelibc_fdiml_bytes,
+        fmaxl => purelibc_fmaxl_bytes,
+        fminl => purelibc_fminl_bytes,
+        remainderl => purelibc_remainderl_bytes,
+        nextafterl => purelibc_nextafterl_bytes,
+        nexttowardl => purelibc_nextafterl_bytes,
+    );
+
+    x86_ldbl_to_int!(
+        lrintl => purelibc_lrintl_val,
+        llrintl => purelibc_llrintl_val,
+        lroundl => purelibc_lroundl_val,
+        llroundl => purelibc_llroundl_val,
+        ilogbl => purelibc_ilogbl_val,
+    );
+
+    x86_ldbl_ptr_out!(
+        scalblnl => purelibc_scalblnl_bytes,
+        frexpl => purelibc_frexpl_bytes,
+        modfl => purelibc_modfl_bytes,
+        lgammal_r => purelibc_lgammal_r_bytes,
+    );
+
+    x86_complex_unary!(
+        conjl => purelibc_conjl_bytes => c128_conj,
+        cprojl => purelibc_cprojl_bytes => c128_proj,
+        cexpl => purelibc_cexpl_bytes => c128_exp,
+        clogl => purelibc_clogl_bytes => c128_log,
+        csqrtl => purelibc_csqrtl_bytes => c128_sqrt,
+        csinl => purelibc_csinl_bytes => c128_sin,
+        ccosl => purelibc_ccosl_bytes => c128_cos,
+        ctanl => purelibc_ctanl_bytes => c128_tan,
+        casinl => purelibc_casinl_bytes => c128_asin,
+        cacosl => purelibc_cacosl_bytes => c128_acos,
+        catanl => purelibc_catanl_bytes => c128_atan,
+        csinhl => purelibc_csinhl_bytes => c128_sinh,
+        ccoshl => purelibc_ccoshl_bytes => c128_cosh,
+        ctanhl => purelibc_ctanhl_bytes => c128_tanh,
+        casinhl => purelibc_casinhl_bytes => c128_asinh,
+        cacoshl => purelibc_cacoshl_bytes => c128_acosh,
+        catanhl => purelibc_catanhl_bytes => c128_atanh,
+    );
 
     #[cfg(feature = "export-symbols")]
     global_asm!(
@@ -181,7 +1395,86 @@ mod arch {
         "fld tbyte ptr [rsp]",
         "add rsp, 24",
         "ret",
+        ".globl wcstold",
+        ".type wcstold,@function",
+        "wcstold:",
+        "sub rsp, 24",
+        "lea rdx, [rsp]",
+        "call {wcstold_bytes}",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 24",
+        "ret",
+        ".globl nanl",
+        ".type nanl,@function",
+        "nanl:",
+        "sub rsp, 24",
+        "lea rsi, [rsp]",
+        "call {nanl_bytes}",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 24",
+        "ret",
+        ".globl fmal",
+        ".type fmal,@function",
+        "fmal:",
+        "sub rsp, 24",
+        "lea rdi, [rsp + 32]",
+        "lea rsi, [rsp + 48]",
+        "lea rdx, [rsp + 64]",
+        "lea rcx, [rsp]",
+        "call {fmal_bytes}",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 24",
+        "ret",
+        ".globl remquol",
+        ".type remquol,@function",
+        "remquol:",
+        "sub rsp, 24",
+        "mov rdx, rdi",
+        "lea rdi, [rsp + 32]",
+        "lea rsi, [rsp + 48]",
+        "lea rcx, [rsp]",
+        "call {remquol_bytes}",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 24",
+        "ret",
+        ".globl sincosl",
+        ".type sincosl,@function",
+        "sincosl:",
+        "mov rdx, rsi",
+        "mov rsi, rdi",
+        "lea rdi, [rsp + 8]",
+        "jmp {sincosl_bytes}",
+        ".globl nexttoward",
+        ".type nexttoward,@function",
+        "nexttoward:",
+        "lea rdi, [rsp + 8]",
+        "jmp {nexttoward_val}",
+        ".globl nexttowardf",
+        ".type nexttowardf,@function",
+        "nexttowardf:",
+        "lea rdi, [rsp + 8]",
+        "jmp {nexttowardf_val}",
+        ".globl cpowl",
+        ".type cpowl,@function",
+        "cpowl:",
+        "sub rsp, 40",
+        "lea rdi, [rsp + 48]",
+        "lea rsi, [rsp + 80]",
+        "lea rdx, [rsp]",
+        "call {cpowl_bytes}",
+        "fld tbyte ptr [rsp + 16]",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 40",
+        "ret",
         strtold_bytes = sym purelibc_strtold_bytes,
+        wcstold_bytes = sym purelibc_wcstold_bytes,
+        nanl_bytes = sym purelibc_nanl_bytes,
+        fmal_bytes = sym purelibc_fmal_bytes,
+        remquol_bytes = sym purelibc_remquol_bytes,
+        sincosl_bytes = sym purelibc_sincosl_bytes,
+        nexttoward_val = sym purelibc_nexttoward_val,
+        nexttowardf_val = sym purelibc_nexttowardf_val,
+        cpowl_bytes = sym purelibc_cpowl_bytes,
     );
 
     // SysV x86_64 passes `long double` parameters on the stack (`[rsp+8]`, `[rsp+24]`)
@@ -228,9 +1521,11 @@ mod arch {
         ".globl copysignl",
         ".globl fabsl",
         ".globl scalbnl",
+        ".globl ldexpl",
         ".set copysignl, purelibc_copysignl",
         ".set fabsl, purelibc_fabsl",
         ".set scalbnl, purelibc_scalbnl",
+        ".set ldexpl, purelibc_scalbnl",
     );
 
     #[cfg(feature = "export-symbols")]
@@ -238,16 +1533,182 @@ mod arch {
         fn purelibc_copysignl();
         fn purelibc_fabsl();
         fn purelibc_scalbnl();
+        fn ldexpl();
+        fn scalblnl();
         fn strtold();
+        fn wcstold();
+        fn nanl();
+        fn sqrtl();
+        fn cbrtl();
+        fn fmodl();
+        fn floorl();
+        fn ceill();
+        fn truncl();
+        fn roundl();
+        fn rintl();
+        fn nearbyintl();
+        fn lrintl();
+        fn llrintl();
+        fn lroundl();
+        fn llroundl();
+        fn fdiml();
+        fn fmaxl();
+        fn fminl();
+        fn fmal();
+        fn remainderl();
+        fn remquol();
+        fn frexpl();
+        fn modfl();
+        fn ilogbl();
+        fn logbl();
+        fn nextafterl();
+        fn nexttoward();
+        fn nexttowardf();
+        fn nexttowardl();
+        fn sinl();
+        fn cosl();
+        fn tanl();
+        fn atanl();
+        fn atan2l();
+        fn asinl();
+        fn acosl();
+        fn expl();
+        fn exp2l();
+        fn exp10l();
+        fn pow10l();
+        fn expm1l();
+        fn logl();
+        fn log2l();
+        fn log10l();
+        fn log1pl();
+        fn powl();
+        fn sinhl();
+        fn coshl();
+        fn tanhl();
+        fn asinhl();
+        fn acoshl();
+        fn atanhl();
+        fn hypotl();
+        fn erfl();
+        fn erfcl();
+        fn lgammal();
+        fn lgammal_r();
+        fn tgammal();
+        fn sincosl();
+        fn cabsl();
+        fn cargl();
+        fn cimagl();
+        fn creall();
+        fn conjl();
+        fn cprojl();
+        fn cexpl();
+        fn clogl();
+        fn cpowl();
+        fn csqrtl();
+        fn csinl();
+        fn ccosl();
+        fn ctanl();
+        fn casinl();
+        fn cacosl();
+        fn catanl();
+        fn csinhl();
+        fn ccoshl();
+        fn ctanhl();
+        fn casinhl();
+        fn cacoshl();
+        fn catanhl();
     }
 
     #[cfg(feature = "export-symbols")]
     #[used]
-    static KEEP_X87_LDBL: [crate::KeepSym; 4] = [
+    static KEEP_X87_LDBL: [crate::KeepSym; 87] = [
         crate::KeepSym(purelibc_copysignl as *const ()),
         crate::KeepSym(purelibc_fabsl as *const ()),
         crate::KeepSym(purelibc_scalbnl as *const ()),
+        crate::KeepSym(ldexpl as *const ()),
+        crate::KeepSym(scalblnl as *const ()),
         crate::KeepSym(strtold as *const ()),
+        crate::KeepSym(wcstold as *const ()),
+        crate::KeepSym(nanl as *const ()),
+        crate::KeepSym(sqrtl as *const ()),
+        crate::KeepSym(cbrtl as *const ()),
+        crate::KeepSym(fmodl as *const ()),
+        crate::KeepSym(floorl as *const ()),
+        crate::KeepSym(ceill as *const ()),
+        crate::KeepSym(truncl as *const ()),
+        crate::KeepSym(roundl as *const ()),
+        crate::KeepSym(rintl as *const ()),
+        crate::KeepSym(nearbyintl as *const ()),
+        crate::KeepSym(lrintl as *const ()),
+        crate::KeepSym(llrintl as *const ()),
+        crate::KeepSym(lroundl as *const ()),
+        crate::KeepSym(llroundl as *const ()),
+        crate::KeepSym(fdiml as *const ()),
+        crate::KeepSym(fmaxl as *const ()),
+        crate::KeepSym(fminl as *const ()),
+        crate::KeepSym(fmal as *const ()),
+        crate::KeepSym(remainderl as *const ()),
+        crate::KeepSym(remquol as *const ()),
+        crate::KeepSym(frexpl as *const ()),
+        crate::KeepSym(modfl as *const ()),
+        crate::KeepSym(ilogbl as *const ()),
+        crate::KeepSym(logbl as *const ()),
+        crate::KeepSym(nextafterl as *const ()),
+        crate::KeepSym(nexttoward as *const ()),
+        crate::KeepSym(nexttowardf as *const ()),
+        crate::KeepSym(nexttowardl as *const ()),
+        crate::KeepSym(sinl as *const ()),
+        crate::KeepSym(cosl as *const ()),
+        crate::KeepSym(tanl as *const ()),
+        crate::KeepSym(atanl as *const ()),
+        crate::KeepSym(atan2l as *const ()),
+        crate::KeepSym(asinl as *const ()),
+        crate::KeepSym(acosl as *const ()),
+        crate::KeepSym(expl as *const ()),
+        crate::KeepSym(exp2l as *const ()),
+        crate::KeepSym(exp10l as *const ()),
+        crate::KeepSym(pow10l as *const ()),
+        crate::KeepSym(expm1l as *const ()),
+        crate::KeepSym(logl as *const ()),
+        crate::KeepSym(log2l as *const ()),
+        crate::KeepSym(log10l as *const ()),
+        crate::KeepSym(log1pl as *const ()),
+        crate::KeepSym(powl as *const ()),
+        crate::KeepSym(sinhl as *const ()),
+        crate::KeepSym(coshl as *const ()),
+        crate::KeepSym(tanhl as *const ()),
+        crate::KeepSym(asinhl as *const ()),
+        crate::KeepSym(acoshl as *const ()),
+        crate::KeepSym(atanhl as *const ()),
+        crate::KeepSym(hypotl as *const ()),
+        crate::KeepSym(erfl as *const ()),
+        crate::KeepSym(erfcl as *const ()),
+        crate::KeepSym(lgammal as *const ()),
+        crate::KeepSym(lgammal_r as *const ()),
+        crate::KeepSym(tgammal as *const ()),
+        crate::KeepSym(sincosl as *const ()),
+        crate::KeepSym(cabsl as *const ()),
+        crate::KeepSym(cargl as *const ()),
+        crate::KeepSym(cimagl as *const ()),
+        crate::KeepSym(creall as *const ()),
+        crate::KeepSym(conjl as *const ()),
+        crate::KeepSym(cprojl as *const ()),
+        crate::KeepSym(cexpl as *const ()),
+        crate::KeepSym(clogl as *const ()),
+        crate::KeepSym(cpowl as *const ()),
+        crate::KeepSym(csqrtl as *const ()),
+        crate::KeepSym(csinl as *const ()),
+        crate::KeepSym(ccosl as *const ()),
+        crate::KeepSym(ctanl as *const ()),
+        crate::KeepSym(casinl as *const ()),
+        crate::KeepSym(cacosl as *const ()),
+        crate::KeepSym(catanl as *const ()),
+        crate::KeepSym(csinhl as *const ()),
+        crate::KeepSym(ccoshl as *const ()),
+        crate::KeepSym(ctanhl as *const ()),
+        crate::KeepSym(casinhl as *const ()),
+        crate::KeepSym(cacoshl as *const ()),
+        crate::KeepSym(catanhl as *const ()),
     ];
 }
 

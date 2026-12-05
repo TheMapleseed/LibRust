@@ -2,7 +2,7 @@
 
 use core::ffi::c_int;
 
-use pure_syscall::{nr, syscall6};
+use pure_syscall::nr;
 pub use purelibc_core::io_events::{FD_SETSIZE, fd_set};
 use purelibc_core::io_events::{fd_clr_bit, fd_isset_bit, fd_set_bit, fd_zero};
 
@@ -64,12 +64,12 @@ pub unsafe extern "C" fn FD_CLR(fd: c_int, set: *mut fd_set) {
 /// `set` must point to a valid `fd_set`.
 #[allow(non_snake_case)]
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn FD_ISSET(fd: c_int, set: *const fd_set) -> bool {
+pub unsafe extern "C" fn FD_ISSET(fd: c_int, set: *const fd_set) -> c_int {
     if set.is_null() {
-        return false;
+        return 0;
     }
     // SAFETY: `set` is non-null and readable.
-    fd_isset_bit(fd, unsafe { &*set })
+    c_int::from(fd_isset_bit(fd, unsafe { &*set }))
 }
 
 /// Monitors descriptor sets with nanosecond timeout and temporary signal mask (`pselect(2)`).
@@ -111,7 +111,7 @@ pub unsafe extern "C" fn pselect(
     };
     // SAFETY: pointers and `PselectSigMask` match Linux `pselect6(2)` ABI.
     let raw = unsafe {
-        syscall6(
+        crate::pthread::syscall_cp(
             nr::PSELECT6,
             nfds as usize,
             readfds as usize,
@@ -153,7 +153,7 @@ pub unsafe extern "C" fn select(
     };
     // SAFETY: forwarded to `pselect6(2)`.
     let raw = unsafe {
-        syscall6(
+        crate::pthread::syscall_cp(
             nr::PSELECT6,
             nfds as usize,
             readfds as usize,
@@ -203,7 +203,7 @@ mod tests {
                 &mut tv,
             );
             assert_eq!(n, 1);
-            assert!(FD_ISSET(fds[0], &rfds));
+            assert_ne!(FD_ISSET(fds[0], &rfds), 0);
             assert_eq!(close(fds[0]), 0);
             assert_eq!(close(fds[1]), 0);
         }

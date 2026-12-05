@@ -4,7 +4,7 @@ use core::ffi::c_int;
 use core::str::FromStr;
 
 use crate::errno::ERANGE;
-use crate::ldbl::{LongDouble, dec_to_ldbl, pack_ldbl};
+use crate::ldbl::{LongDouble, dec_to_f32, dec_to_ldbl, pack_f32, pack_ldbl};
 
 #[inline]
 const fn is_c_space(b: u8) -> bool {
@@ -390,6 +390,283 @@ pub fn parse_f64_slice(bytes: &[u8]) -> ParsedF64 {
     }
 
     ParsedF64 {
+        value: 0.0,
+        consumed: 0,
+        errno: None,
+    }
+}
+
+/// Parsed `f32` result from a byte slice.
+#[derive(Clone, Copy, Debug)]
+pub struct ParsedF32 {
+    /// Parsed `f32` value (`0.0` if no valid subject sequence).
+    pub value: f32,
+    /// Bytes consumed (`0` if no valid subject sequence).
+    pub consumed: usize,
+    /// Optional `errno` (`ERANGE` on overflow/underflow).
+    pub errno: Option<c_int>,
+}
+
+fn parse_hex_f32(s: &[u8], neg: bool) -> Option<(f32, usize, bool)> {
+    let mut i = 0usize;
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    let mut sig: u64 = 0;
+    let mut sticky = false;
+    let mut exp2: i32 = 0;
+
+    while i < s.len() {
+        let b = s[i];
+        if b == b'.' && !saw_dot {
+            saw_dot = true;
+            i += 1;
+            continue;
+        }
+        if let Some(d) = hex_val(b) {
+            saw_digit = true;
+            if sig == 0 && d == 0 {
+                if saw_dot {
+                    exp2 = exp2.saturating_sub(4);
+                }
+            } else if sig < (1u64 << 59) {
+                sig = (sig << 4) | u64::from(d);
+                if saw_dot {
+                    exp2 = exp2.saturating_sub(4);
+                }
+            } else {
+                if d != 0 {
+                    sticky = true;
+                }
+                if !saw_dot {
+                    exp2 = exp2.saturating_add(4);
+                }
+            }
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+
+    if i < s.len() && (s[i] == b'p' || s[i] == b'P') {
+        let save = i;
+        i += 1;
+        let mut eneg = false;
+        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+            eneg = s[i] == b'-';
+            i += 1;
+        }
+        let exp_start = i;
+        let mut pexp: i64 = 0;
+        while i < s.len() && s[i].is_ascii_digit() {
+            pexp = pexp
+                .saturating_mul(10)
+                .saturating_add(i64::from(s[i] - b'0'));
+            i += 1;
+        }
+        if i == exp_start {
+            i = save;
+        } else {
+            let delta = pexp.min(50_000) as i32;
+            exp2 = if eneg {
+                exp2.saturating_sub(delta)
+            } else {
+                exp2.saturating_add(delta)
+            };
+        }
+    }
+
+    if sig == 0 {
+        return Some((if neg { -0.0 } else { 0.0 }, i, false));
+    }
+    if exp2 > 5000 {
+        return Some((
+            if neg {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            },
+            i,
+            true,
+        ));
+    }
+    if exp2 < -5000 {
+        return Some((if neg { -0.0 } else { 0.0 }, i, true));
+    }
+    let (val, range_err) = pack_f32(neg, sig, exp2, sticky);
+    Some((val, i, range_err))
+}
+
+fn parse_dec_f32(s: &[u8], neg: bool) -> Option<(f32, usize, bool)> {
+    let mut i = 0usize;
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    let mut seen_nz = false;
+    let mut digits = [0u8; 804];
+    let mut ndig = 0usize;
+    let mut sticky_tail = false;
+    let mut frac_digits: i64 = 0;
+
+    while i < s.len() {
+        let b = s[i];
+        if b.is_ascii_digit() {
+            saw_digit = true;
+            if !seen_nz && b == b'0' {
+                if saw_dot {
+                    frac_digits = frac_digits.saturating_add(1);
+                }
+            } else {
+                seen_nz = true;
+                if ndig < 800 {
+                    digits[ndig] = b;
+                    ndig += 1;
+                    if saw_dot {
+                        frac_digits = frac_digits.saturating_add(1);
+                    }
+                } else {
+                    if b != b'0' {
+                        sticky_tail = true;
+                    }
+                    if !saw_dot {
+                        frac_digits = frac_digits.saturating_sub(1);
+                    }
+                }
+            }
+            i += 1;
+        } else if b == b'.' && !saw_dot {
+            saw_dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+
+    let mut orig_exp: i64 = 0;
+    if i < s.len() && (s[i] == b'e' || s[i] == b'E') {
+        let save = i;
+        i += 1;
+        let mut eneg = false;
+        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+            eneg = s[i] == b'-';
+            i += 1;
+        }
+        let exp_start = i;
+        while i < s.len() && s[i].is_ascii_digit() {
+            orig_exp = orig_exp
+                .saturating_mul(10)
+                .saturating_add(i64::from(s[i] - b'0'));
+            i += 1;
+        }
+        if i == exp_start {
+            i = save;
+            orig_exp = 0;
+        } else if eneg {
+            orig_exp = -orig_exp;
+        }
+    }
+
+    if ndig == 0 {
+        return Some((if neg { -0.0 } else { 0.0 }, i, false));
+    }
+    let mut p10 = orig_exp.saturating_sub(frac_digits);
+    if sticky_tail {
+        digits[ndig] = b'1';
+        ndig += 1;
+        p10 = p10.saturating_sub(1);
+    }
+    if p10 > 5000 {
+        return Some((
+            if neg {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            },
+            i,
+            true,
+        ));
+    }
+    if p10 < -5000 {
+        return Some((if neg { -0.0 } else { 0.0 }, i, true));
+    }
+    let (val, range_err) = dec_to_f32(&digits[..ndig], p10 as i32, neg);
+    Some((val, i, range_err))
+}
+
+/// Parses an IEEE-754 `float` from a byte slice with exact single-rounding (`strtof`).
+pub fn parse_f32_slice(bytes: &[u8]) -> ParsedF32 {
+    let mut i = 0usize;
+    while i < bytes.len() && is_c_space(bytes[i]) {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+        neg = bytes[i] == b'-';
+        i += 1;
+    }
+
+    let rest = &bytes[i..];
+
+    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"inf") {
+        let adv = if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"infinity") {
+            8
+        } else {
+            3
+        };
+        return ParsedF32 {
+            value: if neg {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            },
+            consumed: i + adv,
+            errno: None,
+        };
+    }
+
+    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"nan") {
+        let mut adv = 3usize;
+        if rest.get(3) == Some(&b'(') {
+            let mut j = 4usize;
+            while j < rest.len() && (rest[j].is_ascii_alphanumeric() || rest[j] == b'_') {
+                j += 1;
+            }
+            if j < rest.len() && rest[j] == b')' {
+                adv = j + 1;
+            }
+        }
+        return ParsedF32 {
+            value: if neg { -f32::NAN } else { f32::NAN },
+            consumed: i + adv,
+            errno: None,
+        };
+    }
+
+    if rest.len() >= 2
+        && rest[0] == b'0'
+        && (rest[1] == b'x' || rest[1] == b'X')
+        && let Some((val, consumed, range_err)) = parse_hex_f32(&rest[2..], neg)
+    {
+        return ParsedF32 {
+            value: val,
+            consumed: i + 2 + consumed,
+            errno: range_err.then_some(ERANGE),
+        };
+    }
+
+    if let Some((val, consumed, range_err)) = parse_dec_f32(rest, neg) {
+        return ParsedF32 {
+            value: val,
+            consumed: i + consumed,
+            errno: range_err.then_some(ERANGE),
+        };
+    }
+
+    ParsedF32 {
         value: 0.0,
         consumed: 0,
         errno: None,

@@ -3,13 +3,15 @@
 use core::ffi::{c_char, c_int, c_uint, c_ulong};
 use core::ptr::null_mut;
 
-pub use purelibc_core::net::IF_NAMESIZE;
+pub use purelibc_core::net::{IF_NAMESIZE, if_nameindex as c_if_nameindex};
 
-use crate::errno::{EFAULT, ENODEV, ENXIO, set_errno};
+use crate::errno::{EFAULT, ENODEV, ENOMEM, ENXIO, set_errno};
+use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_RDONLY, openat_raw};
 use crate::ffi::cstr;
+use crate::malloc::{free, malloc};
 use crate::sys::ioctl::ioctl;
 use crate::sys::socket::{AF_INET, SOCK_CLOEXEC, SOCK_DGRAM, socket};
-use crate::unistd::close;
+use crate::unistd::{close, read};
 
 const SIOCGIFNAME: c_ulong = 0x8910;
 const SIOCGIFINDEX: c_ulong = 0x8933;
@@ -113,6 +115,124 @@ pub unsafe extern "C" fn if_indextoname(ifindex: c_uint, ifname: *mut c_char) ->
         core::ptr::copy_nonoverlapping(req.ifr_name.as_ptr().cast::<c_char>(), ifname, IF_NAMESIZE);
     }
     ifname
+}
+
+/// Returns an array of all local network interface index/name entries (`if_nameindex(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn if_nameindex() -> *mut c_if_nameindex {
+    const MAX_IFACES: usize = 64;
+    let mut items: [(c_uint, [u8; IF_NAMESIZE], usize); MAX_IFACES] =
+        [(0, [0; IF_NAMESIZE], 0); MAX_IFACES];
+    let mut count = 0usize;
+
+    // SAFETY: static NUL-terminated path literal.
+    let fd = unsafe { openat_raw(AT_FDCWD, c"/proc/net/dev".as_ptr(), O_RDONLY | O_CLOEXEC, 0) };
+    if fd >= 0 {
+        let mut raw = [0u8; 8192];
+        let mut total = 0usize;
+        while total < raw.len() {
+            // SAFETY: `raw[total..]` is writable.
+            let n = unsafe { read(fd, raw.as_mut_ptr().add(total).cast(), raw.len() - total) };
+            if n <= 0 {
+                break;
+            }
+            total += n as usize;
+        }
+        // SAFETY: `fd` was opened above.
+        let _ = unsafe { close(fd) };
+
+        for (line_idx, line) in raw[..total].split(|&b| b == b'\n').enumerate() {
+            if line_idx < 2 || count >= MAX_IFACES {
+                continue;
+            }
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
+                continue;
+            };
+            let trimmed = {
+                let mut s = &line[..colon];
+                while let Some((&first, rest)) = s.split_first() {
+                    if first == b' ' || first == b'\t' {
+                        s = rest;
+                    } else {
+                        break;
+                    }
+                }
+                s
+            };
+            if trimmed.is_empty() || trimmed.len() >= IF_NAMESIZE {
+                continue;
+            }
+            let mut name_buf = [0u8; IF_NAMESIZE];
+            name_buf[..trimmed.len()].copy_from_slice(trimmed);
+            // SAFETY: `name_buf` is NUL-terminated.
+            let idx = unsafe { if_nametoindex(name_buf.as_ptr().cast()) };
+            if idx != 0 {
+                items[count] = (idx, name_buf, trimmed.len());
+                count += 1;
+            }
+        }
+    } else {
+        for idx in 1..=(MAX_IFACES as c_uint) {
+            let mut name_buf = [0 as c_char; IF_NAMESIZE];
+            // SAFETY: `name_buf` has `IF_NAMESIZE` writable bytes.
+            if unsafe { if_indextoname(idx, name_buf.as_mut_ptr()) }.is_null() {
+                continue;
+            }
+            let mut bytes = [0u8; IF_NAMESIZE];
+            let mut len = 0usize;
+            while len < IF_NAMESIZE - 1 && name_buf[len] != 0 {
+                bytes[len] = name_buf[len].to_ne_bytes()[0];
+                len += 1;
+            }
+            items[count] = (idx, bytes, len);
+            count += 1;
+        }
+    }
+
+    let hdr_bytes = (count + 1) * core::mem::size_of::<c_if_nameindex>();
+    let str_bytes: usize = items[..count].iter().map(|it| it.2 + 1).sum();
+    let total_bytes = hdr_bytes + str_bytes;
+    let mem = malloc(total_bytes).cast::<u8>();
+    if mem.is_null() {
+        set_errno(ENOMEM);
+        return null_mut();
+    }
+
+    let arr = mem.cast::<c_if_nameindex>();
+    // SAFETY: `hdr_bytes < total_bytes` within `malloc` block.
+    let mut str_cursor = unsafe { mem.add(hdr_bytes) };
+    for (i, &(idx, ref name_bytes, len)) in items[..count].iter().enumerate() {
+        // SAFETY: `str_cursor` has `len + 1` writable bytes inside `mem`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(name_bytes.as_ptr(), str_cursor, len + 1);
+            *arr.add(i) = c_if_nameindex {
+                if_index: idx,
+                if_name: str_cursor.cast(),
+            };
+            str_cursor = str_cursor.add(len + 1);
+        }
+    }
+    // SAFETY: sentinel `{0, NULL}` at `arr[count]`.
+    unsafe {
+        *arr.add(count) = c_if_nameindex {
+            if_index: 0,
+            if_name: null_mut(),
+        };
+    }
+    arr
+}
+
+/// Frees an array returned by [`if_nameindex`] (`if_freenameindex(3)`).
+///
+/// # Safety
+///
+/// `ptr` must be null or a pointer returned by [`if_nameindex`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn if_freenameindex(ptr: *mut c_if_nameindex) {
+    if !ptr.is_null() {
+        // SAFETY: `ptr` came from `malloc` inside `if_nameindex`.
+        unsafe { free(ptr.cast()) };
+    }
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use core::ptr::null_mut;
 use purelibc_alloc::{free, malloc};
 use purelibc_core::pattern::{
     CharBitmap, MAX_REGEX_CLASSES, MAX_REGEX_INSTS, PikeThread, RegInst, RegexMeta, RegexScratch,
-    compile_regex, exec_regex, regerror_bytes,
+    compile_regex_locale, exec_regex, regerror_bytes,
 };
 pub use purelibc_core::pattern::{
     REG_BADBR, REG_BADPAT, REG_BADRPT, REG_EBRACE, REG_EBRACK, REG_ECOLLATE, REG_ECTYPE,
@@ -55,9 +55,10 @@ pub unsafe extern "C" fn regcomp(
     }
     // SAFETY: `compiled` is uniquely owned and writable.
     let meta = match unsafe {
-        compile_regex(
+        compile_regex_locale(
             pat,
             cflags,
+            crate::locale::is_utf8_locale(),
             &mut (*compiled).insts,
             &mut (*compiled).classes,
         )

@@ -2,6 +2,7 @@
 #ifndef _LOCALE_H
 #define _LOCALE_H
 
+#include <bits/locale_t.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -29,9 +30,6 @@ extern "C" {
 #define LC_MONETARY_MASK (1U << LC_MONETARY)
 #define LC_MESSAGES_MASK (1U << LC_MESSAGES)
 #define LC_ALL_MASK 0x1fbfU
-
-typedef struct _PURELIBC_LOCALE *locale_t;
-#define LC_GLOBAL_LOCALE ((locale_t)(-1L))
 
 struct lconv {
     char *decimal_point;

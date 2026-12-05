@@ -14,6 +14,9 @@ pub struct SpinLock<T> {
     value: UnsafeCell<T>,
 }
 
+/// Compatibility alias for [`SpinLock`].
+pub type Mutex<T> = SpinLock<T>;
+
 // SAFETY: `value` is only reachable through a `SpinGuard`, and a guard exists only
 // while `locked` is held. So at most one thread can access `value` at a time.
 // `T: Send` is required because the value may move between threads.

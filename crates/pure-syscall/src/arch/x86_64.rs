@@ -49,6 +49,12 @@ pub mod nr {
     pub const MSYNC: usize = 26;
     /// `madvise(2)`.
     pub const MADVISE: usize = 28;
+    /// `shmget(2)`.
+    pub const SHMGET: usize = 29;
+    /// `shmat(2)`.
+    pub const SHMAT: usize = 30;
+    /// `shmctl(2)`.
+    pub const SHMCTL: usize = 31;
     /// `dup(2)`.
     pub const DUP: usize = 32;
     /// `dup2(2)`.
@@ -57,6 +63,12 @@ pub mod nr {
     pub const PAUSE: usize = 34;
     /// `nanosleep(2)`.
     pub const NANOSLEEP: usize = 35;
+    /// `getitimer(2)`.
+    pub const GETITIMER: usize = 36;
+    /// `alarm(2)`.
+    pub const ALARM: usize = 37;
+    /// `setitimer(2)`.
+    pub const SETITIMER: usize = 38;
     /// `getpid(2)`.
     pub const GETPID: usize = 39;
     /// `sendfile(2)`.
@@ -107,6 +119,22 @@ pub mod nr {
     pub const KILL: usize = 62;
     /// `uname(2)`.
     pub const UNAME: usize = 63;
+    /// `semget(2)`.
+    pub const SEMGET: usize = 64;
+    /// `semop(2)`.
+    pub const SEMOP: usize = 65;
+    /// `semctl(2)`.
+    pub const SEMCTL: usize = 66;
+    /// `shmdt(2)`.
+    pub const SHMDT: usize = 67;
+    /// `msgget(2)`.
+    pub const MSGGET: usize = 68;
+    /// `msgsnd(2)`.
+    pub const MSGSND: usize = 69;
+    /// `msgrcv(2)`.
+    pub const MSGRCV: usize = 70;
+    /// `msgctl(2)`.
+    pub const MSGCTL: usize = 71;
     /// `fcntl(2)`.
     pub const FCNTL: usize = 72;
     /// `flock(2)`.
@@ -135,6 +163,8 @@ pub mod nr {
     pub const GETTIMEOFDAY: usize = 96;
     /// `getrusage(2)`.
     pub const GETRUSAGE: usize = 98;
+    /// `times(2)`.
+    pub const TIMES: usize = 100;
     /// `getuid(2)`.
     pub const GETUID: usize = 102;
     /// `getgid(2)`.
@@ -153,10 +183,18 @@ pub mod nr {
     pub const GETPPID: usize = 110;
     /// `setsid(2)`.
     pub const SETSID: usize = 112;
+    /// `setreuid(2)`.
+    pub const SETREUID: usize = 113;
+    /// `setregid(2)`.
+    pub const SETREGID: usize = 114;
     /// `getgroups(2)`.
     pub const GETGROUPS: usize = 115;
     /// `setgroups(2)`.
     pub const SETGROUPS: usize = 116;
+    /// `setresuid(2)`.
+    pub const SETRESUID: usize = 117;
+    /// `setresgid(2)`.
+    pub const SETRESGID: usize = 119;
     /// `getpgid(2)`.
     pub const GETPGID: usize = 121;
     /// `getsid(2)`.
@@ -165,6 +203,8 @@ pub mod nr {
     pub const RT_SIGPENDING: usize = 127;
     /// `rt_sigtimedwait(2)`.
     pub const RT_SIGTIMEDWAIT: usize = 128;
+    /// `rt_sigqueueinfo(2)`.
+    pub const RT_SIGQUEUEINFO: usize = 129;
     /// `rt_sigsuspend(2)`.
     pub const RT_SIGSUSPEND: usize = 130;
     /// `sigaltstack(2)`.
@@ -173,6 +213,14 @@ pub mod nr {
     pub const STATFS: usize = 137;
     /// `fstatfs(2)`.
     pub const FSTATFS: usize = 138;
+    /// `getpriority(2)`.
+    pub const GETPRIORITY: usize = 140;
+    /// `setpriority(2)`.
+    pub const SETPRIORITY: usize = 141;
+    /// `sched_setparam(2)`.
+    pub const SCHED_SETPARAM: usize = 142;
+    /// `sched_getparam(2)`.
+    pub const SCHED_GETPARAM: usize = 143;
     /// `sched_setscheduler(2)`.
     pub const SCHED_SETSCHEDULER: usize = 144;
     /// `sched_getscheduler(2)`.
@@ -181,6 +229,16 @@ pub mod nr {
     pub const SCHED_GET_PRIORITY_MAX: usize = 146;
     /// `sched_get_priority_min(2)`.
     pub const SCHED_GET_PRIORITY_MIN: usize = 147;
+    /// `sched_rr_get_interval(2)`.
+    pub const SCHED_RR_GET_INTERVAL: usize = 148;
+    /// `mlock(2)`.
+    pub const MLOCK: usize = 149;
+    /// `munlock(2)`.
+    pub const MUNLOCK: usize = 150;
+    /// `mlockall(2)`.
+    pub const MLOCKALL: usize = 151;
+    /// `munlockall(2)`.
+    pub const MUNLOCKALL: usize = 152;
     /// `prctl(2)`.
     pub const PRCTL: usize = 157;
     /// `arch_prctl(2)`.
@@ -207,6 +265,22 @@ pub mod nr {
     pub const GETDENTS64: usize = 217;
     /// `set_tid_address(2)`.
     pub const SET_TID_ADDRESS: usize = 218;
+    /// `semtimedop(2)`.
+    pub const SEMTIMEDOP: usize = 220;
+    /// `fadvise64(2)`.
+    pub const FADVISE64: usize = 221;
+    /// `timer_create(2)`.
+    pub const TIMER_CREATE: usize = 222;
+    /// `timer_settime(2)`.
+    pub const TIMER_SETTIME: usize = 223;
+    /// `timer_gettime(2)`.
+    pub const TIMER_GETTIME: usize = 224;
+    /// `timer_getoverrun(2)`.
+    pub const TIMER_GETOVERRUN: usize = 225;
+    /// `timer_delete(2)`.
+    pub const TIMER_DELETE: usize = 226;
+    /// `clock_settime(2)`.
+    pub const CLOCK_SETTIME: usize = 227;
     /// `clock_gettime(2)`.
     pub const CLOCK_GETTIME: usize = 228;
     /// `clock_getres(2)`.
@@ -221,6 +295,20 @@ pub mod nr {
     pub const EPOLL_CTL: usize = 233;
     /// `tgkill(2)`.
     pub const TGKILL: usize = 234;
+    /// `utimes(2)`.
+    pub const UTIMES: usize = 235;
+    /// `mq_open(2)`.
+    pub const MQ_OPEN: usize = 240;
+    /// `mq_unlink(2)`.
+    pub const MQ_UNLINK: usize = 241;
+    /// `mq_timedsend(2)`.
+    pub const MQ_TIMEDSEND: usize = 242;
+    /// `mq_timedreceive(2)`.
+    pub const MQ_TIMEDRECEIVE: usize = 243;
+    /// `mq_notify(2)`.
+    pub const MQ_NOTIFY: usize = 244;
+    /// `mq_getsetattr(2)`.
+    pub const MQ_GETSETATTR: usize = 245;
     /// `waitid(2)`.
     pub const WAITID: usize = 247;
     /// `inotify_init(2)`.
@@ -233,6 +321,8 @@ pub mod nr {
     pub const OPENAT: usize = 257;
     /// `mkdirat(2)`.
     pub const MKDIRAT: usize = 258;
+    /// `mknodat(2)`.
+    pub const MKNODAT: usize = 259;
     /// `fchownat(2)`.
     pub const FCHOWNAT: usize = 260;
     /// `newfstatat(2)`.
@@ -255,6 +345,10 @@ pub mod nr {
     pub const PSELECT6: usize = 270;
     /// `ppoll(2)`.
     pub const PPOLL: usize = 271;
+    /// `set_robust_list(2)`.
+    pub const SET_ROBUST_LIST: usize = 273;
+    /// `get_robust_list(2)`.
+    pub const GET_ROBUST_LIST: usize = 274;
     /// `splice(2)`.
     pub const SPLICE: usize = 275;
     /// `utimensat(2)`.
@@ -267,6 +361,8 @@ pub mod nr {
     pub const TIMERFD_CREATE: usize = 283;
     /// `eventfd(2)`.
     pub const EVENTFD: usize = 284;
+    /// `fallocate(2)`.
+    pub const FALLOCATE: usize = 285;
     /// `timerfd_settime(2)`.
     pub const TIMERFD_SETTIME: usize = 286;
     /// `timerfd_gettime(2)`.
@@ -301,6 +397,10 @@ pub mod nr {
     pub const GETRANDOM: usize = 318;
     /// `memfd_create(2)`.
     pub const MEMFD_CREATE: usize = 319;
+    /// `execveat(2)`.
+    pub const EXECVEAT: usize = 322;
+    /// `mlock2(2)`.
+    pub const MLOCK2: usize = 325;
     /// `copy_file_range(2)`.
     pub const COPY_FILE_RANGE: usize = 326;
     /// `statx(2)`.

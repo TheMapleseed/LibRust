@@ -3,70 +3,12 @@
 use core::arch::global_asm;
 use core::ffi::{c_char, c_int, c_ulong};
 
-#[cfg(target_arch = "x86_64")]
-use pure_syscall::syscall2;
 use pure_syscall::{nr, syscall0, syscall1, syscall3};
 use purelibc_core::signal::SIGABRT;
 
 /// Stack-smashing canary used by C compilers with `-fstack-protector*`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub static mut __stack_chk_guard: usize = 0x0000_0aff_0a0d_5a00;
-
-/// Minimal x86_64 Linux TCB header placed at `%fs:0` so compiler-generated
-/// `-fstack-protector*` checks (`mov %fs:0x28, ...`) succeed in static binaries.
-#[cfg(target_arch = "x86_64")]
-#[repr(C, align(16))]
-struct X86TcbHead {
-    tcb: usize,
-    dtv: usize,
-    self_ptr: usize,
-    multiple_threads: i32,
-    gscope_flag: i32,
-    sysinfo: usize,
-    stack_guard: usize,
-    pointer_guard: usize,
-}
-
-#[cfg(target_arch = "x86_64")]
-const _: () = {
-    assert!(core::mem::offset_of!(X86TcbHead, stack_guard) == 0x28);
-};
-
-#[cfg(target_arch = "x86_64")]
-static mut MAIN_TCB: X86TcbHead = X86TcbHead {
-    tcb: 0,
-    dtv: 0,
-    self_ptr: 0,
-    multiple_threads: 0,
-    gscope_flag: 0,
-    sysinfo: 0,
-    stack_guard: 0x0000_0aff_0a0d_5a00,
-    pointer_guard: 0,
-};
-
-#[cfg(target_arch = "x86_64")]
-const ARCH_SET_FS: usize = 0x1002;
-
-/// Installs the x86_64 `%fs` base TCB header with the active stack guard canary.
-///
-/// # Safety
-///
-/// Must only run during single-threaded process startup before `.init_array` or `main`.
-#[cfg(target_arch = "x86_64")]
-unsafe fn install_arch_tcb(guard: usize) {
-    let tcb_ptr = (&raw mut MAIN_TCB) as usize;
-    // SAFETY: called once during single-threaded `_start` before any threads or C code run.
-    unsafe {
-        MAIN_TCB.tcb = tcb_ptr;
-        MAIN_TCB.self_ptr = tcb_ptr;
-        MAIN_TCB.stack_guard = guard;
-        MAIN_TCB.pointer_guard = guard.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
-        let _ = syscall2(nr::ARCH_PRCTL, ARCH_SET_FS, tcb_ptr);
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-unsafe fn install_arch_tcb(_guard: usize) {}
 
 /// DSO handle marker expected by `__cxa_atexit` / C++ ABI.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
@@ -186,7 +128,7 @@ unsafe extern "C" fn start_main(sp: *const usize) -> ! {
         if canary != 0 {
             __stack_chk_guard = canary;
         }
-        install_arch_tcb(__stack_chk_guard);
+        crate::tls::init_main_tls(aux_ptr, __stack_chk_guard);
 
         let init_start = (&raw const __init_array_start).cast::<extern "C" fn()>();
         let init_end = (&raw const __init_array_end).cast::<extern "C" fn()>();

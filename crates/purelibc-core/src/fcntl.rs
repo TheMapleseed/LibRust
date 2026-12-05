@@ -26,10 +26,32 @@ pub const O_NONBLOCK: c_int = 0o4000;
 pub const O_DSYNC: c_int = 0o10000;
 /// Synchronized file integrity writes.
 pub const O_SYNC: c_int = 0o4010000;
+/// Synchronized read/write I/O data integrity (`O_RSYNC`).
+pub const O_RSYNC: c_int = O_SYNC;
+/// Initialize terminal device attributes (`O_TTY_INIT`, no-op on Linux).
+pub const O_TTY_INIT: c_int = 0;
+/// Open for execute only (`O_EXEC`, mapped to `O_PATH` on Linux).
+pub const O_EXEC: c_int = O_PATH;
+/// Open directory for search only (`O_SEARCH`, mapped to `O_PATH` on Linux).
+pub const O_SEARCH: c_int = O_PATH;
+
 /// Close the descriptor automatically on `execve`.
 pub const O_CLOEXEC: c_int = 0o2000000;
 /// Obtain a descriptor for path resolution only.
 pub const O_PATH: c_int = 0o10000000;
+
+/// Normal file access pattern (`POSIX_FADV_NORMAL`).
+pub const POSIX_FADV_NORMAL: c_int = 0;
+/// Random file access pattern (`POSIX_FADV_RANDOM`).
+pub const POSIX_FADV_RANDOM: c_int = 1;
+/// Sequential file access pattern (`POSIX_FADV_SEQUENTIAL`).
+pub const POSIX_FADV_SEQUENTIAL: c_int = 2;
+/// Expect data soon (`POSIX_FADV_WILLNEED`).
+pub const POSIX_FADV_WILLNEED: c_int = 3;
+/// Data will not be accessed soon (`POSIX_FADV_DONTNEED`).
+pub const POSIX_FADV_DONTNEED: c_int = 4;
+/// Access specified data once (`POSIX_FADV_NOREUSE`).
+pub const POSIX_FADV_NOREUSE: c_int = 5;
 
 /// Fail unless the path is a directory (architecture-specific value on Linux).
 #[cfg(target_arch = "x86_64")]

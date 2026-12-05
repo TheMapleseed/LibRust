@@ -2,7 +2,7 @@
 
 use core::ffi::c_int;
 
-use pure_syscall::{nr, syscall5};
+use pure_syscall::nr;
 pub use purelibc_core::io_events::{
     POLLERR, POLLHUP, POLLIN, POLLMSG, POLLNVAL, POLLOUT, POLLPRI, POLLRDBAND, POLLRDHUP,
     POLLRDNORM, POLLWRBAND, POLLWRNORM, nfds_t, pollfd,
@@ -35,13 +35,14 @@ pub unsafe extern "C" fn ppoll(
         .map_or(0, |t| core::ptr::from_mut(t) as usize);
     // SAFETY: pointers and lengths match the Linux `ppoll(2)` ABI (`sigsetsize = 8`).
     let raw = unsafe {
-        syscall5(
+        crate::pthread::syscall_cp(
             nr::PPOLL,
             fds as usize,
             nfds as usize,
             ts_ptr,
             sigmask as usize,
             core::mem::size_of::<u64>(),
+            0,
         )
     };
     crate::ret_c_int(raw)

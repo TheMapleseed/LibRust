@@ -2,16 +2,17 @@
 
 use core::ffi::{c_int, c_void};
 
-use pure_syscall::{nr, syscall2, syscall3, syscall4, syscall5, syscall6};
+use pure_syscall::{nr, syscall2, syscall3, syscall4, syscall5};
 pub use purelibc_core::net::{
-    AF_INET, AF_INET6, AF_LOCAL, AF_NETLINK, AF_PACKET, AF_UNIX, AF_UNSPEC, MSG_CMSG_CLOEXEC,
-    MSG_CTRUNC, MSG_DONTROUTE, MSG_DONTWAIT, MSG_EOR, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK, MSG_TRUNC,
-    MSG_WAITALL, PF_INET, PF_INET6, PF_LOCAL, PF_NETLINK, PF_PACKET, PF_UNIX, PF_UNSPEC,
-    SCM_CREDENTIALS, SCM_RIGHTS, SHUT_RD, SHUT_RDWR, SHUT_WR, SO_BROADCAST, SO_DEBUG, SO_DONTROUTE,
-    SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE, SO_PEERCRED, SO_RCVBUF, SO_RCVTIMEO,
-    SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDTIMEO, SO_TYPE, SOCK_CLOEXEC, SOCK_DGRAM,
-    SOCK_NONBLOCK, SOCK_RAW, SOCK_RDM, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, cmsghdr, linger,
-    msghdr, sa_family_t, sockaddr, sockaddr_storage, ucred,
+    AF_INET, AF_INET6, AF_LOCAL, AF_NETLINK, AF_PACKET, AF_UNIX, AF_UNSPEC, KernelMsghdr,
+    MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTROUTE, MSG_DONTWAIT, MSG_EOR, MSG_NOSIGNAL, MSG_OOB,
+    MSG_PEEK, MSG_TRUNC, MSG_WAITALL, PF_INET, PF_INET6, PF_LOCAL, PF_NETLINK, PF_PACKET, PF_UNIX,
+    PF_UNSPEC, SCM_CREDENTIALS, SCM_RIGHTS, SHUT_RD, SHUT_RDWR, SHUT_WR, SIOCATMARK, SO_ACCEPTCONN,
+    SO_BROADCAST, SO_DEBUG, SO_DONTROUTE, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE,
+    SO_PEERCRED, SO_RCVBUF, SO_RCVLOWAT, SO_RCVTIMEO, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF,
+    SO_SNDLOWAT, SO_SNDTIMEO, SO_TYPE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_RDM,
+    SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, SOMAXCONN, cmsghdr, linger, msghdr, sa_family_t,
+    sockaddr, sockaddr_storage, ucred,
 };
 pub use purelibc_core::net::{
     cmsg_align as CMSG_ALIGN, cmsg_len as CMSG_LEN, cmsg_space as CMSG_SPACE,
@@ -91,12 +92,14 @@ pub unsafe extern "C" fn accept4(
 ) -> c_int {
     // SAFETY: kernel validates `addr` and `addrlen` pointers.
     let raw = unsafe {
-        syscall4(
+        crate::pthread::syscall_cp(
             nr::ACCEPT4,
             sockfd as usize,
             addr as usize,
             addrlen as usize,
             flags as usize,
+            0,
+            0,
         )
     };
     crate::ret_c_int(raw)
@@ -130,11 +133,14 @@ pub unsafe extern "C" fn connect(
 ) -> c_int {
     // SAFETY: kernel reads `addrlen` bytes from `addr`.
     let raw = unsafe {
-        syscall3(
+        crate::pthread::syscall_cp(
             nr::CONNECT,
             sockfd as usize,
             addr as usize,
             addrlen as usize,
+            0,
+            0,
+            0,
         )
     };
     crate::ret_c_int(raw)
@@ -202,7 +208,7 @@ pub unsafe extern "C" fn sendto(
 ) -> ssize_t {
     // SAFETY: kernel reads `buf` up to `len` and optional `dest_addr`.
     let raw = unsafe {
-        syscall6(
+        crate::pthread::syscall_cp(
             nr::SENDTO,
             sockfd as usize,
             buf as usize,
@@ -247,7 +253,7 @@ pub unsafe extern "C" fn recvfrom(
 ) -> ssize_t {
     // SAFETY: kernel validates buffers and optional address outputs.
     let raw = unsafe {
-        syscall6(
+        crate::pthread::syscall_cp(
             nr::RECVFROM,
             sockfd as usize,
             buf as usize,
@@ -292,8 +298,90 @@ pub unsafe extern "C" fn recv(
 /// `msg` and its nested pointers must remain valid across the call.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int) -> ssize_t {
-    // SAFETY: kernel validates `msg` and referenced buffers.
-    let raw = unsafe { syscall3(nr::SENDMSG, sockfd as usize, msg as usize, flags as usize) };
+    if msg.is_null() {
+        crate::errno::set_errno(crate::errno::EFAULT);
+        return -1;
+    }
+    // SAFETY: `msg` is non-null and readable.
+    let m = unsafe { *msg };
+    if m.msg_iovlen < 0 {
+        crate::errno::set_errno(crate::errno::EINVAL);
+        return -1;
+    }
+
+    let clen = m.msg_controllen as usize;
+    let mut stack_ctrl = [0u8; 512];
+    let mut heap_ctrl: *mut u8 = core::ptr::null_mut();
+    let ctrl_ptr = if !m.msg_control.is_null() && clen >= core::mem::size_of::<cmsghdr>() {
+        let buf_ptr = if clen <= stack_ctrl.len() {
+            stack_ctrl.as_mut_ptr()
+        } else {
+            heap_ctrl = crate::malloc::malloc(clen).cast::<u8>();
+            if heap_ctrl.is_null() {
+                crate::errno::set_errno(crate::errno::ENOMEM);
+                return -1;
+            }
+            heap_ctrl
+        };
+        // SAFETY: `m.msg_control` is readable for `clen` bytes; `buf_ptr` is writable for `clen`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(m.msg_control.cast::<u8>(), buf_ptr, clen);
+            let mut off = 0usize;
+            while off + core::mem::size_of::<cmsghdr>() <= clen {
+                let hdr = buf_ptr.add(off).cast::<cmsghdr>();
+                let len = (*hdr).cmsg_len as usize;
+                (*hdr).__pad1 = 0;
+                if len < core::mem::size_of::<cmsghdr>() {
+                    break;
+                }
+                let step = CMSG_ALIGN(len);
+                if step == 0 {
+                    break;
+                }
+                off = off.saturating_add(step);
+            }
+        }
+        buf_ptr.cast::<c_void>()
+    } else {
+        m.msg_control
+    };
+
+    let kmsg = KernelMsghdr {
+        msg_name: m.msg_name,
+        msg_namelen: m.msg_namelen,
+        msg_iov: m.msg_iov,
+        msg_iovlen: m.msg_iovlen as size_t,
+        msg_control: ctrl_ptr,
+        msg_controllen: clen,
+        msg_flags: m.msg_flags,
+    };
+    let mut cleanup_node = crate::pthread::CleanupNode::new();
+    if !heap_ctrl.is_null() {
+        // SAFETY: `cleanup_node` stays live on this stack frame until popped below; `heap_ctrl` came from `malloc`.
+        unsafe {
+            crate::pthread::__purelibc_cleanup_push(
+                &raw mut cleanup_node,
+                Some(crate::malloc::free),
+                heap_ctrl.cast(),
+            );
+        }
+    }
+    // SAFETY: kernel validates `kmsg` and referenced buffers.
+    let raw = unsafe {
+        crate::pthread::syscall_cp(
+            nr::SENDMSG,
+            sockfd as usize,
+            (&raw const kmsg) as usize,
+            flags as usize,
+            0,
+            0,
+            0,
+        )
+    };
+    if !heap_ctrl.is_null() {
+        // SAFETY: matches `__purelibc_cleanup_push` above and executes `free(heap_ctrl)`.
+        unsafe { crate::pthread::__purelibc_cleanup_pop(&raw mut cleanup_node, 1) };
+    }
     crate::ret_ssize(raw)
 }
 
@@ -304,9 +392,47 @@ pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int
 /// `msg` and its nested writable buffers must remain valid across the call.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t {
-    // SAFETY: kernel validates `msg` and referenced buffers.
-    let raw = unsafe { syscall3(nr::RECVMSG, sockfd as usize, msg as usize, flags as usize) };
-    crate::ret_ssize(raw)
+    if msg.is_null() {
+        crate::errno::set_errno(crate::errno::EFAULT);
+        return -1;
+    }
+    // SAFETY: `msg` is non-null and readable/writable.
+    let m = unsafe { *msg };
+    if m.msg_iovlen < 0 {
+        crate::errno::set_errno(crate::errno::EINVAL);
+        return -1;
+    }
+    let mut kmsg = KernelMsghdr {
+        msg_name: m.msg_name,
+        msg_namelen: m.msg_namelen,
+        msg_iov: m.msg_iov,
+        msg_iovlen: m.msg_iovlen as size_t,
+        msg_control: m.msg_control,
+        msg_controllen: m.msg_controllen as size_t,
+        msg_flags: m.msg_flags,
+    };
+    // SAFETY: kernel validates `kmsg` and referenced writable buffers.
+    let raw = unsafe {
+        crate::pthread::syscall_cp(
+            nr::RECVMSG,
+            sockfd as usize,
+            (&raw mut kmsg) as usize,
+            flags as usize,
+            0,
+            0,
+            0,
+        )
+    };
+    let res = crate::ret_ssize(raw);
+    if res >= 0 {
+        // SAFETY: `msg` is non-null and writable; update received lengths and flags.
+        unsafe {
+            (*msg).msg_namelen = kmsg.msg_namelen;
+            (*msg).msg_controllen = kmsg.msg_controllen as socklen_t;
+            (*msg).msg_flags = kmsg.msg_flags;
+        }
+    }
+    res
 }
 
 /// Shuts down part or all of a full-duplex connection (`shutdown(2)`).
@@ -314,6 +440,15 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
 pub extern "C" fn shutdown(sockfd: c_int, how: c_int) -> c_int {
     // SAFETY: `shutdown` takes no pointer arguments.
     crate::ret_c_int(unsafe { syscall2(nr::SHUTDOWN, sockfd as usize, how as usize) })
+}
+
+/// Tests whether `sockfd` is currently pointing at out-of-band data mark (`sockatmark`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn sockatmark(sockfd: c_int) -> c_int {
+    let mut mark: c_int = 0;
+    // SAFETY: `mark` is a live `c_int` writable by `SIOCATMARK`.
+    let rc = unsafe { crate::sys::ioctl::ioctl(sockfd, SIOCATMARK, &raw mut mark) };
+    if rc < 0 { -1 } else { c_int::from(mark != 0) }
 }
 
 /// Sets socket option (`setsockopt(2)`).

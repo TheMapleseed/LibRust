@@ -35,6 +35,30 @@ global_asm!(
     "3:",
     "mov rax, -22",
     "ret",
+
+    ".globl purelibc_syscall_cp_asm",
+    ".globl __purelibc_cp_begin",
+    ".globl __purelibc_cp_after",
+    ".globl __purelibc_cp_cancel",
+    ".type purelibc_syscall_cp_asm,@function",
+    "purelibc_syscall_cp_asm:",
+    "__purelibc_cp_begin:",
+    "mov eax, dword ptr [rdi]",
+    "test eax, eax",
+    "jnz __purelibc_cp_cancel",
+    "mov rax, rsi",
+    "mov rdi, rdx",
+    "mov rsi, rcx",
+    "mov rdx, r8",
+    "mov r10, r9",
+    "mov r8, qword ptr [rsp + 8]",
+    "mov r9, qword ptr [rsp + 16]",
+    "syscall",
+    "__purelibc_cp_after:",
+    "ret",
+    "__purelibc_cp_cancel:",
+    "mov rax, -125",
+    "ret",
     nr_clone = const pure_syscall::nr::CLONE,
 );
 
@@ -64,6 +88,29 @@ global_asm!(
     "3:",
     "mov x0, #-22",
     "ret",
+
+    ".globl purelibc_syscall_cp_asm",
+    ".globl __purelibc_cp_begin",
+    ".globl __purelibc_cp_after",
+    ".globl __purelibc_cp_cancel",
+    ".type purelibc_syscall_cp_asm,%function",
+    "purelibc_syscall_cp_asm:",
+    "__purelibc_cp_begin:",
+    "ldr w9, [x0]",
+    "cbnz w9, __purelibc_cp_cancel",
+    "mov x8, x1",
+    "mov x0, x2",
+    "mov x1, x3",
+    "mov x2, x4",
+    "mov x3, x5",
+    "mov x4, x6",
+    "mov x5, x7",
+    "svc #0",
+    "__purelibc_cp_after:",
+    "ret",
+    "__purelibc_cp_cancel:",
+    "mov x0, #-125",
+    "ret",
     nr_clone = const pure_syscall::nr::CLONE,
 );
 
@@ -84,4 +131,27 @@ unsafe extern "C" {
         entry: unsafe extern "C" fn(*mut c_void) -> !,
         arg: *mut c_void,
     ) -> isize;
+
+    /// Executes a Linux syscall with race-free thread cancellation check at `[__purelibc_cp_begin, __purelibc_cp_after]`.
+    ///
+    /// # Safety
+    ///
+    /// `cancel` must point to a readable 4-byte cancellation flag; syscall arguments `a0..a5` must satisfy syscall `nr`.
+    pub fn purelibc_syscall_cp_asm(
+        cancel: *const i32,
+        nr: usize,
+        a0: usize,
+        a1: usize,
+        a2: usize,
+        a3: usize,
+        a4: usize,
+        a5: usize,
+    ) -> isize;
+
+    /// Start address of the cancelable syscall sequence.
+    pub fn __purelibc_cp_begin();
+    /// Address immediately following the `syscall`/`svc` instruction.
+    pub fn __purelibc_cp_after();
+    /// Cancellation landing pad returning `-ECANCELED` (`-125`).
+    pub fn __purelibc_cp_cancel();
 }

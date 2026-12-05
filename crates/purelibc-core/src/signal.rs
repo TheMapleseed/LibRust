@@ -3,7 +3,7 @@
 use core::ffi::c_int;
 
 use crate::errno::EINVAL;
-use crate::types::sigset_t;
+use crate::types::{c_ulong, sigset_t, stack_t};
 
 /// Hangup.
 pub const SIGHUP: c_int = 1;
@@ -82,8 +82,15 @@ pub const INTERNAL_SIG_MASK: u64 = 0b111u64 << 31;
 pub const SIG_DFL: usize = 0;
 /// Ignore signal (`SIG_IGN`).
 pub const SIG_IGN: usize = 1;
+/// Hold signal sentinel (`SIG_HOLD`).
+pub const SIG_HOLD: usize = 2;
 /// Error return from `signal` (`SIG_ERR`).
 pub const SIG_ERR: usize = usize::MAX;
+
+/// Minimum alternate signal stack size (`MINSIGSTKSZ`).
+pub const MINSIGSTKSZ: usize = 2048;
+/// Default alternate signal stack size (`SIGSTKSZ`).
+pub const SIGSTKSZ: usize = 8192;
 
 /// Add signals to blocked mask.
 pub const SIG_BLOCK: c_int = 0;
@@ -113,6 +120,88 @@ pub const SA_RESETHAND: c_int = 0x8000_0000u32 as c_int;
 pub const SS_ONSTACK: c_int = 1;
 /// Alternate signal stack is disabled.
 pub const SS_DISABLE: c_int = 2;
+
+/// Notify via signal (`SIGEV_SIGNAL`).
+pub const SIGEV_SIGNAL: c_int = 0;
+/// Do not notify (`SIGEV_NONE`).
+pub const SIGEV_NONE: c_int = 1;
+/// Notify via new thread (`SIGEV_THREAD`).
+pub const SIGEV_THREAD: c_int = 2;
+
+/// `si_code`: signal sent by `kill`, `raise`, etc. (`SI_USER`).
+pub const SI_USER: c_int = 0;
+/// `si_code`: sent by `sigqueue` (`SI_QUEUE`).
+pub const SI_QUEUE: c_int = -1;
+/// `si_code`: timer expiration (`SI_TIMER`).
+pub const SI_TIMER: c_int = -2;
+/// `si_code`: message queue state change (`SI_MESGQ`).
+pub const SI_MESGQ: c_int = -3;
+/// `si_code`: AIO completion (`SI_ASYNCIO`).
+pub const SI_ASYNCIO: c_int = -4;
+
+/// `SIGILL`: illegal opcode.
+pub const ILL_ILLOPC: c_int = 1;
+/// `SIGILL`: illegal operand.
+pub const ILL_ILLOPN: c_int = 2;
+/// `SIGILL`: illegal addressing mode.
+pub const ILL_ILLADR: c_int = 3;
+/// `SIGILL`: illegal trap.
+pub const ILL_ILLTRP: c_int = 4;
+/// `SIGILL`: privileged opcode.
+pub const ILL_PRVOPC: c_int = 5;
+/// `SIGILL`: privileged register.
+pub const ILL_PRVREG: c_int = 6;
+/// `SIGILL`: coprocessor error.
+pub const ILL_COPROC: c_int = 7;
+/// `SIGILL`: internal stack error.
+pub const ILL_BADSTK: c_int = 8;
+
+/// `SIGFPE`: integer divide by zero.
+pub const FPE_INTDIV: c_int = 1;
+/// `SIGFPE`: integer overflow.
+pub const FPE_INTOVF: c_int = 2;
+/// `SIGFPE`: floating-point divide by zero.
+pub const FPE_FLTDIV: c_int = 3;
+/// `SIGFPE`: floating-point overflow.
+pub const FPE_FLTOVF: c_int = 4;
+/// `SIGFPE`: floating-point underflow.
+pub const FPE_FLTUND: c_int = 5;
+/// `SIGFPE`: floating-point inexact result.
+pub const FPE_FLTRES: c_int = 6;
+/// `SIGFPE`: invalid floating-point operation.
+pub const FPE_FLTINV: c_int = 7;
+/// `SIGFPE`: subscript out of range.
+pub const FPE_FLTSUB: c_int = 8;
+
+/// `SIGSEGV`: address not mapped to object.
+pub const SEGV_MAPERR: c_int = 1;
+/// `SIGSEGV`: invalid permissions for mapped object.
+pub const SEGV_ACCERR: c_int = 2;
+
+/// `SIGBUS`: invalid address alignment.
+pub const BUS_ADRALN: c_int = 1;
+/// `SIGBUS`: nonexistent physical address.
+pub const BUS_ADRERR: c_int = 2;
+/// `SIGBUS`: object-specific hardware error.
+pub const BUS_OBJERR: c_int = 3;
+
+/// `SIGTRAP`: process breakpoint.
+pub const TRAP_BRKPT: c_int = 1;
+/// `SIGTRAP`: process trace trap.
+pub const TRAP_TRACE: c_int = 2;
+
+/// `SIGCHLD`: child has exited.
+pub const CLD_EXITED: c_int = 1;
+/// `SIGCHLD`: child terminated abnormally without core dump.
+pub const CLD_KILLED: c_int = 2;
+/// `SIGCHLD`: child terminated abnormally with core dump.
+pub const CLD_DUMPED: c_int = 3;
+/// `SIGCHLD`: traced child has trapped.
+pub const CLD_TRAPPED: c_int = 4;
+/// `SIGCHLD`: child has stopped.
+pub const CLD_STOPPED: c_int = 5;
+/// `SIGCHLD`: stopped child has continued.
+pub const CLD_CONTINUED: c_int = 6;
 
 /// Returns `true` if `signum` is a valid user-controllable signal (`1..NSIG`, excluding internal signals `32..35`).
 #[inline]
@@ -202,4 +291,79 @@ pub fn signal_description(sig: c_int) -> &'static [u8] {
         SIGSYS => b"Bad system call",
         _ => b"Unknown signal",
     }
+}
+
+/// 16-byte-aligned AArch64 FPSIMD extension buffer inside `mcontext_t`.
+#[cfg(target_arch = "aarch64")]
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct Aarch64McontextExt {
+    /// Raw kernel extension state (`fpsimd_context`, etc.).
+    pub __reserved: [u8; 4096],
+}
+
+/// Architecture machine context (`mcontext_t`) for AArch64.
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct mcontext_t {
+    /// Faulting virtual address.
+    pub fault_address: u64,
+    /// General-purpose registers `x0`..`x30`.
+    pub regs: [u64; 31],
+    /// Stack pointer `sp`.
+    pub sp: u64,
+    /// Program counter `pc`.
+    pub pc: u64,
+    /// Processor state `pstate`.
+    pub pstate: u64,
+    /// 16-byte-aligned FP/SIMD extension area.
+    pub __ext: Aarch64McontextExt,
+}
+
+/// Architecture machine context (`mcontext_t`) for x86_64.
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct mcontext_t {
+    /// General-purpose registers and segment/flag slots.
+    pub gregs: [c_ulong; 23],
+    /// Pointer to floating-point state.
+    pub fpregs: *mut core::ffi::c_void,
+    /// Reserved kernel slots.
+    pub __reserved1: [c_ulong; 8],
+}
+
+/// Signal execution context (`ucontext_t`) for AArch64.
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ucontext_t {
+    /// Context flags.
+    pub uc_flags: c_ulong,
+    /// Next context to resume on return.
+    pub uc_link: *mut ucontext_t,
+    /// Alternate signal stack descriptor.
+    pub uc_stack: stack_t,
+    /// Blocked signal mask.
+    pub uc_sigmask: sigset_t,
+    /// Saved CPU registers and extension state.
+    pub uc_mcontext: mcontext_t,
+}
+
+/// Signal execution context (`ucontext_t`) for x86_64.
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ucontext_t {
+    /// Context flags.
+    pub uc_flags: c_ulong,
+    /// Next context to resume on return.
+    pub uc_link: *mut ucontext_t,
+    /// Alternate signal stack descriptor.
+    pub uc_stack: stack_t,
+    /// Saved CPU registers.
+    pub uc_mcontext: mcontext_t,
+    /// Blocked signal mask.
+    pub uc_sigmask: sigset_t,
 }

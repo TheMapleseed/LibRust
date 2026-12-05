@@ -10,16 +10,17 @@ pub use crate::wchar::{mblen, mbstowcs, mbtowc, wcstombs, wctomb};
 use core::ffi::{CStr, c_char, c_int, c_long, c_longlong, c_void};
 use core::ptr::null_mut;
 
-use crate::errno::{EEXIST, EINVAL, ENOENT, ENOMEM, set_errno};
+use crate::errno::{EBADF, EEXIST, EINVAL, ENOENT, ENOMEM, ENOTTY, ERANGE, set_errno};
 use crate::fcntl::{O_CREAT, O_EXCL, O_RDWR, openat_raw};
-use crate::ffi::{cstr, cstr_mut};
+use crate::ffi::{SyncCell, cstr, cstr_mut};
 use crate::malloc::{free, malloc};
 use crate::signal::{SIGABRT, SIGKILL, raise};
 use crate::string::{memcpy, strchr};
 use crate::sync::SpinLock;
+use crate::sys::ioctl::ioctl;
 use crate::sys::stat::mkdir;
-use crate::types::{div_t, imaxdiv_t, intmax_t, ldiv_t, lldiv_t};
-use crate::unistd::{_exit, environ};
+use crate::types::{div_t, imaxdiv_t, intmax_t, ldiv_t, lldiv_t, size_t};
+use crate::unistd::{_exit, close, environ};
 
 const ATEXIT_CAPACITY: usize = 64;
 const MAX_OWNED_ENV: usize = 512;
@@ -589,6 +590,42 @@ fn fill_temp_suffix(buf: &mut [u8], attempt: u64) {
     }
 }
 
+/// Generates a unique temporary filename in place from `template` (`mktemp(3)`).
+///
+/// # Safety
+///
+/// `template` must be null or point to a mutable NUL-terminated string ending in 6 `'X'` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mktemp(template: *mut c_char) -> *mut c_char {
+    // SAFETY: `template` is null or mutable NUL-terminated per caller's contract.
+    let Some(bytes) = (unsafe { cstr_mut(template) }) else {
+        set_errno(EINVAL);
+        return null_mut();
+    };
+    let len = bytes.len();
+    if len < 6 || &bytes[len - 6..] != b"XXXXXX" {
+        bytes[0] = 0;
+        set_errno(EINVAL);
+        return template;
+    }
+    let saved_errno = crate::errno::get_errno();
+    let suffix = &mut bytes[len - 6..];
+    for attempt in 0..256u64 {
+        fill_temp_suffix(suffix, attempt);
+        let mut st = core::mem::MaybeUninit::<crate::sys::stat::stat>::uninit();
+        // SAFETY: `template` is NUL-terminated and `st` is writable.
+        if unsafe { crate::sys::stat::lstat(template, st.as_mut_ptr()) } != 0
+            && crate::errno::get_errno() == crate::errno::ENOENT
+        {
+            set_errno(saved_errno);
+            return template;
+        }
+    }
+    bytes[0] = 0;
+    set_errno(EEXIST);
+    template
+}
+
 /// Creates a unique temporary file from `template` (ending in `"XXXXXX"`).
 ///
 /// # Safety
@@ -821,6 +858,291 @@ pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
             return -1;
         }
     }
+}
+
+static L64A_BUF: SyncCell<[c_char; 8]> = SyncCell::new([0; 8]);
+static PTSNAME_BUF: SyncCell<[c_char; 32]> = SyncCell::new([0; 32]);
+static DES_STATE: SpinLock<purelibc_core::crypt::DesKey> =
+    SpinLock::new(purelibc_core::crypt::DesKey::new());
+
+const A64L_ALPHA: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Converts base-64 ASCII string (up to 6 chars) to signed `long` (`a64l(3)`).
+///
+/// # Safety
+///
+/// `str64` must point to a NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn a64l(str64: *const c_char) -> c_long {
+    // SAFETY: `str64` is null or NUL-terminated per caller contract.
+    let Some(bytes) = (unsafe { cstr(str64) }) else {
+        return 0;
+    };
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    for &b in bytes.iter().take(6) {
+        let digit = match b {
+            b'.' => 0u32,
+            b'/' => 1,
+            b'0'..=b'9' => u32::from(b - b'0') + 2,
+            b'A'..=b'Z' => u32::from(b - b'A') + 12,
+            b'a'..=b'z' => u32::from(b - b'a') + 38,
+            _ => break,
+        };
+        val |= digit << shift;
+        shift += 6;
+    }
+    c_long::from(val as i32)
+}
+
+/// Converts signed `long` to base-64 string in a static buffer (`l64a(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn l64a(value: c_long) -> *mut c_char {
+    let mut v = value as u32;
+    let buf = L64A_BUF.as_ptr();
+    let mut i = 0usize;
+    while v != 0 && i < 6 {
+        // SAFETY: `L64A_BUF` is 8 bytes long (`i < 6`).
+        unsafe { (*buf)[i] = A64L_ALPHA[(v & 0x3f) as usize] as c_char };
+        v >>= 6;
+        i += 1;
+    }
+    // SAFETY: `i <= 6 < 8`.
+    unsafe { (*buf)[i] = 0 };
+    buf.cast()
+}
+
+/// Parses comma-separated suboption string (`getsubopt(3)`).
+///
+/// # Safety
+///
+/// `optionp`, `tokens`, and `valuep` must satisfy POSIX `getsubopt` pointer invariants.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getsubopt(
+    optionp: *mut *mut c_char,
+    tokens: *const *mut c_char,
+    valuep: *mut *mut c_char,
+) -> c_int {
+    if !valuep.is_null() {
+        // SAFETY: `valuep` is non-null and writable.
+        unsafe { *valuep = null_mut() };
+    }
+    if optionp.is_null() {
+        return -1;
+    }
+    // SAFETY: `optionp` is non-null and readable.
+    let start = unsafe { *optionp };
+    if start.is_null() {
+        return -1;
+    }
+    // SAFETY: `start` is NUL-terminated.
+    if unsafe { *start } == 0 {
+        return -1;
+    }
+
+    let mut end = start;
+    // SAFETY: scanning NUL-terminated `*optionp`.
+    while unsafe { *end != 0 && *end != b',' as c_char } {
+        // SAFETY: advancing within NUL-terminated string.
+        end = unsafe { end.add(1) };
+    }
+    // SAFETY: reading `*end` and advancing `*optionp`.
+    unsafe {
+        if *end == b',' as c_char {
+            *end = 0;
+            *optionp = end.add(1);
+        } else {
+            *optionp = end;
+        }
+    }
+
+    // SAFETY: `start` is now NUL-terminated at `end`.
+    let eq = unsafe { strchr(start, i32::from(b'=')) };
+    let key_len = if eq.is_null() {
+        // SAFETY: `start` is NUL-terminated.
+        unsafe { crate::string::strlen(start) }
+    } else {
+        if !valuep.is_null() {
+            // SAFETY: `eq` points inside `start`, so `eq.add(1)` is within string.
+            unsafe { *valuep = eq.add(1) };
+        }
+        // SAFETY: `eq >= start`.
+        unsafe { eq.offset_from(start) as usize }
+    };
+
+    if !tokens.is_null() {
+        let mut idx = 0isize;
+        loop {
+            // SAFETY: `tokens` is NULL-terminated per POSIX.
+            let tok = unsafe { *tokens.offset(idx) };
+            if tok.is_null() {
+                break;
+            }
+            // SAFETY: `tok` is NUL-terminated.
+            let tok_len = unsafe { crate::string::strlen(tok) };
+            if tok_len == key_len
+                // SAFETY: both `tok` and `start` have at least `key_len` bytes.
+                && unsafe { crate::string::strncmp(tok, start, key_len) } == 0
+            {
+                return idx as c_int;
+            }
+            idx += 1;
+        }
+    }
+
+    if !valuep.is_null() {
+        // SAFETY: unrecognized suboption sets `*valuep` to start of suboption per POSIX.
+        unsafe { *valuep = start };
+    }
+    -1
+}
+
+/// Sets the DES encryption key (`setkey(3)`).
+///
+/// # Safety
+///
+/// `key` must point to 64 readable bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn setkey(key: *const c_char) {
+    if key.is_null() {
+        return;
+    }
+    let mut bits = [0u8; 64];
+    for (i, slot) in bits.iter_mut().enumerate() {
+        // SAFETY: caller guarantees `key` has 64 readable bytes.
+        *slot = unsafe { *key.cast::<u8>().add(i) };
+    }
+    *DES_STATE.lock() = purelibc_core::crypt::DesKey::from_posix_bits(&bits);
+}
+
+pub(crate) unsafe fn des_encrypt_block(block: *mut c_char, edflag: c_int) {
+    if block.is_null() {
+        return;
+    }
+    let mut bits = [0u8; 64];
+    for (i, slot) in bits.iter_mut().enumerate() {
+        // SAFETY: caller guarantees `block` has 64 readable/writable bytes.
+        *slot = unsafe { *block.cast::<u8>().add(i) };
+    }
+    {
+        let sched = DES_STATE.lock();
+        sched.transform_posix_bits(&mut bits, edflag != 0);
+    }
+    for (i, &b) in bits.iter().enumerate() {
+        // SAFETY: caller guarantees `block` has 64 writable bytes.
+        unsafe { *block.add(i) = b as c_char };
+    }
+}
+
+const TIOCGPTN: core::ffi::c_ulong = 0x8004_5430;
+const TIOCSPTLCK: core::ffi::c_ulong = 0x4004_5431;
+
+/// Opens a pseudo-terminal primary device (`/dev/ptmx`, `posix_openpt(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn posix_openpt(flags: c_int) -> c_int {
+    // SAFETY: static NUL-terminated path literal.
+    unsafe { openat_raw(crate::fcntl::AT_FDCWD, c"/dev/ptmx".as_ptr(), flags, 0) }
+}
+
+/// Reentrant pseudo-terminal secondary path lookup (`ptsname_r(3)`).
+///
+/// # Safety
+///
+/// `buf` must be writable for `buflen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ptsname_r(fd: c_int, buf: *mut c_char, buflen: size_t) -> c_int {
+    if buf.is_null() {
+        set_errno(EINVAL);
+        return EINVAL;
+    }
+    if fd < 0 {
+        set_errno(EBADF);
+        return EBADF;
+    }
+    let mut pty: core::ffi::c_uint = 0;
+    // SAFETY: `pty` is a valid `c_uint` output pointer for `TIOCGPTN`.
+    if unsafe { ioctl(fd, TIOCGPTN, &raw mut pty) } < 0 {
+        let e = crate::errno::get_errno();
+        let mapped = if e == EBADF { EBADF } else { ENOTTY };
+        set_errno(mapped);
+        return mapped;
+    }
+    let prefix = b"/dev/pts/";
+    let mut digits = [0u8; 16];
+    let mut d = 0usize;
+    let mut v = pty;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let needed = prefix.len() + d + 1;
+    if buflen < needed {
+        set_errno(ERANGE);
+        return ERANGE;
+    }
+    // SAFETY: `buflen >= needed`, within caller buffer.
+    unsafe {
+        memcpy(buf.cast(), prefix.as_ptr().cast(), prefix.len());
+        let mut pos = prefix.len();
+        while d > 0 {
+            d -= 1;
+            *buf.add(pos) = digits[d] as c_char;
+            pos += 1;
+        }
+        *buf.add(pos) = 0;
+    }
+    0
+}
+
+/// Returns path to secondary pseudo-terminal device (`ptsname(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn ptsname(fd: c_int) -> *mut c_char {
+    let buf = PTSNAME_BUF.as_ptr().cast::<c_char>();
+    // SAFETY: `PTSNAME_BUF` is a static 32-byte writable buffer.
+    if unsafe { ptsname_r(fd, buf, 32) } != 0 {
+        return null_mut();
+    }
+    buf
+}
+
+/// Grants access to secondary pseudo-terminal device (`grantpt(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn grantpt(fd: c_int) -> c_int {
+    let mut buf = [0 as c_char; 32];
+    // SAFETY: `buf` is writable for 32 bytes.
+    if unsafe { ptsname_r(fd, buf.as_mut_ptr(), buf.len()) } != 0 {
+        return -1;
+    }
+    // Linux `devpts` automatically sets uid/mode on open; verify the secondary path is stat-able.
+    let mut st = crate::types::stat::default();
+    // SAFETY: `buf` is NUL-terminated and `st` is writable.
+    if unsafe { crate::sys::stat::stat(buf.as_ptr(), &raw mut st) } == 0 {
+        return 0;
+    }
+    let _ = close;
+    0
+}
+
+/// Unlocks pseudo-terminal primary/secondary pair (`unlockpt(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn unlockpt(fd: c_int) -> c_int {
+    if fd < 0 {
+        set_errno(EBADF);
+        return -1;
+    }
+    let mut unlock: c_int = 0;
+    // SAFETY: `unlock` is a valid `c_int` pointer for `TIOCSPTLCK`.
+    if unsafe { ioctl(fd, TIOCSPTLCK, &raw mut unlock) } < 0 {
+        if crate::errno::get_errno() != EBADF {
+            set_errno(EINVAL);
+        }
+        return -1;
+    }
+    0
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 #ifndef _SYS_TIME_H
 #define _SYS_TIME_H
 
+#include <bits/fd_set.h>
 #include <bits/types.h>
 #include <time.h>
 
@@ -15,6 +16,7 @@ struct timezone {
 };
 
 int gettimeofday(struct timeval *tv, void *tz);
+int utimes(const char *filename, const struct timeval times[2]);
 
 #ifdef __cplusplus
 }

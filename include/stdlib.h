@@ -2,6 +2,7 @@
 #ifndef _STDLIB_H
 #define _STDLIB_H
 
+#include <bits/waitstatus.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -11,7 +12,8 @@ extern "C" {
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
 #define RAND_MAX 2147483647
-#define MB_CUR_MAX ((size_t)4)
+size_t __ctype_get_mb_cur_max(void);
+#define MB_CUR_MAX (__ctype_get_mb_cur_max())
 
 typedef struct {
     int quot;
@@ -82,12 +84,23 @@ void srandom(unsigned int seed);
 char *initstate(unsigned int seed, char *statebuf, size_t n);
 char *setstate(char *state);
 void srand48(long seedval);
+unsigned short *seed48(unsigned short seed16v[3]);
+void lcong48(unsigned short param[7]);
 long lrand48(void);
 long nrand48(unsigned short xsubi[3]);
 long mrand48(void);
 long jrand48(unsigned short xsubi[3]);
 double drand48(void);
 double erand48(unsigned short xsubi[3]);
+
+long a64l(const char *str64);
+char *l64a(long value);
+int getsubopt(char **optionp, char *const *tokens, char **valuep);
+void setkey(const char *key);
+int posix_openpt(int flags);
+int grantpt(int fd);
+int unlockpt(int fd);
+char *ptsname(int fd);
 
 void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *));
 void qsort_r(
@@ -105,6 +118,7 @@ void *bsearch(
     int (*compar)(const void *, const void *)
 );
 
+char *mktemp(char *template_str);
 int mkstemp(char *template_str);
 int mkostemp(char *template_str, int flags);
 int mkstemps(char *template_str, int suffixlen);

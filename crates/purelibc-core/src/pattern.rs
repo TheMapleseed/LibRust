@@ -219,6 +219,30 @@ pub const fn regerror_bytes(errcode: c_int) -> &'static [u8] {
 // ---------------------------------------------------------------------------
 
 #[inline]
+fn utf8_char_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let b0 = bytes[0];
+    if b0 < 0x80 {
+        return Some(1);
+    }
+    let exp = if (0xc2..=0xdf).contains(&b0) {
+        2
+    } else if (0xe0..=0xef).contains(&b0) {
+        3
+    } else if (0xf0..=0xf4).contains(&b0) {
+        4
+    } else {
+        return None;
+    };
+    if bytes.len() < exp {
+        return None;
+    }
+    core::str::from_utf8(&bytes[..exp]).ok().map(|_| exp)
+}
+
+#[inline]
 fn fold_byte(b: u8, icase: bool) -> u8 {
     if icase { b.to_ascii_lowercase() } else { b }
 }
@@ -247,7 +271,7 @@ fn match_posix_class(name: &[u8], b: u8, icase: bool) -> Option<bool> {
 }
 
 /// Evaluates bracket expression starting *after* opening `'['` (`slice`), returning
-/// `Some((matched, end_index_after_closing_bracket))` or `None` if unclosed/malformed.
+/// `Ok((matched, end_index_after_closing_bracket))` or `Err(REG_*)` if unclosed/malformed.
 fn eval_bracket(
     slice: &[u8],
     ch: u8,
@@ -255,6 +279,7 @@ fn eval_bracket(
     icase: bool,
     regex_mode: bool,
 ) -> Result<(bool, usize), c_int> {
+    let _ = (noescape, regex_mode);
     if slice.is_empty() {
         return Err(REG_EBRACK);
     }
@@ -289,12 +314,7 @@ fn eval_bracket(
             return Err(REG_EBRACK);
         }
 
-        let start_b = if !noescape && !regex_mode && slice[i] == b'\\' && i + 1 < slice.len() {
-            i += 1;
-            let b = slice[i];
-            i += 1;
-            b
-        } else {
+        let start_b = {
             let b = slice[i];
             i += 1;
             b
@@ -303,12 +323,7 @@ fn eval_bracket(
         // Check range `start_b - end_b`
         if i + 1 < slice.len() && slice[i] == b'-' && slice[i + 1] != b']' {
             i += 1; // skip '-'
-            let end_b = if !noescape && !regex_mode && slice[i] == b'\\' && i + 1 < slice.len() {
-                i += 1;
-                let b = slice[i];
-                i += 1;
-                b
-            } else {
+            let end_b = {
                 let b = slice[i];
                 i += 1;
                 b
@@ -405,14 +420,18 @@ pub fn fnmatch_slice(pattern: &[u8], text: &[u8], flags: c_int) -> bool {
                     }
                 }
                 b'\\' if !noescape => {
-                    if pi + 1 < pattern.len() && ti < text.len() {
-                        let pc = fold_byte(pattern[pi + 1], icase);
-                        let tc = fold_byte(text[ti], icase);
-                        if pc == tc {
+                    if pi + 1 < pattern.len() {
+                        if ti < text.len()
+                            && fold_byte(pattern[pi + 1], icase) == fold_byte(text[ti], icase)
+                        {
                             pi += 2;
                             ti += 1;
                             continue;
                         }
+                    } else if ti < text.len() && text[ti] == b'\\' {
+                        pi += 1;
+                        ti += 1;
+                        continue;
                     }
                 }
                 lit => {
@@ -490,6 +509,8 @@ pub enum RegInst {
     Eol,
     /// Save current offset into capture slot `slot`.
     Save(u8),
+    /// Match previously captured group `1..=9` (`\1`..`\9`).
+    Backref(u8),
     /// Unconditional jump to `pc`.
     Jump(u16),
     /// Non-deterministic split prioritizing `a` then `b`.
@@ -510,6 +531,10 @@ pub struct RegexMeta {
     pub nsub: usize,
     /// Compilation flags.
     pub cflags: c_int,
+    /// Whether the compiled regex contains BRE backreferences (`\1`..`\9`).
+    pub has_backref: bool,
+    /// Whether UTF-8 character-mode matching/validation was requested (`C.UTF-8`).
+    pub utf8: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -523,6 +548,9 @@ struct Parser<'a, 'b> {
     pos: usize,
     ere: bool,
     icase: bool,
+    utf8: bool,
+    has_backref: bool,
+    closed_caps: u32,
     insts: &'b mut [RegInst],
     inst_len: usize,
     classes: &'b mut [CharBitmap],
@@ -948,11 +976,47 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if !self.ere && next == b')' {
                     return Err(REG_EPAREN);
                 }
+                if !self.ere && next == b'|' {
+                    return Err(REG_BADPAT);
+                }
+                if !self.ere && matches!(next, b'1'..=b'9') {
+                    let g = usize::from(next - b'0');
+                    if g > self.nsub || (self.closed_caps & (1u32 << g)) == 0 {
+                        return Err(REG_ESUBREG);
+                    }
+                    self.pos += 2;
+                    self.has_backref = true;
+                    self.emit(RegInst::Backref(g as u8))?;
+                    return Ok(false);
+                }
+                if self.utf8 && next >= 0x80 {
+                    let Some(len) = utf8_char_len(&self.pat[self.pos + 1..]) else {
+                        return Err(REG_BADPAT);
+                    };
+                    self.pos += 1;
+                    for _ in 0..len {
+                        let ch = self.pat[self.pos];
+                        self.pos += 1;
+                        self.emit(RegInst::Byte(ch))?;
+                    }
+                    return Ok(false);
+                }
                 self.pos += 2;
                 self.emit(RegInst::Byte(next))?;
                 Ok(false)
             }
             other => {
+                if self.utf8 && other >= 0x80 {
+                    let Some(len) = utf8_char_len(&self.pat[self.pos..]) else {
+                        return Err(REG_BADPAT);
+                    };
+                    for _ in 0..len {
+                        let ch = self.pat[self.pos];
+                        self.pos += 1;
+                        self.emit(RegInst::Byte(ch))?;
+                    }
+                    return Ok(false);
+                }
                 self.pos += 1;
                 self.emit(RegInst::Byte(other))?;
                 Ok(false)
@@ -993,6 +1057,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             self.pos += 2;
         }
+        if cap_idx < 32 {
+            self.closed_caps |= 1u32 << cap_idx;
+        }
         if cap_idx < MAX_REGEX_CAPS {
             self.emit(RegInst::Save((cap_idx * 2 + 1) as u8))?;
         }
@@ -1000,10 +1067,11 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 }
 
-/// Compiles POSIX BRE or ERE `pattern` into caller-supplied instruction and class slices.
-pub fn compile_regex(
+/// Compiles POSIX BRE or ERE `pattern` with explicit locale `utf8` flag.
+pub fn compile_regex_locale(
     pattern: &[u8],
     cflags: c_int,
+    utf8: bool,
     insts: &mut [RegInst],
     classes: &mut [CharBitmap],
 ) -> Result<RegexMeta, c_int> {
@@ -1012,6 +1080,9 @@ pub fn compile_regex(
         pos: 0,
         ere: (cflags & REG_EXTENDED) != 0,
         icase: (cflags & REG_ICASE) != 0,
+        utf8,
+        has_backref: false,
+        closed_caps: 0,
         insts,
         inst_len: 0,
         classes,
@@ -1030,7 +1101,19 @@ pub fn compile_regex(
         class_len: parser.class_len,
         nsub: parser.nsub,
         cflags,
+        has_backref: parser.has_backref,
+        utf8,
     })
+}
+
+/// Compiles POSIX BRE or ERE `pattern` into caller-supplied instruction and class slices.
+pub fn compile_regex(
+    pattern: &[u8],
+    cflags: c_int,
+    insts: &mut [RegInst],
+    classes: &mut [CharBitmap],
+) -> Result<RegexMeta, c_int> {
+    compile_regex_locale(pattern, cflags, false, insts, classes)
 }
 
 /// Per-thread capture state used during PikeVM execution.
@@ -1157,9 +1240,24 @@ fn add_thread(
     }
 }
 
-/// Executes compiled regex against `text` using linear-time PikeVM, returning `true` on match.
-pub fn exec_regex(
-    insts: &[RegInst],
+fn store_pmatch(pmatch: &mut [regmatch_t], nosub: bool, caps: [regoff_t; MAX_REGEX_CAPS * 2]) {
+    if nosub {
+        return;
+    }
+    for (g, slot) in pmatch.iter_mut().enumerate() {
+        if g < MAX_REGEX_CAPS {
+            slot.rm_so = caps[g * 2];
+            slot.rm_eo = caps[g * 2 + 1];
+        } else {
+            slot.rm_so = -1;
+            slot.rm_eo = -1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_regex_bt(
+    prog: &[RegInst],
     classes: &[CharBitmap],
     meta: RegexMeta,
     text: &[u8],
@@ -1170,7 +1268,198 @@ pub fn exec_regex(
     let icase = (meta.cflags & REG_ICASE) != 0;
     let newline = (meta.cflags & REG_NEWLINE) != 0;
     let nosub = (meta.cflags & REG_NOSUB) != 0;
+    let mut pos_stack = [0usize; MAX_REGEX_INSTS];
+    let mut zero_pos_stack = [usize::MAX; MAX_REGEX_INSTS];
+    let mut zero_depth_stack = [0u8; MAX_REGEX_INSTS];
+    let mut step_budget = 2_000_000usize;
+
+    let mut start = 0usize;
+    while start <= text.len() {
+        let mut sp = 1usize;
+        scratch.curr[0] = PikeThread::default();
+        pos_stack[0] = start;
+        zero_pos_stack[0] = start;
+        zero_depth_stack[0] = 0;
+
+        while sp > 0 && step_budget > 0 {
+            sp -= 1;
+            let mut th = scratch.curr[sp];
+            let mut pos = pos_stack[sp];
+            let mut zero_pos = zero_pos_stack[sp];
+            let mut zero_depth = zero_depth_stack[sp];
+
+            loop {
+                if step_budget == 0 {
+                    break;
+                }
+                step_budget -= 1;
+                let pc = th.pc as usize;
+                if pc >= prog.len() {
+                    break;
+                }
+                match prog[pc] {
+                    RegInst::Match => {
+                        store_pmatch(pmatch, nosub, th.caps);
+                        return true;
+                    }
+                    RegInst::Jump(target) => {
+                        th.pc = target;
+                    }
+                    RegInst::Split(a, b) => {
+                        if zero_pos == pos && zero_depth >= 16 {
+                            th.pc = b;
+                            continue;
+                        }
+                        if sp < MAX_REGEX_INSTS {
+                            let mut alt = th;
+                            alt.pc = b;
+                            scratch.curr[sp] = alt;
+                            pos_stack[sp] = pos;
+                            zero_pos_stack[sp] = zero_pos;
+                            zero_depth_stack[sp] = zero_depth;
+                            sp += 1;
+                        }
+                        if zero_pos == pos {
+                            zero_depth = zero_depth.saturating_add(1);
+                        } else {
+                            zero_pos = pos;
+                            zero_depth = 1;
+                        }
+                        th.pc = a;
+                    }
+                    RegInst::Save(slot) => {
+                        if (slot as usize) < th.caps.len() {
+                            th.caps[slot as usize] = pos as regoff_t;
+                        }
+                        th.pc = (pc + 1) as u16;
+                    }
+                    RegInst::Bol => {
+                        let at_bol = if pos == 0 {
+                            (eflags & REG_NOTBOL) == 0
+                        } else {
+                            newline && text[pos - 1] == b'\n'
+                        };
+                        if !at_bol {
+                            break;
+                        }
+                        th.pc = (pc + 1) as u16;
+                    }
+                    RegInst::Eol => {
+                        let at_eol = if pos == text.len() {
+                            (eflags & REG_NOTEOL) == 0
+                        } else {
+                            newline && text[pos] == b'\n'
+                        };
+                        if !at_eol {
+                            break;
+                        }
+                        th.pc = (pc + 1) as u16;
+                    }
+                    RegInst::Byte(expected) => {
+                        if pos < text.len()
+                            && fold_byte(text[pos], icase) == fold_byte(expected, icase)
+                        {
+                            pos += 1;
+                            zero_depth = 0;
+                            th.pc = (pc + 1) as u16;
+                        } else {
+                            break;
+                        }
+                    }
+                    RegInst::Any => {
+                        if pos >= text.len() || (newline && text[pos] == b'\n') {
+                            break;
+                        }
+                        let step = if meta.utf8 {
+                            let Some(clen) = utf8_char_len(&text[pos..]) else {
+                                break;
+                            };
+                            clen
+                        } else {
+                            1
+                        };
+                        pos += step;
+                        zero_depth = 0;
+                        th.pc = (pc + 1) as u16;
+                    }
+                    RegInst::Class(cidx) => {
+                        if pos >= text.len() || !classes[cidx as usize].contains(text[pos]) {
+                            break;
+                        }
+                        let step = if meta.utf8 && text[pos] >= 0x80 {
+                            let Some(clen) = utf8_char_len(&text[pos..]) else {
+                                break;
+                            };
+                            clen
+                        } else {
+                            1
+                        };
+                        pos += step;
+                        zero_depth = 0;
+                        th.pc = (pc + 1) as u16;
+                    }
+                    RegInst::Backref(group) => {
+                        let g = usize::from(group);
+                        if g >= MAX_REGEX_CAPS {
+                            break;
+                        }
+                        let so = th.caps[g * 2];
+                        let eo = th.caps[g * 2 + 1];
+                        if so < 0 || eo < so {
+                            break;
+                        }
+                        let cap_slice = &text[so as usize..eo as usize];
+                        if pos + cap_slice.len() > text.len() {
+                            break;
+                        }
+                        let mut ok = true;
+                        for (i, &cb) in cap_slice.iter().enumerate() {
+                            if fold_byte(text[pos + i], icase) != fold_byte(cb, icase) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                        pos += cap_slice.len();
+                        if !cap_slice.is_empty() {
+                            zero_depth = 0;
+                        }
+                        th.pc = (pc + 1) as u16;
+                    }
+                }
+            }
+        }
+
+        if meta.utf8 && start < text.len() {
+            let adv = utf8_char_len(&text[start..]).unwrap_or(1);
+            start += adv;
+        } else {
+            start += 1;
+        }
+    }
+    false
+}
+
+/// Executes compiled regex against `text` using linear-time PikeVM (or backtracking NFA when
+/// backreferences or UTF-8 atom matching are active), returning `true` on match.
+pub fn exec_regex(
+    insts: &[RegInst],
+    classes: &[CharBitmap],
+    meta: RegexMeta,
+    text: &[u8],
+    eflags: c_int,
+    pmatch: &mut [regmatch_t],
+    scratch: &mut RegexScratch,
+) -> bool {
     let prog = &insts[..meta.inst_len];
+    if meta.has_backref || meta.utf8 {
+        return exec_regex_bt(prog, classes, meta, text, eflags, pmatch, scratch);
+    }
+    let icase = (meta.cflags & REG_ICASE) != 0;
+    let newline = (meta.cflags & REG_NEWLINE) != 0;
+    let nosub = (meta.cflags & REG_NOSUB) != 0;
 
     scratch.reset();
     let mut gen_id = 1u32;

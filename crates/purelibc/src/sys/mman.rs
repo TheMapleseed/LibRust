@@ -3,16 +3,19 @@
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr::without_provenance_mut;
 
-use pure_syscall::{decode, nr, syscall2, syscall6};
+use pure_syscall::{decode, nr, syscall1, syscall2, syscall4, syscall6};
 pub use purelibc_core::io_events::{MFD_ALLOW_SEALING, MFD_CLOEXEC, MFD_HUGETLB};
 pub use purelibc_core::mman::{
     MADV_DONTNEED, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED, MAP_ANONYMOUS,
-    MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE, MS_ASYNC, MS_INVALIDATE,
-    MS_SYNC, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MCL_CURRENT, MCL_FUTURE, MREMAP_FIXED, MREMAP_MAYMOVE,
+    MS_ASYNC, MS_INVALIDATE, MS_SYNC, POSIX_MADV_DONTNEED, POSIX_MADV_NORMAL, POSIX_MADV_RANDOM,
+    POSIX_MADV_SEQUENTIAL, POSIX_MADV_WILLNEED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 
-use crate::errno::set_errno;
-use crate::types::{off_t, size_t};
+use crate::errno::{EACCES, EINVAL, ENAMETOOLONG, ENOENT, set_errno};
+use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_NOFOLLOW};
+use crate::types::{mode_t, off_t, size_t};
+use crate::unistd::unlink;
 
 /// Returned by `mmap` on failure (`(void *) -1`).
 pub const MAP_FAILED: *mut c_void = without_provenance_mut(usize::MAX);
@@ -149,7 +152,9 @@ pub unsafe extern "C" fn mremap(
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn msync(addr: *mut c_void, len: size_t, flags: c_int) -> c_int {
     // SAFETY: kernel validates range and flags.
-    let raw = unsafe { syscall6(nr::MSYNC, addr as usize, len, flags as usize, 0, 0, 0) };
+    let raw = unsafe {
+        crate::pthread::syscall_cp(nr::MSYNC, addr as usize, len, flags as usize, 0, 0, 0)
+    };
     crate::ret_c_int(raw)
 }
 
@@ -175,6 +180,169 @@ pub unsafe extern "C" fn madvise(addr: *mut c_void, len: size_t, advice: c_int) 
 pub unsafe extern "C" fn memfd_create(name: *const c_char, flags: c_uint) -> c_int {
     // SAFETY: kernel validates `name` and `flags`.
     crate::ret_c_int(unsafe { syscall2(nr::MEMFD_CREATE, name as usize, flags as usize) })
+}
+
+/// Advises kernel on expected access pattern for `[addr, addr + len)` (`posix_madvise`).
+///
+/// Returns `0` or a positive `errno` value directly without updating `errno`.
+///
+/// # Safety
+///
+/// `addr` must refer to valid virtual memory if `advice` is forwarded to `madvise(2)`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn posix_madvise(addr: *mut c_void, len: size_t, advice: c_int) -> c_int {
+    if !(POSIX_MADV_NORMAL..=POSIX_MADV_DONTNEED).contains(&advice) {
+        return EINVAL;
+    }
+    if advice == POSIX_MADV_DONTNEED {
+        return 0;
+    }
+    // SAFETY: `advice` is 0..=3 (non-destructive advice); kernel validates range.
+    let raw = unsafe { syscall6(nr::MADVISE, addr as usize, len, advice as usize, 0, 0, 0) };
+    match decode(raw) {
+        Ok(_) => 0,
+        Err(err) => err.0,
+    }
+}
+
+/// Locks memory pages in `[addr, addr + len)` into RAM (`mlock(2)`).
+///
+/// # Safety
+///
+/// `addr` must refer to a valid address range when `len > 0`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mlock(addr: *const c_void, len: size_t) -> c_int {
+    // SAFETY: kernel validates address range.
+    crate::ret_c_int(unsafe { syscall2(nr::MLOCK, addr as usize, len) })
+}
+
+/// Unlocks memory pages in `[addr, addr + len)` (`munlock(2)`).
+///
+/// # Safety
+///
+/// `addr` must refer to a valid address range when `len > 0`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn munlock(addr: *const c_void, len: size_t) -> c_int {
+    // SAFETY: kernel validates address range.
+    crate::ret_c_int(unsafe { syscall2(nr::MUNLOCK, addr as usize, len) })
+}
+
+/// Locks all currently mapped and/or future pages of the process (`mlockall(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn mlockall(flags: c_int) -> c_int {
+    // SAFETY: `mlockall` takes no pointers.
+    crate::ret_c_int(unsafe { syscall1(nr::MLOCKALL, flags as usize) })
+}
+
+/// Unlocks all pages of the calling process (`munlockall(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn munlockall() -> c_int {
+    // SAFETY: `munlockall` takes no arguments.
+    crate::ret_c_int(unsafe { syscall6(nr::MUNLOCKALL, 0, 0, 0, 0, 0, 0) })
+}
+
+fn format_shm_path(
+    name: *const c_char,
+    dir_prefix: &[u8],
+    out: &mut [u8; 320],
+) -> Result<(), c_int> {
+    if name.is_null() {
+        return Err(EINVAL);
+    }
+    // SAFETY: `name` is NUL-terminated per POSIX `shm_open`/`shm_unlink` contract.
+    let mut raw = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
+    while raw.first() == Some(&b'/') {
+        raw = &raw[1..];
+    }
+    if raw.is_empty() || raw == b"." || raw == b".." || raw.contains(&b'/') {
+        return Err(EINVAL);
+    }
+    if raw.len() > 255 {
+        return Err(ENAMETOOLONG);
+    }
+    let total = dir_prefix.len() + raw.len() + 1;
+    if total > out.len() {
+        return Err(ENAMETOOLONG);
+    }
+    out[..dir_prefix.len()].copy_from_slice(dir_prefix);
+    out[dir_prefix.len()..dir_prefix.len() + raw.len()].copy_from_slice(raw);
+    out[dir_prefix.len() + raw.len()] = 0;
+    Ok(())
+}
+
+/// Opens or creates a POSIX shared memory object (`shm_open`).
+///
+/// # Safety
+///
+/// `name` must be a valid NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: mode_t) -> c_int {
+    let mut path_buf = [0u8; 320];
+    if let Err(err) = format_shm_path(name, b"/dev/shm/", &mut path_buf) {
+        set_errno(err);
+        return -1;
+    }
+    let open_flags = oflag | O_NOFOLLOW | O_CLOEXEC;
+    // SAFETY: `path_buf` is NUL-terminated; `shm_open` must not act as a cancellation point.
+    let fd = crate::ret_c_int(unsafe {
+        syscall4(
+            nr::OPENAT,
+            AT_FDCWD as isize as usize,
+            path_buf.as_ptr() as usize,
+            open_flags as isize as usize,
+            mode as usize,
+        )
+    });
+    if fd >= 0 {
+        return fd;
+    }
+    let err = crate::errno::get_errno();
+    if (err == ENOENT || err == EACCES) && (oflag & O_CREAT) != 0 {
+        let mut fallback = [0u8; 320];
+        if format_shm_path(name, b"/tmp/.purelibc_shm_", &mut fallback).is_ok() {
+            // SAFETY: `fallback` is NUL-terminated; `shm_open` must not act as a cancellation point.
+            let ffd = crate::ret_c_int(unsafe {
+                syscall4(
+                    nr::OPENAT,
+                    AT_FDCWD as isize as usize,
+                    fallback.as_ptr() as usize,
+                    open_flags as isize as usize,
+                    mode as usize,
+                )
+            });
+            if ffd >= 0 {
+                return ffd;
+            }
+        }
+    }
+    -1
+}
+
+/// Unlinks a POSIX shared memory object (`shm_unlink`).
+///
+/// # Safety
+///
+/// `name` must be a valid NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
+    let mut path_buf = [0u8; 320];
+    if let Err(err) = format_shm_path(name, b"/dev/shm/", &mut path_buf) {
+        set_errno(err);
+        return -1;
+    }
+    // SAFETY: `path_buf` is NUL-terminated.
+    let rc = unsafe { unlink(path_buf.as_ptr().cast()) };
+    if rc == 0 {
+        return 0;
+    }
+    let mut fallback = [0u8; 320];
+    if format_shm_path(name, b"/tmp/.purelibc_shm_", &mut fallback).is_ok() {
+        // SAFETY: `fallback` is NUL-terminated.
+        if unsafe { unlink(fallback.as_ptr().cast()) } == 0 {
+            return 0;
+        }
+    }
+    -1
 }
 
 #[cfg(test)]

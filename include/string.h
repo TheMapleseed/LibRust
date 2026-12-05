@@ -2,6 +2,7 @@
 #ifndef _STRING_H
 #define _STRING_H
 
+#include <bits/locale_t.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -24,7 +25,9 @@ size_t strnlen(const char *s, size_t maxlen);
 int strcmp(const char *s1, const char *s2);
 int strncmp(const char *s1, const char *s2, size_t n);
 int strcoll(const char *s1, const char *s2);
+int strcoll_l(const char *s1, const char *s2, locale_t locale);
 size_t strxfrm(char *dest, const char *src, size_t n);
+size_t strxfrm_l(char *dest, const char *src, size_t n, locale_t locale);
 int strcasecmp(const char *s1, const char *s2);
 int strncasecmp(const char *s1, const char *s2, size_t n);
 char *stpcpy(char *dest, const char *src);
@@ -50,6 +53,7 @@ char *strtok_r(char *s, const char *delim, char **saveptr);
 char *strsep(char **stringp, const char *delim);
 int strverscmp(const char *l, const char *r);
 char *strerror(int errnum);
+char *strerror_l(int errnum, locale_t locale);
 int strerror_r(int errnum, char *buf, size_t buflen);
 char *strsignal(int sig);
 

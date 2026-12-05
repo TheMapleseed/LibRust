@@ -45,6 +45,10 @@ pub const extern "C" fn ntohs(netshort: u16) -> u16 {
 /// (`AF_INET`) or `struct in6_addr` (`AF_INET6`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn inet_pton(af: c_int, src: *const c_char, dst: *mut c_void) -> c_int {
+    if af != AF_INET && af != AF_INET6 {
+        set_errno(EAFNOSUPPORT);
+        return -1;
+    }
     // SAFETY: `src` is null or NUL-terminated per caller contract.
     let Some(bytes) = (unsafe { cstr(src) }) else {
         return 0;
@@ -69,10 +73,7 @@ pub unsafe extern "C" fn inet_pton(af: c_int, src: *const c_char, dst: *mut c_vo
             unsafe { core::ptr::copy_nonoverlapping(octets.as_ptr(), dst.cast::<u8>(), 16) };
             1
         }
-        _ => {
-            set_errno(EAFNOSUPPORT);
-            -1
-        }
+        _ => unreachable!(),
     }
 }
 

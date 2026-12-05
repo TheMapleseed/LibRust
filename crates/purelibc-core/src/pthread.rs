@@ -72,6 +72,50 @@ pub const PTHREAD_PROCESS_PRIVATE: c_int = 0;
 /// Process-shared synchronization primitive.
 pub const PTHREAD_PROCESS_SHARED: c_int = 1;
 
+/// Inherit scheduling policy/params from creating thread.
+pub const PTHREAD_INHERIT_SCHED: c_int = 0;
+/// Use explicit scheduling policy/params from `pthread_attr_t`.
+pub const PTHREAD_EXPLICIT_SCHED: c_int = 1;
+
+/// System-wide contention scope.
+pub const PTHREAD_SCOPE_SYSTEM: c_int = 0;
+/// Process-local contention scope.
+pub const PTHREAD_SCOPE_PROCESS: c_int = 1;
+
+/// Enable thread cancellation.
+pub const PTHREAD_CANCEL_ENABLE: c_int = 0;
+/// Disable thread cancellation.
+pub const PTHREAD_CANCEL_DISABLE: c_int = 1;
+/// Defer cancellation until a cancellation point.
+pub const PTHREAD_CANCEL_DEFERRED: c_int = 0;
+/// Deliver cancellation asynchronously.
+pub const PTHREAD_CANCEL_ASYNCHRONOUS: c_int = 1;
+
+/// Non-robust mutex (owner exit leaves mutex locked).
+pub const PTHREAD_MUTEX_STALLED: c_int = 0;
+/// Robust mutex (owner exit yields `EOWNERDEAD`).
+pub const PTHREAD_MUTEX_ROBUST: c_int = 1;
+
+/// No priority inheritance protocol.
+pub const PTHREAD_PRIO_NONE: c_int = 0;
+/// Priority inheritance protocol.
+pub const PTHREAD_PRIO_INHERIT: c_int = 1;
+/// Priority ceiling protect protocol.
+pub const PTHREAD_PRIO_PROTECT: c_int = 2;
+
+/// Futex `LOCK_PI` command.
+pub const FUTEX_LOCK_PI: c_int = 6;
+/// Futex `UNLOCK_PI` command.
+pub const FUTEX_UNLOCK_PI: c_int = 7;
+/// Futex `TRYLOCK_PI` command.
+pub const FUTEX_TRYLOCK_PI: c_int = 8;
+/// Robust futex waiter bit (`0x8000_0000`).
+pub const FUTEX_WAITERS: u32 = 0x8000_0000;
+/// Robust futex dead-owner bit (`0x4000_0000`).
+pub const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
+/// Robust futex TID mask (`0x3fff_ffff`).
+pub const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
+
 /// Initial value for `pthread_once_t`.
 pub const PTHREAD_ONCE_INIT: pthread_once_t = 0;
 /// Returned by `pthread_barrier_wait` to one designated thread.
@@ -261,6 +305,16 @@ pub struct ThreadAttr {
     pub stacksize: usize,
     /// Requested guard size in bytes.
     pub guardsize: usize,
+    /// Caller-provided stack base address (`0` when library-allocated).
+    pub stackaddr: usize,
+    /// Scheduling policy (`SCHED_OTHER`, `SCHED_FIFO`, `SCHED_RR`, ...).
+    pub schedpolicy: c_int,
+    /// Scheduling priority parameters.
+    pub schedparam: sched_param,
+    /// `PTHREAD_INHERIT_SCHED` or `PTHREAD_EXPLICIT_SCHED`.
+    pub inheritsched: c_int,
+    /// `PTHREAD_SCOPE_SYSTEM` or `PTHREAD_SCOPE_PROCESS`.
+    pub scope: c_int,
 }
 
 impl Default for ThreadAttr {
@@ -269,16 +323,24 @@ impl Default for ThreadAttr {
             detachstate: PTHREAD_CREATE_JOINABLE,
             stacksize: PTHREAD_DEFAULT_STACK,
             guardsize: PTHREAD_DEFAULT_GUARD,
+            stackaddr: 0,
+            schedpolicy: SCHED_OTHER,
+            schedparam: sched_param { sched_priority: 0 },
+            inheritsched: PTHREAD_INHERIT_SCHED,
+            scope: PTHREAD_SCOPE_SYSTEM,
         }
     }
 }
 
 /// Encodes `ThreadAttr` into `pthread_attr_t.__size`.
 pub fn pack_attr(attr: &mut pthread_attr_t, cfg: ThreadAttr) {
-    attr.__size[0] = cfg.detachstate as u64;
+    attr.__size[0] = u64::from(cfg.detachstate as u32) | (u64::from(cfg.inheritsched as u32) << 32);
     attr.__size[1] = cfg.stacksize as u64;
     attr.__size[2] = cfg.guardsize as u64;
     attr.__size[3] = 0x5054_4154;
+    attr.__size[4] = cfg.stackaddr as u64;
+    attr.__size[5] = u64::from(cfg.schedpolicy as u32) | (u64::from(cfg.scope as u32) << 32);
+    attr.__size[6] = u64::from(cfg.schedparam.sched_priority as u32);
 }
 
 /// Decodes `ThreadAttr` from `pthread_attr_t.__size`, applying defaults if uninitialized.
@@ -287,16 +349,67 @@ pub fn unpack_attr(attr: &pthread_attr_t) -> ThreadAttr {
         return ThreadAttr::default();
     }
     ThreadAttr {
-        detachstate: attr.__size[0] as c_int,
+        detachstate: (attr.__size[0] & 0xffff_ffff) as u32 as c_int,
         stacksize: (attr.__size[1] as usize).max(PTHREAD_STACK_MIN),
         guardsize: attr.__size[2] as usize,
+        stackaddr: attr.__size[4] as usize,
+        schedpolicy: (attr.__size[5] & 0xffff_ffff) as u32 as c_int,
+        schedparam: sched_param {
+            sched_priority: (attr.__size[6] & 0xffff_ffff) as u32 as c_int,
+        },
+        inheritsched: ((attr.__size[0] >> 32) & 0xffff_ffff) as u32 as c_int,
+        scope: ((attr.__size[5] >> 32) & 0xffff_ffff) as u32 as c_int,
     }
 }
 
-/// Safe atomic state layout overlaid on `pthread_mutex_t` (16 bytes <= 40 bytes).
+/// Unpacked mutex attribute values stored in `pthread_mutexattr_t`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MutexAttr {
+    /// `PTHREAD_MUTEX_NORMAL`, `RECURSIVE`, or `ERRORCHECK`.
+    pub kind: c_int,
+    /// `PTHREAD_PROCESS_PRIVATE` or `PTHREAD_PROCESS_SHARED`.
+    pub pshared: c_int,
+    /// `PTHREAD_MUTEX_STALLED` or `PTHREAD_MUTEX_ROBUST`.
+    pub robust: c_int,
+    /// `PTHREAD_PRIO_NONE`, `INHERIT`, or `PROTECT`.
+    pub protocol: c_int,
+}
+
+impl Default for MutexAttr {
+    fn default() -> Self {
+        Self {
+            kind: PTHREAD_MUTEX_NORMAL,
+            pshared: PTHREAD_PROCESS_PRIVATE,
+            robust: PTHREAD_MUTEX_STALLED,
+            protocol: PTHREAD_PRIO_NONE,
+        }
+    }
+}
+
+/// Encodes `MutexAttr` into a `u32` bitmask.
+#[must_use]
+pub const fn pack_mutex_attr(cfg: MutexAttr) -> u32 {
+    ((cfg.kind as u32) & 0x3)
+        | (((cfg.pshared as u32) & 0x1) << 4)
+        | (((cfg.robust as u32) & 0x1) << 5)
+        | (((cfg.protocol as u32) & 0x3) << 6)
+}
+
+/// Decodes `MutexAttr` from a `u32` bitmask.
+#[must_use]
+pub const fn unpack_mutex_attr(raw: u32) -> MutexAttr {
+    MutexAttr {
+        kind: (raw & 0x3) as c_int,
+        pshared: ((raw >> 4) & 0x1) as c_int,
+        robust: ((raw >> 5) & 0x1) as c_int,
+        protocol: ((raw >> 6) & 0x3) as c_int,
+    }
+}
+
+/// Safe atomic state layout overlaid on `pthread_mutex_t` (40 bytes <= 40 bytes on x86_64, <= 48 on aarch64).
 #[repr(C)]
 pub struct MutexRepr {
-    /// `0` = unlocked, `1` = locked uncontended, `2` = locked with potential waiters.
+    /// Futex lock word: `0` = unlocked, `1`/`2` or `tid` (`| FUTEX_WAITERS | FUTEX_OWNER_DIED`).
     pub state: AtomicI32,
     /// Owning thread TID (`0` when unlocked).
     pub owner: AtomicI32,
@@ -304,9 +417,35 @@ pub struct MutexRepr {
     pub count: AtomicU32,
     /// `PTHREAD_MUTEX_NORMAL` / `RECURSIVE` / `ERRORCHECK`.
     pub kind: AtomicI32,
+    /// Intrusive kernel `robust_list.next` pointer (offset 16, `futex_offset = -16`).
+    pub robust_next: AtomicUsize,
+    /// Intrusive doubly-linked previous node pointer for O(1) robust list unlink.
+    pub robust_prev: AtomicUsize,
+    /// Packed mutex runtime flags (robust/pshared/protocol/inconsistent/unrecoverable).
+    pub flags: AtomicU32,
+    /// Priority ceiling / reserved padding.
+    pub prioceiling: AtomicI32,
 }
 
-/// Safe atomic state layout overlaid on `pthread_cond_t` (12 bytes <= 48 bytes).
+/// Linux kernel `struct robust_list` intrusive node.
+#[repr(C)]
+pub struct RobustListNode {
+    /// Next entry in circular robust list (`&head.list` at tail).
+    pub next: AtomicUsize,
+}
+
+/// Linux kernel `struct robust_list_head` passed to `set_robust_list(2)`.
+#[repr(C)]
+pub struct RobustListHead {
+    /// List sentinel node (`list.next` points to first owned robust node or `&list`).
+    pub list: RobustListNode,
+    /// Signed offset from `robust_list` node to the `u32` futex word (`-16`).
+    pub futex_offset: isize,
+    /// Pending lock/unlock node address during critical section.
+    pub list_op_pending: AtomicUsize,
+}
+
+/// Safe atomic state layout overlaid on `pthread_cond_t` (16 bytes <= 48 bytes).
 #[repr(C)]
 pub struct CondRepr {
     /// Sequence counter incremented on signal/broadcast.
@@ -315,9 +454,11 @@ pub struct CondRepr {
     pub waiters: AtomicI32,
     /// Clock ID (`CLOCK_REALTIME` = 0 or `CLOCK_MONOTONIC` = 1).
     pub clock_id: AtomicI32,
+    /// `PTHREAD_PROCESS_PRIVATE` (0) or `PTHREAD_PROCESS_SHARED` (1).
+    pub pshared: AtomicI32,
 }
 
-/// Safe atomic state layout overlaid on `pthread_rwlock_t` (12 bytes <= 56 bytes).
+/// Safe atomic state layout overlaid on `pthread_rwlock_t` (16 bytes <= 56 bytes).
 #[repr(C)]
 pub struct RwlockRepr {
     /// `0` = free, `> 0` = reader count, `-1` = writer locked.
@@ -326,6 +467,8 @@ pub struct RwlockRepr {
     pub waiters: AtomicI32,
     /// Writer TID (`0` when not write-locked).
     pub writer: AtomicI32,
+    /// `PTHREAD_PROCESS_PRIVATE` (0) or `PTHREAD_PROCESS_SHARED` (1).
+    pub pshared: AtomicI32,
 }
 
 /// Safe atomic state layout overlaid on `pthread_barrier_t` (16 bytes <= 32 bytes).
@@ -337,8 +480,8 @@ pub struct BarrierRepr {
     pub remaining: AtomicU32,
     /// Barrier generation counter.
     pub generation: AtomicI32,
-    /// Padding / serial flag.
-    pub _pad: AtomicI32,
+    /// `PTHREAD_PROCESS_PRIVATE` (0) or `PTHREAD_PROCESS_SHARED` (1).
+    pub pshared: AtomicI32,
 }
 
 /// Metadata entry for a single `pthread_key_t` slot.
@@ -434,6 +577,8 @@ const _: () = {
     assert!(size_of::<pthread_rwlockattr_t>() == 8);
     assert!(size_of::<pthread_barrier_t>() == 32);
     assert!(size_of::<MutexRepr>() <= size_of::<pthread_mutex_t>());
+    assert!(core::mem::offset_of!(MutexRepr, state) == 0);
+    assert!(core::mem::offset_of!(MutexRepr, robust_next) == 16);
     assert!(size_of::<CondRepr>() <= size_of::<pthread_cond_t>());
     assert!(size_of::<RwlockRepr>() <= size_of::<pthread_rwlock_t>());
     assert!(size_of::<BarrierRepr>() <= size_of::<pthread_barrier_t>());
@@ -452,6 +597,11 @@ mod tests {
             detachstate: PTHREAD_CREATE_DETACHED,
             stacksize: 1024 * 1024,
             guardsize: 8192,
+            stackaddr: 0x1000_0000,
+            schedpolicy: SCHED_RR,
+            schedparam: sched_param { sched_priority: 12 },
+            inheritsched: PTHREAD_EXPLICIT_SCHED,
+            scope: PTHREAD_SCOPE_PROCESS,
         };
         pack_attr(&mut raw, custom);
         assert_eq!(unpack_attr(&raw), custom);

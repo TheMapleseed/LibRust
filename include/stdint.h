@@ -34,8 +34,11 @@ typedef unsigned long uint_fast16_t;
 typedef unsigned long uint_fast32_t;
 typedef unsigned long uint_fast64_t;
 
+#ifndef _INTPTR_T_DEFINED
+#define _INTPTR_T_DEFINED
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+#endif
 
 typedef long intmax_t;
 typedef unsigned long uintmax_t;

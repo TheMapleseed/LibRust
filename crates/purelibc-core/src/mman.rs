@@ -42,3 +42,19 @@ pub const MADV_SEQUENTIAL: c_int = 2;
 pub const MADV_WILLNEED: c_int = 3;
 /// Pages are no longer needed and may be discarded.
 pub const MADV_DONTNEED: c_int = 4;
+
+/// Lock all pages currently mapped (`mlockall`).
+pub const MCL_CURRENT: c_int = 1;
+/// Lock all pages mapped in the future (`mlockall`).
+pub const MCL_FUTURE: c_int = 2;
+
+/// POSIX normal memory access pattern (`posix_madvise`).
+pub const POSIX_MADV_NORMAL: c_int = MADV_NORMAL;
+/// POSIX random memory access pattern (`posix_madvise`).
+pub const POSIX_MADV_RANDOM: c_int = MADV_RANDOM;
+/// POSIX sequential memory access pattern (`posix_madvise`).
+pub const POSIX_MADV_SEQUENTIAL: c_int = MADV_SEQUENTIAL;
+/// POSIX expect pages soon (`posix_madvise`).
+pub const POSIX_MADV_WILLNEED: c_int = MADV_WILLNEED;
+/// POSIX pages no longer needed (`posix_madvise`).
+pub const POSIX_MADV_DONTNEED: c_int = MADV_DONTNEED;

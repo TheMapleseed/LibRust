@@ -40,6 +40,40 @@ typedef long off64_t;
 typedef int pid_t;
 #endif
 
+#ifndef _ID_T_DEFINED
+#define _ID_T_DEFINED
+typedef unsigned int id_t;
+#endif
+
+#ifndef _KEY_T_DEFINED
+#define _KEY_T_DEFINED
+typedef int key_t;
+#endif
+
+#ifndef _TIMER_T_DEFINED
+#define _TIMER_T_DEFINED
+typedef void *timer_t;
+#endif
+
+#ifndef _FSBLKCNT_T_DEFINED
+#define _FSBLKCNT_T_DEFINED
+typedef unsigned long fsblkcnt_t;
+typedef unsigned long fsfilcnt_t;
+#endif
+
+#ifndef _IPC_TYPES_DEFINED
+#define _IPC_TYPES_DEFINED
+typedef unsigned long msgqnum_t;
+typedef unsigned long msglen_t;
+typedef unsigned long shmatt_t;
+#endif
+
+#ifndef _INTPTR_T_DEFINED
+#define _INTPTR_T_DEFINED
+typedef long intptr_t;
+typedef unsigned long uintptr_t;
+#endif
+
 #ifndef _UID_T_DEFINED
 #define _UID_T_DEFINED
 typedef unsigned int uid_t;

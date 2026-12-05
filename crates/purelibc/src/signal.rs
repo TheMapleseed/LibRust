@@ -6,17 +6,23 @@ use core::ptr::null_mut;
 use pure_syscall::{nr, syscall2, syscall3, syscall4};
 use purelibc_arch::sigreturn::purelibc_restore_rt;
 pub use purelibc_core::signal::{
-    NSIG, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART,
-    SA_RESTORER, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_ERR, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK,
-    SIGABRT, SIGALRM, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGIO, SIGKILL,
-    SIGPIPE, SIGPROF, SIGPWR, SIGQUIT, SIGRTMAX, SIGRTMIN, SIGSEGV, SIGSTOP, SIGSYS, SIGTERM,
-    SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGUSR1, SIGUSR2, SIGVTALRM, SIGWINCH, SIGXCPU,
-    SIGXFSZ, SS_DISABLE, SS_ONSTACK,
+    BUS_ADRALN, BUS_ADRERR, BUS_OBJERR, CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED,
+    CLD_STOPPED, CLD_TRAPPED, FPE_FLTDIV, FPE_FLTINV, FPE_FLTOVF, FPE_FLTRES, FPE_FLTSUB,
+    FPE_FLTUND, FPE_INTDIV, FPE_INTOVF, ILL_BADSTK, ILL_COPROC, ILL_ILLADR, ILL_ILLOPC, ILL_ILLOPN,
+    ILL_ILLTRP, ILL_PRVOPC, ILL_PRVREG, MINSIGSTKSZ, NSIG, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER,
+    SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SA_SIGINFO, SEGV_ACCERR, SEGV_MAPERR,
+    SI_ASYNCIO, SI_MESGQ, SI_QUEUE, SI_TIMER, SI_USER, SIG_BLOCK, SIG_DFL, SIG_ERR, SIG_HOLD,
+    SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGABRT, SIGALRM, SIGBUS, SIGCHLD, SIGCONT, SIGEV_NONE,
+    SIGEV_SIGNAL, SIGEV_THREAD, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGIO, SIGKILL, SIGPIPE, SIGPROF,
+    SIGPWR, SIGQUIT, SIGRTMAX, SIGRTMIN, SIGSEGV, SIGSTKSZ, SIGSTOP, SIGSYS, SIGTERM, SIGTRAP,
+    SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGUSR1, SIGUSR2, SIGVTALRM, SIGWINCH, SIGXCPU, SIGXFSZ,
+    SS_DISABLE, SS_ONSTACK, TRAP_BRKPT, TRAP_TRACE, mcontext_t, ucontext_t,
 };
 use purelibc_core::signal::{
     mask_for_procmask, sigaddset_safe, sigdelset_safe, sigemptyset_safe, sigfillset_safe,
     sigismember_safe, signal_description, valid_user_signal,
 };
+pub use purelibc_core::types::{SigevThread, SigevUn, sigevent, sigval};
 
 use crate::errno::{EFAULT, EINVAL, get_errno, set_errno};
 use crate::ffi::cstr;
@@ -336,10 +342,14 @@ pub unsafe extern "C" fn sigsuspend(mask: *const sigset_t) -> c_int {
     let kmask: u64 = unsafe { (*mask).__val[0] };
     // SAFETY: `kmask` is a valid 8-byte kernel sigset buffer.
     let raw = unsafe {
-        syscall2(
+        crate::pthread::syscall_cp(
             nr::RT_SIGSUSPEND,
             (&raw const kmask) as usize,
             size_of_kernel_sigset(),
+            0,
+            0,
+            0,
+            0,
         )
     };
     crate::ret_c_int(raw)
@@ -364,12 +374,14 @@ pub unsafe extern "C" fn sigtimedwait(
     let kset: u64 = unsafe { (*set).__val[0] };
     // SAFETY: kernel reads 8 bytes from `kset`, checks `info` and `timeout`.
     let raw = unsafe {
-        syscall4(
+        crate::pthread::syscall_cp(
             nr::RT_SIGTIMEDWAIT,
             (&raw const kset) as usize,
             info as usize,
             timeout as usize,
             size_of_kernel_sigset(),
+            0,
+            0,
         )
     };
     crate::ret_c_int(raw)
@@ -429,14 +441,38 @@ pub extern "C" fn killpg(pgrp: pid_t, sig: c_int) -> c_int {
     kill(-pgrp, sig)
 }
 
-/// Sends `sig` to the calling process. Returns `0`, or `-1` with `errno` set.
+/// Sends `sig` to the calling thread (`raise(3)`), blocking signals across
+/// `(getpid, gettid, tgkill)` so an async `fork()` in a signal handler cannot race.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn raise(sig: c_int) -> c_int {
+    let mut old_mask = 0u64;
+    let all_user_mask = !purelibc_core::signal::INTERNAL_SIG_MASK;
+    // SAFETY: kernel reads `all_user_mask` and writes `old_mask` on stack.
+    let _ = unsafe {
+        syscall4(
+            nr::RT_SIGPROCMASK,
+            SIG_BLOCK as usize,
+            (&raw const all_user_mask) as usize,
+            (&raw mut old_mask) as usize,
+            size_of_kernel_sigset(),
+        )
+    };
     let tid = crate::unistd::gettid();
     let pid = crate::unistd::getpid();
     // SAFETY: `tgkill` takes no pointer arguments.
     let raw = unsafe { syscall3(nr::TGKILL, pid as usize, tid as usize, sig as usize) };
-    crate::ret_c_int(raw)
+    let rc = crate::ret_c_int(raw);
+    // SAFETY: restoring previous signal mask from stack `old_mask`.
+    let _ = unsafe {
+        syscall4(
+            nr::RT_SIGPROCMASK,
+            SIG_SETMASK as usize,
+            (&raw const old_mask) as usize,
+            0,
+            size_of_kernel_sigset(),
+        )
+    };
+    rc
 }
 
 /// Writes `s` (if non-empty) and the signal description for `sig` to stderr.
@@ -460,6 +496,213 @@ pub unsafe extern "C" fn psignal(sig: c_int, s: *const core::ffi::c_char) {
     let _ = unsafe { crate::unistd::write(2, desc.as_ptr().cast(), desc.len()) };
     // SAFETY: static newline literal.
     let _ = unsafe { crate::unistd::write(2, b"\n".as_ptr().cast(), 1) };
+}
+
+/// Writes `s` (if non-empty) and the signal description for `pinfo->si_signo` to stderr.
+///
+/// # Safety
+///
+/// `pinfo` must point to a valid `siginfo_t` (or be null); `s`, if non-null, must be NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn psiginfo(pinfo: *const siginfo_t, s: *const core::ffi::c_char) {
+    let sig = if pinfo.is_null() {
+        -1
+    } else {
+        // SAFETY: `pinfo` is non-null and readable.
+        unsafe { (*pinfo).si_signo }
+    };
+    // SAFETY: forwarded to `psignal` with caller's `s`.
+    unsafe { psignal(sig, s) };
+}
+
+/// Controls whether `sig` restarts interrupted system calls (`siginterrupt(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn siginterrupt(sig: c_int, flag: c_int) -> c_int {
+    let mut act = c_sigaction {
+        sa_handler: 0,
+        sa_mask: sigset_t::default(),
+        sa_flags: 0,
+        sa_restorer: None,
+    };
+    // SAFETY: `act` is writable and valid.
+    if unsafe { sigaction(sig, core::ptr::null(), &mut act) } < 0 {
+        return -1;
+    }
+    if flag != 0 {
+        act.sa_flags &= !SA_RESTART;
+    } else {
+        act.sa_flags |= SA_RESTART;
+    }
+    // SAFETY: `act` is readable and valid.
+    unsafe { sigaction(sig, &act, null_mut()) }
+}
+
+/// Adds `sig` to the calling thread's signal mask (`sighold`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn sighold(sig: c_int) -> c_int {
+    let mut set = sigset_t::default();
+    // SAFETY: `set` is valid and writable.
+    if unsafe { sigaddset(&mut set, sig) } < 0 {
+        return -1;
+    }
+    // SAFETY: `set` is valid and readable.
+    unsafe { sigprocmask(SIG_BLOCK, &set, null_mut()) }
+}
+
+/// Removes `sig` from the calling thread's signal mask (`sigrelse`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn sigrelse(sig: c_int) -> c_int {
+    let mut set = sigset_t::default();
+    // SAFETY: `set` is valid and writable.
+    if unsafe { sigaddset(&mut set, sig) } < 0 {
+        return -1;
+    }
+    // SAFETY: `set` is valid and readable.
+    unsafe { sigprocmask(SIG_UNBLOCK, &set, null_mut()) }
+}
+
+/// Sets the disposition of `sig` to `SIG_IGN` (`sigignore`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn sigignore(sig: c_int) -> c_int {
+    let act = c_sigaction {
+        sa_handler: SIG_IGN,
+        sa_mask: sigset_t::default(),
+        sa_flags: 0,
+        sa_restorer: None,
+    };
+    // SAFETY: `act` is readable and valid.
+    unsafe { sigaction(sig, &act, null_mut()) }
+}
+
+/// Temporarily removes `sig` from the signal mask and suspends until a signal arrives (`sigpause`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn sigpause(sig: c_int) -> c_int {
+    if !valid_user_signal(sig) {
+        set_errno(EINVAL);
+        return -1;
+    }
+    let mut old = sigset_t::default();
+    // SAFETY: `old` is writable.
+    if unsafe { sigprocmask(0, core::ptr::null(), &mut old) } < 0 {
+        return -1;
+    }
+    // SAFETY: `old` is writable and initialized.
+    if unsafe { sigdelset(&mut old, sig) } < 0 {
+        return -1;
+    }
+    // SAFETY: `old` is readable and valid.
+    unsafe { sigsuspend(&old) }
+}
+
+/// Legacy System V signal disposition setter (`sigset(3)`).
+///
+/// # Safety
+///
+/// `disp` must be `SIG_DFL`, `SIG_IGN`, `SIG_HOLD`, or a valid signal handler function pointer.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sigset(sig: c_int, disp: usize) -> usize {
+    if !valid_user_signal(sig) || sig == SIGKILL || sig == SIGSTOP {
+        set_errno(EINVAL);
+        return SIG_ERR;
+    }
+    let mut set = sigset_t::default();
+    // SAFETY: `set` is valid and writable.
+    if unsafe { sigaddset(&mut set, sig) } < 0 {
+        return SIG_ERR;
+    }
+    let mut old_mask = sigset_t::default();
+    // SAFETY: `old_mask` is writable.
+    if unsafe { sigprocmask(0, core::ptr::null(), &mut old_mask) } < 0 {
+        return SIG_ERR;
+    }
+    // SAFETY: `old_mask` is readable.
+    let was_blocked = unsafe { sigismember(&old_mask, sig) } == 1;
+    let mut old_act = c_sigaction {
+        sa_handler: 0,
+        sa_mask: sigset_t::default(),
+        sa_flags: 0,
+        sa_restorer: None,
+    };
+    if disp == SIG_HOLD {
+        // SAFETY: `old_act` is writable.
+        if unsafe { sigaction(sig, core::ptr::null(), &mut old_act) } < 0 {
+            return SIG_ERR;
+        }
+        // SAFETY: `set` is readable.
+        if unsafe { sigprocmask(SIG_BLOCK, &set, null_mut()) } < 0 {
+            return SIG_ERR;
+        }
+    } else {
+        let act = c_sigaction {
+            sa_handler: disp,
+            sa_mask: sigset_t::default(),
+            sa_flags: 0,
+            sa_restorer: None,
+        };
+        // SAFETY: `act` is readable and `old_act` is writable.
+        if unsafe { sigaction(sig, &act, &mut old_act) } < 0 {
+            return SIG_ERR;
+        }
+        if was_blocked {
+            // SAFETY: `set` is readable.
+            if unsafe { sigprocmask(SIG_UNBLOCK, &set, null_mut()) } < 0 {
+                return SIG_ERR;
+            }
+        }
+    }
+    if was_blocked {
+        SIG_HOLD
+    } else {
+        old_act.sa_handler
+    }
+}
+
+/// Queues signal `sig` with associated payload `value` to `pid` (`sigqueue(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn sigqueue(pid: pid_t, sig: c_int, value: sigval) -> c_int {
+    if !(0..NSIG).contains(&sig) {
+        set_errno(EINVAL);
+        return -1;
+    }
+    let mut info = siginfo_t::default();
+    info.si_signo = sig;
+    info.si_code = SI_QUEUE;
+    let sender_pid = crate::unistd::getpid() as u32 as u64;
+    let sender_uid = crate::unistd::getuid() as u32 as u64;
+    info._fields[0] = sender_pid | (sender_uid << 32);
+    // SAFETY: reading `sival_ptr` reads the full 8-byte union representation on 64-bit Linux.
+    info._fields[1] = unsafe { value.sival_ptr as usize as u64 };
+    // SAFETY: `info` is valid 128-byte `siginfo_t`.
+    let raw = unsafe {
+        syscall3(
+            nr::RT_SIGQUEUEINFO,
+            pid as isize as usize,
+            sig as usize,
+            (&raw const info) as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
+/// Sends signal `sig` to thread `tid` (`tkill(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn tkill(tid: pid_t, sig: c_int) -> c_int {
+    // SAFETY: `tkill` takes scalar integer arguments.
+    crate::ret_c_int(unsafe { syscall2(nr::TKILL, tid as isize as usize, sig as usize) })
+}
+
+/// Sends signal `sig` to thread `tid` in thread group `tgid` (`tgkill(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn tgkill(tgid: pid_t, tid: pid_t, sig: c_int) -> c_int {
+    // SAFETY: `tgkill` takes scalar integer arguments.
+    crate::ret_c_int(unsafe {
+        syscall3(
+            nr::TGKILL,
+            tgid as isize as usize,
+            tid as isize as usize,
+            sig as usize,
+        )
+    })
 }
 
 /// Silences unused `c_void` if not referenced directly outside tests.

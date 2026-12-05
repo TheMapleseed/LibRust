@@ -27,11 +27,16 @@ typedef off_t fpos_t;
 #define FILENAME_MAX 4096
 #define FOPEN_MAX 256
 #define TMP_MAX 238328
+#define L_ctermid 20
+#define L_tmpnam 20
 
 extern FILE *stdin;
 extern FILE *stdout;
 extern FILE *stderr;
 
+char *ctermid(char *s);
+char *tmpnam(char *s);
+char *tempnam(const char *dir, const char *pfx);
 FILE *fopen(const char *pathname, const char *mode);
 FILE *fopen64(const char *pathname, const char *mode);
 FILE *fdopen(int fd, const char *mode);
@@ -56,12 +61,17 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream);
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream);
 int fgetc(FILE *stream);
 int getc(FILE *stream);
+int getc_unlocked(FILE *stream);
 int getchar(void);
+int getchar_unlocked(void);
 int fputc(int c, FILE *stream);
 int putc(int c, FILE *stream);
+int putc_unlocked(int c, FILE *stream);
 int putchar(int c);
+int putchar_unlocked(int c);
 int ungetc(int c, FILE *stream);
 char *fgets(char *s, int size, FILE *stream);
+char *gets(char *s);
 int fputs(const char *s, FILE *stream);
 int puts(const char *s);
 ssize_t getdelim(char **lineptr, size_t *n, int delim, FILE *stream);

@@ -3,13 +3,13 @@
 use core::ffi::c_int;
 use core::ptr::null_mut;
 
-use pure_syscall::{nr, syscall0, syscall1, syscall3};
+use pure_syscall::{nr, syscall0, syscall1, syscall2, syscall3};
 pub use purelibc_core::pthread::{
     SCHED_BATCH, SCHED_FIFO, SCHED_IDLE, SCHED_OTHER, SCHED_RR, cpu_set_t, sched_param,
 };
 
 use crate::errno::EFAULT;
-use crate::types::{pid_t, size_t};
+use crate::types::{pid_t, size_t, timespec};
 
 /// Yields the processor voluntarily to another runnable thread (`sched_yield(2)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
@@ -62,6 +62,53 @@ pub unsafe extern "C" fn sched_setscheduler(
             policy as usize,
             param as usize,
         )
+    })
+}
+
+/// Retrieves scheduling parameters for `pid` (`sched_getparam(2)`).
+///
+/// # Safety
+///
+/// `param` must point to a writable `sched_param`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sched_getparam(pid: pid_t, param: *mut sched_param) -> c_int {
+    if param.is_null() {
+        crate::errno::set_errno(EFAULT);
+        return -1;
+    }
+    // SAFETY: kernel writes `sched_param` into `param`.
+    crate::ret_c_int(unsafe { syscall2(nr::SCHED_GETPARAM, pid as usize, param as usize) })
+}
+
+/// Sets scheduling parameters for `pid` (`sched_setparam(2)`).
+///
+/// # Safety
+///
+/// `param` must point to a readable `sched_param`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sched_setparam(pid: pid_t, param: *const sched_param) -> c_int {
+    if param.is_null() {
+        crate::errno::set_errno(EFAULT);
+        return -1;
+    }
+    // SAFETY: kernel reads `sched_param` from `param`.
+    crate::ret_c_int(unsafe { syscall2(nr::SCHED_SETPARAM, pid as usize, param as usize) })
+}
+
+/// Retrieves the SCHED_RR time quantum for `pid` (`sched_rr_get_interval(2)`).
+///
+/// # Safety
+///
+/// `interval` must point to a writable `struct timespec`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sched_rr_get_interval(pid: pid_t, interval: *mut timespec) -> c_int {
+    if interval.is_null() {
+        crate::errno::set_errno(EFAULT);
+        return -1;
+    }
+    // SAFETY: kernel writes `timespec` into `interval`.
+    crate::ret_c_int(unsafe {
+        syscall2(nr::SCHED_RR_GET_INTERVAL, pid as usize, interval as usize)
     })
 }
 

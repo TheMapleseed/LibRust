@@ -203,23 +203,35 @@ const LCG48_A: u64 = 0x5_DEEC_E66D;
 const LCG48_C: u64 = 0xB;
 const MASK48: u64 = (1u64 << 48) - 1;
 
+/// Advances a 48-bit LCG state by one step using explicit multiplier and addend (`lcong48`).
+#[inline]
+pub const fn step48_custom(state: &mut u64, mul: u64, add: u16) -> u64 {
+    let next = (state.wrapping_mul(mul).wrapping_add(add as u64)) & MASK48;
+    *state = next;
+    next
+}
+
+/// Advances a 3-`c_ushort` buffer using explicit multiplier and addend (`lcong48`).
+#[inline]
+pub fn step48_words_custom(words: &mut [c_ushort; 3], mul: u64, add: u16) -> u64 {
+    let mut s = u64::from(words[0]) | (u64::from(words[1]) << 16) | (u64::from(words[2]) << 32);
+    let next = step48_custom(&mut s, mul, add);
+    words[0] = next as c_ushort;
+    words[1] = (next >> 16) as c_ushort;
+    words[2] = (next >> 32) as c_ushort;
+    next
+}
+
 /// Advances a 48-bit LCG state by one step (`*rand48`).
 #[inline]
 pub const fn step48(state: &mut u64) -> u64 {
-    let next = (state.wrapping_mul(LCG48_A).wrapping_add(LCG48_C)) & MASK48;
-    *state = next;
-    next
+    step48_custom(state, LCG48_A, LCG48_C as u16)
 }
 
 /// Advances a 3-`c_ushort` buffer (`nrand48`, `jrand48`, `erand48`).
 #[inline]
 pub fn step48_words(words: &mut [c_ushort; 3]) -> u64 {
-    let mut s = u64::from(words[0]) | (u64::from(words[1]) << 16) | (u64::from(words[2]) << 32);
-    let next = step48(&mut s);
-    words[0] = next as c_ushort;
-    words[1] = (next >> 16) as c_ushort;
-    words[2] = (next >> 32) as c_ushort;
-    next
+    step48_words_custom(words, LCG48_A, LCG48_C as u16)
 }
 
 /// Packs `srand48(seedval)` into 48-bit state.

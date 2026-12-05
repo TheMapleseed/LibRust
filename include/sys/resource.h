@@ -10,6 +10,12 @@ extern "C" {
 #endif
 
 #define RLIM_INFINITY ((rlim_t)-1)
+#define RLIM_SAVED_MAX RLIM_INFINITY
+#define RLIM_SAVED_CUR RLIM_INFINITY
+
+#define PRIO_PROCESS 0
+#define PRIO_PGRP 1
+#define PRIO_USER 2
 
 #define RLIMIT_CPU 0
 #define RLIMIT_FSIZE 1
@@ -59,6 +65,8 @@ int prlimit(
     struct rlimit *old_limit
 );
 int getrusage(int who, struct rusage *usage);
+int getpriority(int which, id_t who);
+int setpriority(int which, id_t who, int prio);
 
 #ifdef __cplusplus
 }

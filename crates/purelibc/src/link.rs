@@ -162,6 +162,7 @@ pub unsafe extern "C" fn dl_iterate_phdr(
         return 0;
     }
     let (load_bias, name_ptr) = main_load_bias_and_execfn();
+    let (tls_modid, tls_data) = purelibc_arch::tls::main_tls_info();
     let _ = execfn;
     let mut info = dl_phdr_info {
         dlpi_addr: load_bias,
@@ -170,8 +171,8 @@ pub unsafe extern "C" fn dl_iterate_phdr(
         dlpi_phnum: phnum as u16,
         dlpi_adds: 1,
         dlpi_subs: 0,
-        dlpi_tls_modid: 0,
-        dlpi_tls_data: core::ptr::null_mut(),
+        dlpi_tls_modid: tls_modid,
+        dlpi_tls_data: tls_data,
     };
     // SAFETY: invoking caller callback with valid stack `dl_phdr_info`.
     unsafe { cb(&raw mut info, core::mem::size_of::<dl_phdr_info>(), data) }

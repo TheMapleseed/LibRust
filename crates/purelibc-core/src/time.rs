@@ -532,6 +532,13 @@ pub fn strptime_slice(input: &[u8], fmt: &[u8], t: &mut tm) -> Option<usize> {
                 }
                 t.tm_hour = h as c_int;
             }
+            b'I' => {
+                let h = parse_uint(input, &mut si, 2)?;
+                if !(1..=12).contains(&h) {
+                    return None;
+                }
+                t.tm_hour = (h % 12) as c_int;
+            }
             b'M' => {
                 let m = parse_uint(input, &mut si, 2)?;
                 if !(0..=59).contains(&m) {
@@ -546,21 +553,135 @@ pub fn strptime_slice(input: &[u8], fmt: &[u8], t: &mut tm) -> Option<usize> {
                 }
                 t.tm_sec = sec as c_int;
             }
-            b'T' => {
+            b'R' => {
                 let h = parse_uint(input, &mut si, 2)?;
-                if si >= input.len() || input[si] != b':' {
+                if !(0..=23).contains(&h) || si >= input.len() || input[si] != b':' {
                     return None;
                 }
                 si += 1;
                 let m = parse_uint(input, &mut si, 2)?;
-                if si >= input.len() || input[si] != b':' {
+                if !(0..=59).contains(&m) {
+                    return None;
+                }
+                t.tm_hour = h as c_int;
+                t.tm_min = m as c_int;
+            }
+            b'T' | b'X' => {
+                let h = parse_uint(input, &mut si, 2)?;
+                if !(0..=23).contains(&h) || si >= input.len() || input[si] != b':' {
+                    return None;
+                }
+                si += 1;
+                let m = parse_uint(input, &mut si, 2)?;
+                if !(0..=59).contains(&m) || si >= input.len() || input[si] != b':' {
                     return None;
                 }
                 si += 1;
                 let sec = parse_uint(input, &mut si, 2)?;
+                if !(0..=60).contains(&sec) {
+                    return None;
+                }
                 t.tm_hour = h as c_int;
                 t.tm_min = m as c_int;
                 t.tm_sec = sec as c_int;
+            }
+            b'D' | b'x' => {
+                let m = parse_uint(input, &mut si, 2)?;
+                if !(1..=12).contains(&m) || si >= input.len() || input[si] != b'/' {
+                    return None;
+                }
+                si += 1;
+                let d = parse_uint(input, &mut si, 2)?;
+                if !(1..=31).contains(&d) || si >= input.len() || input[si] != b'/' {
+                    return None;
+                }
+                si += 1;
+                let y = parse_uint(input, &mut si, 2)?;
+                t.tm_mon = (m - 1) as c_int;
+                t.tm_mday = d as c_int;
+                t.tm_year = (if y < 69 { y + 100 } else { y }) as c_int;
+            }
+            b'p' => {
+                if input[si..].len() >= 2 && input[si..si + 2].eq_ignore_ascii_case(b"am") {
+                    if t.tm_hour >= 12 {
+                        t.tm_hour -= 12;
+                    }
+                    si += 2;
+                } else if input[si..].len() >= 2 && input[si..si + 2].eq_ignore_ascii_case(b"pm") {
+                    if t.tm_hour < 12 {
+                        t.tm_hour += 12;
+                    }
+                    si += 2;
+                } else {
+                    return None;
+                }
+            }
+            b'j' => {
+                let yd = parse_uint(input, &mut si, 3)?;
+                if !(1..=366).contains(&yd) {
+                    return None;
+                }
+                t.tm_yday = (yd - 1) as c_int;
+            }
+            b'w' => {
+                let wd = parse_uint(input, &mut si, 1)?;
+                if !(0..=6).contains(&wd) {
+                    return None;
+                }
+                t.tm_wday = wd as c_int;
+            }
+            b'C' => {
+                let c = parse_uint(input, &mut si, 2)?;
+                let rem = (t.tm_year + 1900).rem_euclid(100);
+                t.tm_year = ((c * 100 + i64::from(rem)) - 1900) as c_int;
+            }
+            b'b' | b'B' | b'h' => {
+                let mut found = None;
+                for (idx, full) in MON_FULL.iter().enumerate() {
+                    if input[si..].len() >= full.len()
+                        && input[si..si + full.len()].eq_ignore_ascii_case(full)
+                    {
+                        found = Some((idx, full.len()));
+                        break;
+                    }
+                }
+                if found.is_none() {
+                    for (idx, abbr) in MON_ABBR.iter().enumerate() {
+                        if input[si..].len() >= abbr.len()
+                            && input[si..si + abbr.len()].eq_ignore_ascii_case(abbr)
+                        {
+                            found = Some((idx, abbr.len()));
+                            break;
+                        }
+                    }
+                }
+                let (idx, adv) = found?;
+                t.tm_mon = idx as c_int;
+                si += adv;
+            }
+            b'a' | b'A' => {
+                let mut found = None;
+                for (idx, full) in WDAY_FULL.iter().enumerate() {
+                    if input[si..].len() >= full.len()
+                        && input[si..si + full.len()].eq_ignore_ascii_case(full)
+                    {
+                        found = Some((idx, full.len()));
+                        break;
+                    }
+                }
+                if found.is_none() {
+                    for (idx, abbr) in WDAY_ABBR.iter().enumerate() {
+                        if input[si..].len() >= abbr.len()
+                            && input[si..si + abbr.len()].eq_ignore_ascii_case(abbr)
+                        {
+                            found = Some((idx, abbr.len()));
+                            break;
+                        }
+                    }
+                }
+                let (idx, adv) = found?;
+                t.tm_wday = idx as c_int;
+                si += adv;
             }
             b'F' => {
                 let y = parse_uint(input, &mut si, 4)?;
@@ -577,6 +698,87 @@ pub fn strptime_slice(input: &[u8], fmt: &[u8], t: &mut tm) -> Option<usize> {
                 t.tm_year = (y - 1900) as c_int;
                 t.tm_mon = (m - 1) as c_int;
                 t.tm_mday = d as c_int;
+            }
+            b's' => {
+                let mut neg = false;
+                if si < input.len() && (input[si] == b'-' || input[si] == b'+') {
+                    neg = input[si] == b'-';
+                    si += 1;
+                }
+                let start = si;
+                let mut val: u64 = 0;
+                while si < input.len() && input[si].is_ascii_digit() {
+                    val = val
+                        .checked_mul(10)?
+                        .checked_add(u64::from(input[si] - b'0'))?;
+                    si += 1;
+                }
+                if si == start {
+                    return None;
+                }
+                let epoch: time_t = if neg {
+                    if val == (i64::MAX as u64) + 1 {
+                        i64::MIN
+                    } else {
+                        -(i64::try_from(val).ok()?)
+                    }
+                } else {
+                    i64::try_from(val).ok()?
+                };
+                *t = gmtime_from_epoch(epoch)?;
+            }
+            b'z' => {
+                if si >= input.len() {
+                    return None;
+                }
+                if input[si] == b'Z' || input[si] == b'z' {
+                    t.tm_gmtoff = 0;
+                    si += 1;
+                } else {
+                    let sign: c_long = match input[si] {
+                        b'+' => 1,
+                        b'-' => -1,
+                        _ => return None,
+                    };
+                    si += 1;
+                    if si + 2 > input.len()
+                        || !input[si].is_ascii_digit()
+                        || !input[si + 1].is_ascii_digit()
+                    {
+                        return None;
+                    }
+                    let hh =
+                        c_long::from(input[si] - b'0') * 10 + c_long::from(input[si + 1] - b'0');
+                    if hh > 23 {
+                        return None;
+                    }
+                    si += 2;
+                    let mut mm: c_long = 0;
+                    if si + 3 <= input.len()
+                        && input[si] == b':'
+                        && input[si + 1].is_ascii_digit()
+                        && input[si + 2].is_ascii_digit()
+                    {
+                        si += 1;
+                        mm = c_long::from(input[si] - b'0') * 10
+                            + c_long::from(input[si + 1] - b'0');
+                        if mm > 59 {
+                            return None;
+                        }
+                        si += 2;
+                    } else if si + 2 <= input.len()
+                        && input[si].is_ascii_digit()
+                        && input[si + 1].is_ascii_digit()
+                    {
+                        mm = c_long::from(input[si] - b'0') * 10
+                            + c_long::from(input[si + 1] - b'0');
+                        if mm > 59 {
+                            return None;
+                        }
+                        si += 2;
+                    }
+                    t.tm_gmtoff = sign * (hh * 3600 + mm * 60);
+                }
             }
             b'n' | b't' => {
                 while si < input.len() && input[si].is_ascii_whitespace() {

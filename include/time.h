@@ -2,6 +2,8 @@
 #ifndef _TIME_H
 #define _TIME_H
 
+#include <bits/locale_t.h>
+#include <bits/sigevent.h>
 #include <bits/types.h>
 #include <stddef.h>
 
@@ -38,9 +40,13 @@ struct tm {
 extern char *tzname[2];
 extern long timezone;
 extern int daylight;
+extern int getdate_err;
 
 void tzset(void);
+clock_t clock(void);
+int clock_getcpuclockid(pid_t pid, clockid_t *clock_id);
 int clock_gettime(clockid_t clk_id, struct timespec *tp);
+int clock_settime(clockid_t clk_id, const struct timespec *tp);
 int clock_getres(clockid_t clk_id, struct timespec *res);
 int clock_nanosleep(
     clockid_t clock_id,
@@ -49,6 +55,16 @@ int clock_nanosleep(
     struct timespec *remain
 );
 int nanosleep(const struct timespec *req, struct timespec *rem);
+int timer_create(clockid_t clockid, struct sigevent *sevp, timer_t *timerid);
+int timer_delete(timer_t timerid);
+int timer_settime(
+    timer_t timerid,
+    int flags,
+    const struct itimerspec *new_value,
+    struct itimerspec *old_value
+);
+int timer_gettime(timer_t timerid, struct itimerspec *curr_value);
+int timer_getoverrun(timer_t timerid);
 time_t time(time_t *tloc);
 double difftime(time_t time1, time_t time0);
 struct tm *gmtime_r(const time_t *timep, struct tm *result);
@@ -62,7 +78,9 @@ char *asctime(const struct tm *tm);
 char *ctime_r(const time_t *timep, char *buf);
 char *ctime(const time_t *timep);
 size_t strftime(char *s, size_t max, const char *format, const struct tm *tm);
+size_t strftime_l(char *s, size_t max, const char *format, const struct tm *tm, locale_t locale);
 char *strptime(const char *s, const char *format, struct tm *tm);
+struct tm *getdate(const char *string);
 
 #ifdef __cplusplus
 }

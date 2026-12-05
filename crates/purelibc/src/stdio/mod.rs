@@ -38,6 +38,7 @@ const F_PERM: u32 = 0x0040;
 const F_OWNED_BUF: u32 = 0x0080;
 const F_MEM: u32 = 0x0100;
 const F_MEM_GROW: u32 = 0x0200;
+const F_WMEM: u32 = 0x0400;
 
 const UNGET_CAP: usize = 8;
 const MAX_OPEN_FILES: usize = 256;
@@ -49,6 +50,7 @@ pub struct FILE {
     flags: u32,
     buf_mode: c_int,
     last_op: u8, // 0 = none, 1 = read, 2 = write
+    orient: i8,  // 0 = unbound, -1 = byte, 1 = wide
     unget_len: u8,
     unget: [u8; UNGET_CAP],
     buf: *mut u8,
@@ -76,6 +78,7 @@ impl FILE {
             flags: flags | F_PERM,
             buf_mode,
             last_op: 0,
+            orient: 0,
             unget_len: 0,
             unget: [0; UNGET_CAP],
             buf,
@@ -94,7 +97,7 @@ impl FILE {
         }
     }
 
-    fn lock(&self) {
+    pub(crate) fn lock(&self) {
         let tid = gettid().max(1);
         if self.lock_owner.load(Ordering::Relaxed) == tid {
             self.lock_depth.fetch_add(1, Ordering::Relaxed);
@@ -128,7 +131,7 @@ impl FILE {
         }
     }
 
-    fn unlock(&self) {
+    pub(crate) fn unlock(&self) {
         let depth = self.lock_depth.load(Ordering::Relaxed);
         if depth > 1 {
             self.lock_depth.store(depth - 1, Ordering::Relaxed);
@@ -136,6 +139,68 @@ impl FILE {
         }
         self.lock_depth.store(0, Ordering::Release);
         self.lock_owner.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn push_unget_byte(&mut self, b: u8) {
+        if usize::from(self.unget_len) < UNGET_CAP {
+            self.unget[usize::from(self.unget_len)] = b;
+            self.unget_len += 1;
+            self.last_op = 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ensure_byte_orient(&mut self) {
+        if self.orient == 0 {
+            self.orient = -1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ensure_wide_orient(&mut self) {
+        if self.orient == 0 {
+            self.orient = 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_orient(&mut self, mode: c_int) -> c_int {
+        if self.orient == 0 && mode != 0 {
+            self.orient = if mode > 0 { 1 } else { -1 };
+        }
+        c_int::from(self.orient)
+    }
+
+    #[inline]
+    pub(crate) fn is_wmem(&self) -> bool {
+        (self.flags & F_WMEM) != 0
+    }
+}
+
+pub(crate) unsafe fn unget_wide_bytes_file(stream: *mut FILE, bytes: &[u8]) -> bool {
+    // SAFETY: `stream` is valid per caller's contract.
+    unsafe {
+        (*stream).lock();
+        let f = &mut *stream;
+        f.ensure_wide_orient();
+        if usize::from(f.unget_len) + bytes.len() > UNGET_CAP {
+            f.unlock();
+            return false;
+        }
+        if f.last_op == 2 && flush_unlocked(f) != 0 {
+            f.unlock();
+            return false;
+        }
+        let mut i = bytes.len();
+        while i > 0 {
+            i -= 1;
+            f.unget[usize::from(f.unget_len)] = bytes[i];
+            f.unget_len += 1;
+        }
+        f.flags &= !F_EOF;
+        f.last_op = 1;
+        f.unlock();
+        true
     }
 }
 
@@ -270,15 +335,29 @@ unsafe fn write_all_fd(fd: c_int, mut buf: *const u8, mut len: usize) -> bool {
 unsafe fn flush_unlocked(f: &mut FILE) -> c_int {
     if (f.flags & F_MEM) != 0 {
         if (f.flags & F_MEM_GROW) != 0 && !f.mem_user_bufp.is_null() {
-            // `open_memstream`: publish current pointer and size.
-            // SAFETY: caller pointers provided to `open_memstream` remain valid until close.
+            // `open_memstream` / `open_wmemstream`: publish current pointer and size.
+            // SAFETY: caller pointers provided to `open_[w]memstream` remain valid until close.
             unsafe {
-                if !f.mem_buf.is_null() && f.mem_len < f.mem_cap {
-                    *f.mem_buf.add(f.mem_len) = 0;
-                }
-                *f.mem_user_bufp = f.mem_buf.cast();
-                if !f.mem_user_sizep.is_null() {
-                    *f.mem_user_sizep = f.mem_pos;
+                if (f.flags & F_WMEM) != 0 {
+                    if !f.mem_buf.is_null() && f.mem_len + 4 <= f.mem_cap {
+                        core::ptr::copy_nonoverlapping(
+                            [0u8; 4].as_ptr(),
+                            f.mem_buf.add(f.mem_len),
+                            4,
+                        );
+                    }
+                    *f.mem_user_bufp = f.mem_buf.cast();
+                    if !f.mem_user_sizep.is_null() {
+                        *f.mem_user_sizep = f.mem_pos / 4;
+                    }
+                } else {
+                    if !f.mem_buf.is_null() && f.mem_len < f.mem_cap {
+                        *f.mem_buf.add(f.mem_len) = 0;
+                    }
+                    *f.mem_user_bufp = f.mem_buf.cast();
+                    if !f.mem_user_sizep.is_null() {
+                        *f.mem_user_sizep = f.mem_pos;
+                    }
                 }
             }
         }
@@ -692,6 +771,7 @@ pub unsafe extern "C" fn freopen(
     let perm = f.flags & F_PERM;
     let owned = f.flags & F_OWNED_BUF;
     f.flags = sflags | perm | owned;
+    f.orient = 0;
     f.unlock();
     stream
 }
@@ -852,6 +932,7 @@ pub unsafe extern "C" fn fread(
     unsafe {
         (*stream).lock();
         let f = &mut *stream;
+        f.ensure_byte_orient();
         let mut got = 0usize;
         while got < total {
             if f.unget_len == 0 && (f.flags & F_MEM) == 0 && f.rpos < f.rlen {
@@ -897,6 +978,7 @@ pub unsafe extern "C" fn fwrite(
     unsafe {
         (*stream).lock();
         let f = &mut *stream;
+        f.ensure_byte_orient();
         let mut put = 0usize;
         while put < total {
             if fputc_unlocked_inner(f, c_int::from(*src.add(put))) == EOF {
@@ -922,8 +1004,10 @@ pub unsafe extern "C" fn fgetc(stream: *mut FILE) -> c_int {
     // SAFETY: `stream` is valid per caller's contract.
     unsafe {
         (*stream).lock();
-        let ch = fgetc_unlocked_inner(&mut *stream);
-        (*stream).unlock();
+        let f = &mut *stream;
+        f.ensure_byte_orient();
+        let ch = fgetc_unlocked_inner(f);
+        f.unlock();
         ch
     }
 }
@@ -939,11 +1023,40 @@ pub unsafe extern "C" fn getc(stream: *mut FILE) -> c_int {
     unsafe { fgetc(stream) }
 }
 
+/// Reads the next byte from `stream` without locking (`getc_unlocked`).
+///
+/// # Safety
+///
+/// `stream` must point to an open `FILE` and caller must synchronize concurrent access.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getc_unlocked(stream: *mut FILE) -> c_int {
+    if stream.is_null() {
+        return EOF;
+    }
+    // SAFETY: caller holds exclusive/locked access to `stream`.
+    unsafe {
+        let f = &mut *stream;
+        f.ensure_byte_orient();
+        fgetc_unlocked_inner(f)
+    }
+}
+
 /// Reads one character from `stdin`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn getchar() -> c_int {
     // SAFETY: `stdin` is static live stream.
     unsafe { fgetc(stdin) }
+}
+
+/// Reads one character from `stdin` without locking (`getchar_unlocked`).
+///
+/// # Safety
+///
+/// Caller must synchronize concurrent access to `stdin`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getchar_unlocked() -> c_int {
+    // SAFETY: `stdin` is static live stream; caller owns locking discipline.
+    unsafe { getc_unlocked(stdin) }
 }
 
 /// Writes byte `c` to `stream` (`fputc` / `putc`).
@@ -959,8 +1072,10 @@ pub unsafe extern "C" fn fputc(c: c_int, stream: *mut FILE) -> c_int {
     // SAFETY: `stream` is valid per caller's contract.
     unsafe {
         (*stream).lock();
-        let r = fputc_unlocked_inner(&mut *stream, c);
-        (*stream).unlock();
+        let f = &mut *stream;
+        f.ensure_byte_orient();
+        let r = fputc_unlocked_inner(f, c);
+        f.unlock();
         r
     }
 }
@@ -976,11 +1091,40 @@ pub unsafe extern "C" fn putc(c: c_int, stream: *mut FILE) -> c_int {
     unsafe { fputc(c, stream) }
 }
 
+/// Writes byte `c` to `stream` without locking (`putc_unlocked`).
+///
+/// # Safety
+///
+/// `stream` must point to an open `FILE` and caller must synchronize concurrent access.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn putc_unlocked(c: c_int, stream: *mut FILE) -> c_int {
+    if stream.is_null() {
+        return EOF;
+    }
+    // SAFETY: caller holds exclusive/locked access to `stream`.
+    unsafe {
+        let f = &mut *stream;
+        f.ensure_byte_orient();
+        fputc_unlocked_inner(f, c)
+    }
+}
+
 /// Writes byte `c` to `stdout`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn putchar(c: c_int) -> c_int {
     // SAFETY: `stdout` is static live stream.
     unsafe { fputc(c, stdout) }
+}
+
+/// Writes byte `c` to `stdout` without locking (`putchar_unlocked`).
+///
+/// # Safety
+///
+/// Caller must synchronize concurrent access to `stdout`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn putchar_unlocked(c: c_int) -> c_int {
+    // SAFETY: `stdout` is static live stream; caller owns locking discipline.
+    unsafe { putc_unlocked(c, stdout) }
 }
 
 /// Pushes byte `c` back onto `stream`'s input buffer (`ungetc(3)`).
@@ -997,6 +1141,7 @@ pub unsafe extern "C" fn ungetc(c: c_int, stream: *mut FILE) -> c_int {
     unsafe {
         (*stream).lock();
         let f = &mut *stream;
+        f.ensure_byte_orient();
         if usize::from(f.unget_len) >= UNGET_CAP {
             f.unlock();
             return EOF;
@@ -1029,6 +1174,7 @@ pub unsafe extern "C" fn fgets(s: *mut c_char, size: c_int, stream: *mut FILE) -
     unsafe {
         (*stream).lock();
         let f = &mut *stream;
+        f.ensure_byte_orient();
         let mut i = 0usize;
         while i < max_chars {
             let ch = fgetc_unlocked_inner(f);
@@ -1049,6 +1195,45 @@ pub unsafe extern "C" fn fgets(s: *mut c_char, size: c_int, stream: *mut FILE) -
         };
         f.unlock();
         res
+    }
+}
+
+/// Legacy POSIX `gets(3)`: reads line from `stdin` (without trailing newline) into `s`.
+///
+/// # Safety
+///
+/// `s` must point to a buffer large enough for the input line plus NUL terminator.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn gets(s: *mut c_char) -> *mut c_char {
+    if s.is_null() {
+        return null_mut();
+    }
+    // SAFETY: `stdin` is live static stream; `s` is valid per caller's contract.
+    unsafe {
+        (*stdin).lock();
+        let f = &mut *stdin;
+        f.ensure_byte_orient();
+        let mut i = 0usize;
+        loop {
+            let ch = fgetc_unlocked_inner(f);
+            if ch == EOF {
+                let res = if i == 0 || (f.flags & F_ERR) != 0 {
+                    null_mut()
+                } else {
+                    *s.add(i) = 0;
+                    s
+                };
+                f.unlock();
+                return res;
+            }
+            if ch == c_int::from(b'\n') {
+                *s.add(i) = 0;
+                f.unlock();
+                return s;
+            }
+            *s.add(i) = ch as u8 as c_char;
+            i += 1;
+        }
     }
 }
 
@@ -1081,6 +1266,7 @@ pub unsafe extern "C" fn puts(s: *const c_char) -> c_int {
         (*stdout).lock();
         let bytes = CStr::from_ptr(s).to_bytes();
         let f = &mut *stdout;
+        f.ensure_byte_orient();
         for &b in bytes {
             if fputc_unlocked_inner(f, c_int::from(b)) == EOF {
                 f.unlock();
@@ -1113,17 +1299,25 @@ pub unsafe extern "C" fn fseeko(stream: *mut FILE, offset: off_t, whence: c_int)
         (*stream).lock();
         let f = &mut *stream;
         if (f.flags & F_MEM) != 0 {
+            let unit = if (f.flags & F_WMEM) != 0 { 4i64 } else { 1i64 };
+            let Some(scaled) = offset.checked_mul(unit) else {
+                set_errno(EINVAL);
+                f.unlock();
+                return -1;
+            };
             let base: i64 = match whence {
                 SEEK_SET => 0,
-                SEEK_CUR => f.mem_pos as i64 - i64::from(f.unget_len),
+                SEEK_CUR => f.mem_pos as i64 - i64::from(f.unget_len) * unit,
                 SEEK_END => f.mem_len as i64,
                 _ => {
                     f.unlock();
                     return -1;
                 }
             };
-            let target = base.checked_add(offset);
-            let Some(new_pos) = target.filter(|&p| p >= 0) else {
+            let target = base.checked_add(scaled);
+            let Some(new_pos) = target
+                .filter(|&p| p >= 0 && ((f.flags & F_MEM_GROW) != 0 || p as usize <= f.mem_cap))
+            else {
                 set_errno(EINVAL);
                 f.unlock();
                 return -1;
@@ -1196,7 +1390,11 @@ pub unsafe extern "C" fn ftello(stream: *mut FILE) -> off_t {
         (*stream).lock();
         let f = &mut *stream;
         if (f.flags & F_MEM) != 0 {
-            let pos = (f.mem_pos as off_t) - off_t::from(f.unget_len);
+            let pos = if (f.flags & F_WMEM) != 0 {
+                (f.mem_pos as off_t) / 4 - off_t::from(f.unget_len)
+            } else {
+                (f.mem_pos as off_t) - off_t::from(f.unget_len)
+            };
             f.unlock();
             return pos;
         }
@@ -1590,6 +1788,239 @@ pub unsafe extern "C" fn open_memstream(ptr: *mut *mut c_char, sizeloc: *mut siz
     f
 }
 
+pub(crate) unsafe fn open_wmemstream_file(
+    ptr: *mut *mut c_char,
+    sizeloc: *mut size_t,
+) -> *mut FILE {
+    if ptr.is_null() || sizeloc.is_null() {
+        set_errno(EINVAL);
+        return null_mut();
+    }
+    let init_cap = 256usize;
+    let buf = malloc(init_cap).cast::<u8>();
+    if buf.is_null() {
+        set_errno(ENOMEM);
+        return null_mut();
+    }
+    // SAFETY: `buf` has `init_cap` writable bytes; `ptr` and `sizeloc` are writable.
+    unsafe {
+        crate::string::memset(buf.cast(), 0, init_cap);
+        *ptr = buf.cast();
+        *sizeloc = 0;
+    }
+    let f = malloc(core::mem::size_of::<FILE>()).cast::<FILE>();
+    if f.is_null() {
+        // SAFETY: `buf` came from `malloc`.
+        unsafe { free(buf.cast()) };
+        set_errno(ENOMEM);
+        return null_mut();
+    }
+    // SAFETY: `f` is writable for one `FILE`.
+    unsafe {
+        let mut st = FILE::new_std(
+            -1,
+            F_WRITE | F_MEM | F_MEM_GROW | F_WMEM,
+            _IONBF,
+            null_mut(),
+            0,
+        );
+        st.flags &= !F_PERM;
+        st.orient = 1;
+        st.mem_buf = buf;
+        st.mem_cap = init_cap;
+        st.mem_len = 0;
+        st.mem_pos = 0;
+        st.mem_user_bufp = ptr;
+        st.mem_user_sizep = sizeloc;
+        core::ptr::write(f, st);
+    }
+    STREAMS.lock().register(f);
+    f
+}
+
+pub(crate) unsafe fn fputwc_wmem_unlocked(f: &mut FILE, wc: u32) -> bool {
+    if (f.flags & F_WRITE) == 0 {
+        f.flags |= F_ERR;
+        set_errno(EBADF);
+        return false;
+    }
+    if (f.flags & F_APPEND) != 0 {
+        f.mem_pos = f.mem_len;
+    }
+    let pos = f.mem_pos;
+    // SAFETY: `f` is a growable `open_wmemstream` stream.
+    if !unsafe { mem_ensure_cap(f, pos + 8) } {
+        return false;
+    }
+    let bytes = wc.to_ne_bytes();
+    // SAFETY: `pos + 8 <= f.mem_cap`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), f.mem_buf.add(pos), 4);
+    }
+    f.mem_pos = pos + 4;
+    if f.mem_pos > f.mem_len {
+        f.mem_len = f.mem_pos;
+    }
+    // SAFETY: `f.mem_len + 4 <= f.mem_cap` ensured above.
+    unsafe {
+        core::ptr::copy_nonoverlapping([0u8; 4].as_ptr(), f.mem_buf.add(f.mem_len), 4);
+    }
+    true
+}
+
+pub(crate) unsafe fn fgetwc_wmem_unlocked(f: &mut FILE) -> Option<u32> {
+    if (f.flags & F_READ) == 0 {
+        f.flags |= F_ERR;
+        set_errno(EBADF);
+        return None;
+    }
+    if f.mem_pos + 4 > f.mem_len {
+        f.flags |= F_EOF;
+        return None;
+    }
+    let mut bytes = [0u8; 4];
+    // SAFETY: `f.mem_pos + 4 <= f.mem_len <= f.mem_cap`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(f.mem_buf.add(f.mem_pos), bytes.as_mut_ptr(), 4);
+    }
+    f.mem_pos += 4;
+    Some(u32::from_ne_bytes(bytes))
+}
+
+static CTERMID_PATH: SyncCell<[c_char; 20]> = SyncCell::new({
+    let mut arr = [0 as c_char; 20];
+    let src = b"/dev/tty";
+    let mut i = 0;
+    while i < src.len() {
+        arr[i] = src[i] as c_char;
+        i += 1;
+    }
+    arr
+});
+
+static TMPNAM_BUF: SyncCell<[c_char; 20]> = SyncCell::new([0; 20]);
+static TMPNAM_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Returns path of the controlling terminal (`ctermid(3)`).
+///
+/// # Safety
+///
+/// `s`, if non-null, must point to a writable buffer of at least `L_ctermid` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ctermid(s: *mut c_char) -> *mut c_char {
+    let bytes = b"/dev/tty\0";
+    if s.is_null() {
+        return CTERMID_PATH.as_ptr().cast();
+    }
+    // SAFETY: `s` has at least `L_ctermid` (20) writable bytes per caller contract.
+    unsafe { memcpy(s.cast(), bytes.as_ptr().cast(), bytes.len()) };
+    s
+}
+
+fn format_tmp_name(dir: &[u8], pfx: &[u8], seq: u32, pid: u32, dst: &mut [u8]) -> usize {
+    let mut pos = 0usize;
+    let copy_dir = dir.len().min(dst.len().saturating_sub(1));
+    dst[..copy_dir].copy_from_slice(&dir[..copy_dir]);
+    pos += copy_dir;
+    if (pos == 0 || dst[pos - 1] != b'/') && pos + 1 < dst.len() {
+        dst[pos] = b'/';
+        pos += 1;
+    }
+    let copy_pfx = pfx.len().min(5).min(dst.len().saturating_sub(pos + 1));
+    dst[pos..pos + copy_pfx].copy_from_slice(&pfx[..copy_pfx]);
+    pos += copy_pfx;
+    const ALPH: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut v = u64::from(pid).wrapping_mul(1_000_003) ^ u64::from(seq);
+    for _ in 0..6 {
+        if pos + 1 >= dst.len() {
+            break;
+        }
+        dst[pos] = ALPH[(v as usize) % ALPH.len()];
+        v /= ALPH.len() as u64;
+        pos += 1;
+    }
+    if pos < dst.len() {
+        dst[pos] = 0;
+    } else if !dst.is_empty() {
+        dst[dst.len() - 1] = 0;
+    }
+    pos
+}
+
+/// Generates a unique temporary filename (`tmpnam(3)`).
+///
+/// # Safety
+///
+/// `s`, if non-null, must point to a writable buffer of at least `L_tmpnam` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn tmpnam(s: *mut c_char) -> *mut c_char {
+    let out = if s.is_null() {
+        TMPNAM_BUF.as_ptr().cast::<c_char>()
+    } else {
+        s
+    };
+    let pid = crate::unistd::getpid() as u32;
+    let mut buf = [0u8; 20];
+    for _ in 0..1024 {
+        let seq = TMPNAM_SEQ.fetch_add(1, Ordering::Relaxed);
+        let len = format_tmp_name(b"/tmp", b"t", seq, pid, &mut buf);
+        // SAFETY: `buf` is NUL-terminated.
+        if unsafe { crate::unistd::access(buf.as_ptr().cast(), crate::unistd::F_OK) } != 0 {
+            // SAFETY: `out` has `L_tmpnam` (20) writable bytes.
+            unsafe { memcpy(out.cast(), buf.as_ptr().cast(), len + 1) };
+            return out;
+        }
+    }
+    null_mut()
+}
+
+/// Generates a dynamically allocated temporary filename (`tempnam(3)`).
+///
+/// # Safety
+///
+/// `dir` and `pfx`, if non-null, must point to NUL-terminated C strings.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn tempnam(dir: *const c_char, pfx: *const c_char) -> *mut c_char {
+    // SAFETY: static `"TMPDIR"` literal.
+    let env_dir = unsafe { crate::stdlib::getenv(c"TMPDIR".as_ptr()) };
+    // SAFETY: `env_dir` and `dir` are null or NUL-terminated per contract.
+    let chosen_dir = if let Some(ed) = unsafe { cstr(env_dir) }
+        && !ed.is_empty()
+        && unsafe { crate::unistd::access(env_dir, crate::unistd::W_OK | crate::unistd::X_OK) } == 0
+    {
+        ed
+    } else if let Some(d) = unsafe { cstr(dir) }
+        && !d.is_empty()
+        && unsafe { crate::unistd::access(dir, crate::unistd::W_OK | crate::unistd::X_OK) } == 0
+    {
+        d
+    } else {
+        b"/tmp"
+    };
+    // SAFETY: `pfx` is null or NUL-terminated.
+    let prefix = unsafe { cstr(pfx) }.unwrap_or(b"file");
+    let pid = crate::unistd::getpid() as u32;
+    let cap = chosen_dir.len() + 32;
+    let out = malloc(cap).cast::<u8>();
+    if out.is_null() {
+        set_errno(ENOMEM);
+        return null_mut();
+    }
+    // SAFETY: `out` is writable for `cap` bytes.
+    let slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    for _ in 0..1024 {
+        let seq = TMPNAM_SEQ.fetch_add(1, Ordering::Relaxed);
+        let _ = format_tmp_name(chosen_dir, prefix, seq, pid, slice);
+        // SAFETY: `out` is NUL-terminated.
+        if unsafe { crate::unistd::access(out.cast(), crate::unistd::F_OK) } != 0 {
+            return out.cast();
+        }
+    }
+    // SAFETY: `out` came from `malloc`.
+    unsafe { free(out.cast()) };
+    null_mut()
+}
+
 /// Reads delimited record from `stream` into dynamically allocated `*lineptr` (`getdelim(3)`).
 ///
 /// # Safety
@@ -1610,6 +2041,7 @@ pub unsafe extern "C" fn getdelim(
     unsafe {
         (*stream).lock();
         let f = &mut *stream;
+        f.ensure_byte_orient();
         let mut len = 0usize;
         if (*lineptr).is_null() || *n == 0 {
             let cap = 128usize;

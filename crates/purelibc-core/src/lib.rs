@@ -11,21 +11,27 @@
 #[macro_use]
 extern crate std;
 
+pub mod complex;
+pub mod crypt;
 pub mod ctype;
 pub mod errno;
 pub mod fcntl;
+pub mod iconv;
 pub mod io_events;
 pub mod ldbl;
 pub mod locale;
 pub mod math;
+pub mod mathl;
 pub mod mman;
 pub mod net;
 pub mod pattern;
+pub mod pleval;
 pub mod printf;
 pub mod pthread;
 pub mod pwd_grp;
 pub mod qsort;
 pub mod rand;
+pub mod resolv;
 pub mod scanf;
 pub mod signal;
 pub mod string;
@@ -34,3 +40,4 @@ pub mod strtol;
 pub mod time;
 pub mod types;
 pub mod wchar;
+pub mod wordexp;

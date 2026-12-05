@@ -222,7 +222,18 @@ pub unsafe extern "C" fn hcreate_r(nel: size_t, htab: *mut hsearch_data) -> c_in
         set_errno(EINVAL);
         return 0;
     }
-    let cap = nel.saturating_mul(2).max(16).next_power_of_two();
+    let Some(doubled) = nel.checked_mul(2).map(|v| v.max(16)) else {
+        set_errno(ENOMEM);
+        return 0;
+    };
+    let Some(cap) = doubled.checked_next_power_of_two() else {
+        set_errno(ENOMEM);
+        return 0;
+    };
+    if cap > u32::MAX as usize || cap.checked_mul(core::mem::size_of::<HashSlot>()).is_none() {
+        set_errno(ENOMEM);
+        return 0;
+    }
     let ptr = calloc(cap, core::mem::size_of::<HashSlot>());
     if ptr.is_null() {
         set_errno(ENOMEM);

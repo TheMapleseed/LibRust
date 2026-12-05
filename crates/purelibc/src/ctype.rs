@@ -98,6 +98,90 @@ pub extern "C" fn toupper(c: c_int) -> c_int {
     purelibc_core::ctype::toupper(c)
 }
 
+/// Locale-parameterized `isalnum_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn isalnum_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::isalnum(c)
+}
+
+/// Locale-parameterized `isalpha_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn isalpha_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::isalpha(c)
+}
+
+/// Locale-parameterized `isblank_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn isblank_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::isblank(c)
+}
+
+/// Locale-parameterized `iscntrl_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn iscntrl_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::iscntrl(c)
+}
+
+/// Locale-parameterized `isdigit_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn isdigit_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::isdigit(c)
+}
+
+/// Locale-parameterized `isgraph_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn isgraph_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::isgraph(c)
+}
+
+/// Locale-parameterized `islower_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn islower_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::islower(c)
+}
+
+/// Locale-parameterized `isprint_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn isprint_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::isprint(c)
+}
+
+/// Locale-parameterized `ispunct_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn ispunct_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::ispunct(c)
+}
+
+/// Locale-parameterized `isspace_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn isspace_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::isspace(c)
+}
+
+/// Locale-parameterized `isupper_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn isupper_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::isupper(c)
+}
+
+/// Locale-parameterized `isxdigit_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn isxdigit_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::isxdigit(c)
+}
+
+/// Locale-parameterized `tolower_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn tolower_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::tolower(c)
+}
+
+/// Locale-parameterized `toupper_l`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn toupper_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
+    purelibc_core::ctype::toupper(c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

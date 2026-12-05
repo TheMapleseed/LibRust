@@ -7,12 +7,18 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use pure_syscall::{decode, nr, syscall0, syscall1, syscall2, syscall3, syscall4};
 pub use purelibc_arch::syscall_asm::{purelibc_set_errno_neg1, purelibc_syscall, purelibc_vfork};
 
-use crate::errno::{EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOTTY, ERANGE, set_errno};
-use crate::fcntl::{AT_FDCWD, AT_REMOVEDIR, fcntl};
+use crate::errno::{
+    EACCES, EAGAIN, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOSYS, ENOTTY, ERANGE, get_errno,
+    set_errno,
+};
+use crate::fcntl::{AT_FDCWD, AT_REMOVEDIR, F_GETLK, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK, fcntl};
+use crate::ffi::{SyncCell, cstr};
 use crate::signal::SIGCHLD;
 use crate::sys::auxv::{AT_PAGESZ, getauxval};
 use crate::sys::ioctl::{TCGETS, TIOCGPGRP, TIOCSPGRP, ioctl};
-use crate::types::{gid_t, off_t, pid_t, size_t, ssize_t, timespec, uid_t};
+use crate::sys::stat::stat;
+use crate::sys::statfs::{fstatfs, statfs};
+use crate::types::{flock, gid_t, off_t, pid_t, size_t, ssize_t, timespec, uid_t};
 
 /// Standard input.
 pub const STDIN_FILENO: c_int = 0;
@@ -37,20 +43,339 @@ pub const W_OK: c_int = 2;
 /// Test for read permission (`access`).
 pub const R_OK: c_int = 4;
 
+/// `lockf`: unlock locked section.
+pub const F_ULOCK: c_int = 0;
+/// `lockf`: lock section for exclusive use (blocking).
+pub const F_LOCK: c_int = 1;
+/// `lockf`: test and lock section for exclusive use (non-blocking).
+pub const F_TLOCK: c_int = 2;
+/// `lockf`: test section for locks by other processes.
+pub const F_TEST: c_int = 3;
+
+/// `confstr`: default `PATH` string.
+pub const _CS_PATH: c_int = 0;
+/// `confstr`: 32-bit off32 cflags.
+pub const _CS_POSIX_V7_ILP32_OFF32_CFLAGS: c_int = 1116;
+/// `confstr`: 32-bit off32 ldflags.
+pub const _CS_POSIX_V7_ILP32_OFF32_LDFLAGS: c_int = 1117;
+/// `confstr`: 32-bit off32 libs.
+pub const _CS_POSIX_V7_ILP32_OFF32_LIBS: c_int = 1118;
+/// `confstr`: 32-bit off64 cflags.
+pub const _CS_POSIX_V7_ILP32_OFFBIG_CFLAGS: c_int = 1120;
+/// `confstr`: 32-bit off64 ldflags.
+pub const _CS_POSIX_V7_ILP32_OFFBIG_LDFLAGS: c_int = 1121;
+/// `confstr`: 32-bit off64 libs.
+pub const _CS_POSIX_V7_ILP32_OFFBIG_LIBS: c_int = 1122;
+/// `confstr`: 64-bit off64 cflags.
+pub const _CS_POSIX_V7_LP64_OFF64_CFLAGS: c_int = 1124;
+/// `confstr`: 64-bit off64 ldflags.
+pub const _CS_POSIX_V7_LP64_OFF64_LDFLAGS: c_int = 1125;
+/// `confstr`: 64-bit off64 libs.
+pub const _CS_POSIX_V7_LP64_OFF64_LIBS: c_int = 1126;
+/// `confstr`: big-int 64-bit cflags.
+pub const _CS_POSIX_V7_LPBIG_OFFBIG_CFLAGS: c_int = 1128;
+/// `confstr`: big-int 64-bit ldflags.
+pub const _CS_POSIX_V7_LPBIG_OFFBIG_LDFLAGS: c_int = 1129;
+/// `confstr`: big-int 64-bit libs.
+pub const _CS_POSIX_V7_LPBIG_OFFBIG_LIBS: c_int = 1130;
+/// `confstr`: threads cflags.
+pub const _CS_POSIX_V7_THREADS_CFLAGS: c_int = 1132;
+/// `confstr`: threads ldflags.
+pub const _CS_POSIX_V7_THREADS_LDFLAGS: c_int = 1133;
+/// `confstr`: width-restricted environments.
+pub const _CS_POSIX_V7_WIDTH_RESTRICTED_ENVS: c_int = 1134;
+/// `confstr`: V7 standard environment name.
+pub const _CS_V7_ENV: c_int = 1135;
+
+/// `pathconf`: max file link count.
+pub const _PC_LINK_MAX: c_int = 0;
+/// `pathconf`: max canonical terminal line length.
+pub const _PC_MAX_CANON: c_int = 1;
+/// `pathconf`: max terminal input queue length.
+pub const _PC_MAX_INPUT: c_int = 2;
+/// `pathconf`: max filename component length.
+pub const _PC_NAME_MAX: c_int = 3;
+/// `pathconf`: max pathname length.
+pub const _PC_PATH_MAX: c_int = 4;
+/// `pathconf`: atomic pipe write size.
+pub const _PC_PIPE_BUF: c_int = 5;
+/// `pathconf`: `chown` restricted flag.
+pub const _PC_CHOWN_RESTRICTED: c_int = 6;
+/// `pathconf`: path truncation disabled flag.
+pub const _PC_NO_TRUNC: c_int = 7;
+/// `pathconf`: special terminal character disable byte.
+pub const _PC_VDISABLE: c_int = 8;
+/// `pathconf`: synchronized I/O supported.
+pub const _PC_SYNC_IO: c_int = 9;
+/// `pathconf`: async I/O supported.
+pub const _PC_ASYNC_IO: c_int = 10;
+/// `pathconf`: prioritized I/O supported.
+pub const _PC_PRIO_IO: c_int = 11;
+/// `pathconf`: file size offset bits.
+pub const _PC_FILESIZEBITS: c_int = 13;
+/// `pathconf`: recommended increment transfer size.
+pub const _PC_REC_INCR_XFER_SIZE: c_int = 14;
+/// `pathconf`: recommended max transfer size.
+pub const _PC_REC_MAX_XFER_SIZE: c_int = 15;
+/// `pathconf`: recommended min transfer size.
+pub const _PC_REC_MIN_XFER_SIZE: c_int = 16;
+/// `pathconf`: recommended transfer alignment.
+pub const _PC_REC_XFER_ALIGN: c_int = 17;
+/// `pathconf`: minimum allocation size.
+pub const _PC_ALLOC_SIZE_MIN: c_int = 18;
+/// `pathconf`: max symlinks followed.
+pub const _PC_SYMLINK_MAX: c_int = 19;
+/// `pathconf`: 2-symlink support flag.
+pub const _PC_2_SYMLINKS: c_int = 20;
+/// `pathconf`: timestamp resolution in nanoseconds.
+pub const _PC_TIMESTAMP_RESOLUTION: c_int = 21;
+
+/// `sysconf`: max argument bytes to `exec`.
+pub const _SC_ARG_MAX: c_int = 0;
+/// `sysconf`: max processes per real UID.
+pub const _SC_CHILD_MAX: c_int = 1;
 /// `sysconf`: clock ticks per second.
 pub const _SC_CLK_TCK: c_int = 2;
+/// `sysconf`: max supplementary groups.
+pub const _SC_NGROUPS_MAX: c_int = 3;
 /// `sysconf`: max open files per process.
 pub const _SC_OPEN_MAX: c_int = 4;
+/// `sysconf`: max open stdio streams.
+pub const _SC_STREAM_MAX: c_int = 5;
+/// `sysconf`: max timezone name length.
+pub const _SC_TZNAME_MAX: c_int = 6;
+/// `sysconf`: job control support.
+pub const _SC_JOB_CONTROL: c_int = 7;
+/// `sysconf`: saved IDs support.
+pub const _SC_SAVED_IDS: c_int = 8;
+/// `sysconf`: realtime signals support.
+pub const _SC_REALTIME_SIGNALS: c_int = 9;
+/// `sysconf`: priority scheduling support.
+pub const _SC_PRIORITY_SCHEDULING: c_int = 10;
+/// `sysconf`: timers support.
+pub const _SC_TIMERS: c_int = 11;
+/// `sysconf`: async I/O support.
+pub const _SC_ASYNCHRONOUS_IO: c_int = 12;
+/// `sysconf`: prioritized I/O support.
+pub const _SC_PRIORITIZED_IO: c_int = 13;
+/// `sysconf`: synchronized I/O support.
+pub const _SC_SYNCHRONIZED_IO: c_int = 14;
+/// `sysconf`: `fsync` support.
+pub const _SC_FSYNC: c_int = 15;
+/// `sysconf`: memory-mapped files support.
+pub const _SC_MAPPED_FILES: c_int = 16;
+/// `sysconf`: `mlockall` support.
+pub const _SC_MEMLOCK: c_int = 17;
+/// `sysconf`: `mlock` support.
+pub const _SC_MEMLOCK_RANGE: c_int = 18;
+/// `sysconf`: memory protection support.
+pub const _SC_MEMORY_PROTECTION: c_int = 19;
+/// `sysconf`: message queues support.
+pub const _SC_MESSAGE_PASSING: c_int = 20;
+/// `sysconf`: semaphores support.
+pub const _SC_SEMAPHORES: c_int = 21;
+/// `sysconf`: shared memory objects support.
+pub const _SC_SHARED_MEMORY_OBJECTS: c_int = 22;
+/// `sysconf`: max AIO operations in `lio_listio`.
+pub const _SC_AIO_LISTIO_MAX: c_int = 23;
+/// `sysconf`: max concurrent AIO operations.
+pub const _SC_AIO_MAX: c_int = 24;
+/// `sysconf`: max AIO priority delta.
+pub const _SC_AIO_PRIO_DELTA_MAX: c_int = 25;
+/// `sysconf`: max timer overrun count.
+pub const _SC_DELAYTIMER_MAX: c_int = 26;
+/// `sysconf`: max open message queues.
+pub const _SC_MQ_OPEN_MAX: c_int = 27;
+/// `sysconf`: max message queue priority.
+pub const _SC_MQ_PRIO_MAX: c_int = 28;
+/// `sysconf`: POSIX version.
+pub const _SC_VERSION: c_int = 29;
 /// `sysconf`: memory page size in bytes.
 pub const _SC_PAGESIZE: c_int = 30;
 /// `sysconf`: alias of `_SC_PAGESIZE`.
 pub const _SC_PAGE_SIZE: c_int = 30;
-/// `sysconf`: online CPU count.
-pub const _SC_NPROCESSORS_ONLN: c_int = 84;
+/// `sysconf`: realtime signal count.
+pub const _SC_RTSIG_MAX: c_int = 31;
+/// `sysconf`: max semaphores per process.
+pub const _SC_SEM_NSEMS_MAX: c_int = 32;
+/// `sysconf`: max semaphore value.
+pub const _SC_SEM_VALUE_MAX: c_int = 33;
+/// `sysconf`: max queued signals.
+pub const _SC_SIGQUEUE_MAX: c_int = 34;
+/// `sysconf`: max timers per process.
+pub const _SC_TIMER_MAX: c_int = 35;
+/// `sysconf`: `bc` base max.
+pub const _SC_BC_BASE_MAX: c_int = 36;
+/// `sysconf`: `bc` dim max.
+pub const _SC_BC_DIM_MAX: c_int = 37;
+/// `sysconf`: `bc` scale max.
+pub const _SC_BC_SCALE_MAX: c_int = 38;
+/// `sysconf`: `bc` string max.
+pub const _SC_BC_STRING_MAX: c_int = 39;
+/// `sysconf`: collation weights max.
+pub const _SC_COLL_WEIGHTS_MAX: c_int = 40;
+/// `sysconf`: `expr` nesting max.
+pub const _SC_EXPR_NEST_MAX: c_int = 42;
+/// `sysconf`: max input line length.
+pub const _SC_LINE_MAX: c_int = 43;
+/// `sysconf`: regex duplicate max.
+pub const _SC_RE_DUP_MAX: c_int = 44;
+/// `sysconf`: POSIX.2 version.
+pub const _SC_2_VERSION: c_int = 46;
+/// `sysconf`: POSIX.2 C bind.
+pub const _SC_2_C_BIND: c_int = 47;
+/// `sysconf`: POSIX.2 C dev.
+pub const _SC_2_C_DEV: c_int = 48;
+/// `sysconf`: POSIX.2 Fortran dev.
+pub const _SC_2_FORT_DEV: c_int = 49;
+/// `sysconf`: POSIX.2 Fortran run.
+pub const _SC_2_FORT_RUN: c_int = 50;
+/// `sysconf`: POSIX.2 SW dev.
+pub const _SC_2_SW_DEV: c_int = 51;
+/// `sysconf`: POSIX.2 localedef.
+pub const _SC_2_LOCALEDEF: c_int = 52;
+/// `sysconf`: max `iovec` entries.
+pub const _SC_IOV_MAX: c_int = 60;
+/// `sysconf`: POSIX threads.
+pub const _SC_THREADS: c_int = 67;
+/// `sysconf`: thread-safe functions.
+pub const _SC_THREAD_SAFE_FUNCTIONS: c_int = 68;
+/// `sysconf`: `getgrgid_r` buffer hint.
+pub const _SC_GETGR_R_SIZE_MAX: c_int = 69;
+/// `sysconf`: `getpwuid_r` buffer hint.
+pub const _SC_GETPW_R_SIZE_MAX: c_int = 70;
+/// `sysconf`: max login name length.
+pub const _SC_LOGIN_NAME_MAX: c_int = 71;
+/// `sysconf`: max tty name length.
+pub const _SC_TTY_NAME_MAX: c_int = 72;
+/// `sysconf`: TLS key destructor iterations.
+pub const _SC_THREAD_DESTRUCTOR_ITERATIONS: c_int = 73;
+/// `sysconf`: max TLS keys.
+pub const _SC_THREAD_KEYS_MAX: c_int = 74;
+/// `sysconf`: minimum thread stack size.
+pub const _SC_THREAD_STACK_MIN: c_int = 75;
+/// `sysconf`: max threads.
+pub const _SC_THREAD_THREADS_MAX: c_int = 76;
+/// `sysconf`: thread stack address attr.
+pub const _SC_THREAD_ATTR_STACKADDR: c_int = 77;
+/// `sysconf`: thread stack size attr.
+pub const _SC_THREAD_ATTR_STACKSIZE: c_int = 78;
+/// `sysconf`: thread priority scheduling.
+pub const _SC_THREAD_PRIORITY_SCHEDULING: c_int = 79;
+/// `sysconf`: thread prio inherit.
+pub const _SC_THREAD_PRIO_INHERIT: c_int = 80;
+/// `sysconf`: thread prio protect.
+pub const _SC_THREAD_PRIO_PROTECT: c_int = 81;
+/// `sysconf`: thread process shared.
+pub const _SC_THREAD_PROCESS_SHARED: c_int = 82;
 /// `sysconf`: configured CPU count.
 pub const _SC_NPROCESSORS_CONF: c_int = 83;
+/// `sysconf`: online CPU count.
+pub const _SC_NPROCESSORS_ONLN: c_int = 84;
+/// `sysconf`: max `atexit` callbacks.
+pub const _SC_ATEXIT_MAX: c_int = 87;
+/// `sysconf`: X/Open version.
+pub const _SC_XOPEN_VERSION: c_int = 89;
+/// `sysconf`: X/Open UNIX option.
+pub const _SC_XOPEN_UNIX: c_int = 91;
+/// `sysconf`: X/Open crypt option.
+pub const _SC_XOPEN_CRYPT: c_int = 92;
+/// `sysconf`: X/Open enhanced i18n.
+pub const _SC_XOPEN_ENH_I18N: c_int = 93;
+/// `sysconf`: POSIX.2 char term.
+pub const _SC_2_CHAR_TERM: c_int = 95;
+/// `sysconf`: POSIX.2 UPE.
+pub const _SC_2_UPE: c_int = 98;
+/// `sysconf`: X/Open shared memory.
+pub const _SC_XOPEN_SHM: c_int = 127;
+/// `sysconf`: X/Open streams.
+pub const _SC_XOPEN_STREAMS: c_int = 128;
+/// `sysconf`: X/Open realtime.
+pub const _SC_XOPEN_REALTIME: c_int = 130;
+/// `sysconf`: X/Open realtime threads.
+pub const _SC_XOPEN_REALTIME_THREADS: c_int = 131;
+/// `sysconf`: advisory info.
+pub const _SC_ADVISORY_INFO: c_int = 132;
+/// `sysconf`: barriers.
+pub const _SC_BARRIERS: c_int = 133;
+/// `sysconf`: clock selection.
+pub const _SC_CLOCK_SELECTION: c_int = 137;
+/// `sysconf`: CPU time clocks.
+pub const _SC_CPUTIME: c_int = 138;
+/// `sysconf`: thread CPU time clocks.
+pub const _SC_THREAD_CPUTIME: c_int = 139;
+/// `sysconf`: monotonic clock.
+pub const _SC_MONOTONIC_CLOCK: c_int = 149;
+/// `sysconf`: rwlocks.
+pub const _SC_READER_WRITER_LOCKS: c_int = 153;
+/// `sysconf`: spinlocks.
+pub const _SC_SPIN_LOCKS: c_int = 154;
+/// `sysconf`: POSIX regexp.
+pub const _SC_REGEXP: c_int = 155;
+/// `sysconf`: POSIX shell.
+pub const _SC_SHELL: c_int = 157;
+/// `sysconf`: `posix_spawn`.
+pub const _SC_SPAWN: c_int = 159;
+/// `sysconf`: sporadic server.
+pub const _SC_SPORADIC_SERVER: c_int = 160;
+/// `sysconf`: thread sporadic server.
+pub const _SC_THREAD_SPORADIC_SERVER: c_int = 161;
+/// `sysconf`: timeouts.
+pub const _SC_TIMEOUTS: c_int = 164;
+/// `sysconf`: typed memory objects.
+pub const _SC_TYPED_MEMORY_OBJECTS: c_int = 165;
+/// `sysconf`: POSIX.2 PBS.
+pub const _SC_2_PBS: c_int = 168;
+/// `sysconf`: PBS accounting.
+pub const _SC_2_PBS_ACCOUNTING: c_int = 169;
+/// `sysconf`: PBS locate.
+pub const _SC_2_PBS_LOCATE: c_int = 170;
+/// `sysconf`: PBS message.
+pub const _SC_2_PBS_MESSAGE: c_int = 171;
+/// `sysconf`: PBS track.
+pub const _SC_2_PBS_TRACK: c_int = 172;
+/// `sysconf`: max symlink loops.
+pub const _SC_SYMLOOP_MAX: c_int = 173;
+/// `sysconf`: PBS checkpoint.
+pub const _SC_2_PBS_CHECKPOINT: c_int = 175;
 /// `sysconf`: host name max length.
 pub const _SC_HOST_NAME_MAX: c_int = 180;
+/// `sysconf`: trace.
+pub const _SC_TRACE: c_int = 181;
+/// `sysconf`: trace event filter.
+pub const _SC_TRACE_EVENT_FILTER: c_int = 182;
+/// `sysconf`: trace inherit.
+pub const _SC_TRACE_INHERIT: c_int = 183;
+/// `sysconf`: trace log.
+pub const _SC_TRACE_LOG: c_int = 184;
+/// `sysconf`: IPv6 support.
+pub const _SC_IPV6: c_int = 235;
+/// `sysconf`: raw sockets support.
+pub const _SC_RAW_SOCKETS: c_int = 236;
+/// `sysconf`: V7 ILP32 off32.
+pub const _SC_V7_ILP32_OFF32: c_int = 237;
+/// `sysconf`: V7 ILP32 offbig.
+pub const _SC_V7_ILP32_OFFBIG: c_int = 238;
+/// `sysconf`: V7 LP64 off64.
+pub const _SC_V7_LP64_OFF64: c_int = 239;
+/// `sysconf`: V7 LPBIG offbig.
+pub const _SC_V7_LPBIG_OFFBIG: c_int = 240;
+/// `sysconf`: sporadic server replenish max.
+pub const _SC_SS_REPL_MAX: c_int = 241;
+/// `sysconf`: trace event name max.
+pub const _SC_TRACE_EVENT_NAME_MAX: c_int = 242;
+/// `sysconf`: trace name max.
+pub const _SC_TRACE_NAME_MAX: c_int = 243;
+/// `sysconf`: trace sys max.
+pub const _SC_TRACE_SYS_MAX: c_int = 244;
+/// `sysconf`: trace user event max.
+pub const _SC_TRACE_USER_EVENT_MAX: c_int = 245;
+/// `sysconf`: thread robust prio inherit.
+pub const _SC_THREAD_ROBUST_PRIO_INHERIT: c_int = 247;
+/// `sysconf`: thread robust prio protect.
+pub const _SC_THREAD_ROBUST_PRIO_PROTECT: c_int = 248;
+/// `sysconf`: X/Open UUCP.
+pub const _SC_XOPEN_UUCP: c_int = 249;
 
 /// Process-wide environment (`environ`).
 ///
@@ -146,6 +471,56 @@ pub extern "C" fn setgid(gid: gid_t) -> c_int {
     crate::ret_c_int(unsafe { syscall1(nr::SETGID, gid as usize) })
 }
 
+/// Sets the effective user ID of the calling process (`seteuid(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn seteuid(uid: uid_t) -> c_int {
+    if uid == u32::MAX {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: `setresuid(-1, uid, -1)` takes no pointer arguments.
+    crate::ret_c_int(unsafe {
+        syscall3(
+            nr::SETRESUID,
+            u32::MAX as usize,
+            uid as usize,
+            u32::MAX as usize,
+        )
+    })
+}
+
+/// Sets the effective group ID of the calling process (`setegid(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn setegid(gid: gid_t) -> c_int {
+    if gid == u32::MAX {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: `setresgid(-1, gid, -1)` takes no pointer arguments.
+    crate::ret_c_int(unsafe {
+        syscall3(
+            nr::SETRESGID,
+            u32::MAX as usize,
+            gid as usize,
+            u32::MAX as usize,
+        )
+    })
+}
+
+/// Sets real and effective user IDs (`setreuid(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn setreuid(ruid: uid_t, euid: uid_t) -> c_int {
+    // SAFETY: `setreuid` takes no pointer arguments.
+    crate::ret_c_int(unsafe { syscall2(nr::SETREUID, ruid as usize, euid as usize) })
+}
+
+/// Sets real and effective group IDs (`setregid(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn setregid(rgid: gid_t, egid: gid_t) -> c_int {
+    // SAFETY: `setregid` takes no pointer arguments.
+    crate::ret_c_int(unsafe { syscall2(nr::SETREGID, rgid as usize, egid as usize) })
+}
+
 /// Returns the process group ID of `pid` (`0` for caller).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn getpgid(pid: pid_t) -> pid_t {
@@ -187,8 +562,8 @@ pub extern "C" fn getsid(pid: pid_t) -> pid_t {
 /// `fd` must not be owned concurrently by another caller assuming it remains open.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
-    // SAFETY: `close` takes no pointer arguments.
-    crate::ret_c_int(unsafe { syscall1(nr::CLOSE, fd as usize) })
+    // SAFETY: `close` takes no pointer arguments and is a cancellation point.
+    crate::ret_c_int(unsafe { crate::pthread::syscall_cp(nr::CLOSE, fd as usize, 0, 0, 0, 0, 0) })
 }
 
 /// Repositions the file offset. Returns the new offset, or `-1` with `errno` set.
@@ -223,7 +598,8 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, count: size_t) -> ssi
         return -1;
     }
     // SAFETY: caller guarantees `buf` is writable for `count` bytes.
-    let raw = unsafe { syscall3(nr::READ, fd as usize, buf as usize, count) };
+    let raw =
+        unsafe { crate::pthread::syscall_cp(nr::READ, fd as usize, buf as usize, count, 0, 0, 0) };
     crate::ret_ssize(raw)
 }
 
@@ -239,7 +615,8 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, count: size_t) -> 
         return -1;
     }
     // SAFETY: caller guarantees `buf` is readable for `count` bytes.
-    let raw = unsafe { syscall3(nr::WRITE, fd as usize, buf as usize, count) };
+    let raw =
+        unsafe { crate::pthread::syscall_cp(nr::WRITE, fd as usize, buf as usize, count, 0, 0, 0) };
     crate::ret_ssize(raw)
 }
 
@@ -261,12 +638,14 @@ pub unsafe extern "C" fn pread(
     }
     // SAFETY: caller guarantees `buf` is writable for `count` bytes.
     let raw = unsafe {
-        syscall4(
+        crate::pthread::syscall_cp(
             nr::PREAD64,
             fd as usize,
             buf as usize,
             count,
             offset as usize,
+            0,
+            0,
         )
     };
     crate::ret_ssize(raw)
@@ -306,12 +685,14 @@ pub unsafe extern "C" fn pwrite(
     }
     // SAFETY: caller guarantees `buf` is readable for `count` bytes.
     let raw = unsafe {
-        syscall4(
+        crate::pthread::syscall_cp(
             nr::PWRITE64,
             fd as usize,
             buf as usize,
             count,
             offset as usize,
+            0,
+            0,
         )
     };
     crate::ret_ssize(raw)
@@ -750,22 +1131,75 @@ pub extern "C" fn ftruncate64(fd: c_int, length: off_t) -> c_int {
 /// Flushes file data and metadata to disk.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fsync(fd: c_int) -> c_int {
-    // SAFETY: `fsync` takes no pointer arguments.
-    crate::ret_c_int(unsafe { syscall1(nr::FSYNC, fd as usize) })
+    // SAFETY: `fsync` takes no pointer arguments and is a cancellation point.
+    crate::ret_c_int(unsafe { crate::pthread::syscall_cp(nr::FSYNC, fd as usize, 0, 0, 0, 0, 0) })
 }
 
 /// Flushes file data to disk.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fdatasync(fd: c_int) -> c_int {
-    // SAFETY: `fdatasync` takes no pointer arguments.
-    crate::ret_c_int(unsafe { syscall1(nr::FDATASYNC, fd as usize) })
+    // SAFETY: `fdatasync` takes no pointer arguments and is a cancellation point.
+    crate::ret_c_int(unsafe {
+        crate::pthread::syscall_cp(nr::FDATASYNC, fd as usize, 0, 0, 0, 0, 0)
+    })
 }
 
-/// Forks the calling process (`fork(2)`).
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub extern "C" fn fork() -> pid_t {
+#[inline(never)]
+fn fork_with_atfork() -> pid_t {
+    let mut handlers = [crate::pthread::AtforkEntry {
+        prepare: None,
+        parent: None,
+        child: None,
+    }; crate::pthread::MAX_ATFORK_HANDLERS];
+    let n = crate::pthread::snapshot_atfork(&mut handlers);
+    for entry in handlers[..n].iter().rev() {
+        if let Some(prepare) = entry.prepare {
+            // SAFETY: registered `pthread_atfork` prepare callback is a valid C function pointer.
+            unsafe { prepare() };
+        }
+    }
+    let mut reg_guard = crate::pthread::lock_registry_for_fork();
     // SAFETY: creating a child process via `clone(SIGCHLD)` shares no user pointers.
     let raw = unsafe { pure_syscall::syscall5(nr::CLONE, SIGCHLD as usize, 0, 0, 0, 0) };
+    if raw == 0 {
+        reg_guard.reset_child();
+        drop(reg_guard);
+        for entry in &handlers[..n] {
+            if let Some(child) = entry.child {
+                // SAFETY: registered `pthread_atfork` child callback is a valid C function pointer.
+                unsafe { child() };
+            }
+        }
+        return 0;
+    }
+    drop(reg_guard);
+    if raw < 0 {
+        return crate::ret_c_int(raw);
+    }
+    for entry in &handlers[..n] {
+        if let Some(parent) = entry.parent {
+            // SAFETY: registered `pthread_atfork` parent callback is a valid C function pointer.
+            unsafe { parent() };
+        }
+    }
+    raw as pid_t
+}
+
+/// Forks the calling process (`fork(2)`), running registered `pthread_atfork` handlers.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn fork() -> pid_t {
+    if crate::pthread::has_atfork_handlers() {
+        return fork_with_atfork();
+    }
+    let mut reg_guard = crate::pthread::lock_registry_for_fork();
+    // SAFETY: creating a child process via `clone(SIGCHLD)` shares no user pointers.
+    let raw = unsafe { pure_syscall::syscall5(nr::CLONE, SIGCHLD as usize, 0, 0, 0, 0) };
+    if raw == 0 {
+        reg_guard.reset_child();
+        drop(reg_guard);
+        return 0;
+    }
+    drop(reg_guard);
     crate::ret_c_int(raw)
 }
 
@@ -783,6 +1217,64 @@ pub unsafe extern "C" fn execve(
     // SAFETY: kernel reads `pathname`, `argv`, and `envp` per caller's contract.
     let raw = unsafe { syscall3(nr::EXECVE, pathname as usize, argv as usize, envp as usize) };
     crate::ret_c_int(raw)
+}
+
+/// Executes the program referred to by file descriptor `fd` (`fexecve(3)`).
+///
+/// # Safety
+///
+/// `argv` and `envp` must be valid NULL-terminated pointer arrays.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fexecve(
+    fd: c_int,
+    argv: *const *mut c_char,
+    envp: *const *mut c_char,
+) -> c_int {
+    const AT_EMPTY_PATH: usize = 0x1000;
+    // SAFETY: `c""` is a valid empty NUL-terminated string; kernel reads `argv` and `envp`.
+    let raw = unsafe {
+        pure_syscall::syscall5(
+            nr::EXECVEAT,
+            fd as usize,
+            c"".as_ptr() as usize,
+            argv as usize,
+            envp as usize,
+            AT_EMPTY_PATH,
+        )
+    };
+    if let Err(err) = decode(raw) {
+        if err.0 == ENOSYS {
+            let mut buf = [0u8; 48];
+            let prefix = b"/proc/self/fd/";
+            buf[..prefix.len()].copy_from_slice(prefix);
+            let mut n = prefix.len();
+            let mut digits = [0u8; 16];
+            let mut dc = 0usize;
+            if fd < 0 {
+                set_errno(crate::errno::EBADF);
+                return -1;
+            }
+            let mut v = fd as u32;
+            loop {
+                digits[dc] = b'0' + (v % 10) as u8;
+                dc += 1;
+                v /= 10;
+                if v == 0 {
+                    break;
+                }
+            }
+            while dc > 0 {
+                dc -= 1;
+                buf[n] = digits[dc];
+                n += 1;
+            }
+            buf[n] = 0;
+            // SAFETY: `buf` holds NUL-terminated `/proc/self/fd/<fd>`.
+            return unsafe { execve(buf.as_ptr().cast(), argv, envp) };
+        }
+        set_errno(err.0);
+    }
+    -1
 }
 
 /// Executes `pathname` with `argv` and the current `environ`.
@@ -994,6 +1486,128 @@ pub extern "C" fn pause() -> c_int {
     }
 }
 
+/// Schedules `SIGALRM` delivery in `seconds` seconds (`alarm(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn alarm(seconds: c_uint) -> c_uint {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `alarm` syscall takes no pointer arguments and cannot fail.
+        unsafe { syscall1(nr::ALARM, seconds as usize) as c_uint }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Itimerval {
+            it_interval: crate::types::timeval,
+            it_value: crate::types::timeval,
+        }
+        const ITIMER_REAL: usize = 0;
+        let new_it = Itimerval {
+            it_interval: crate::types::timeval::default(),
+            it_value: crate::types::timeval {
+                tv_sec: i64::from(seconds),
+                tv_usec: 0,
+            },
+        };
+        let mut old_it = Itimerval::default();
+        // SAFETY: `new_it` and `old_it` are valid stack structs.
+        let _ = unsafe {
+            syscall3(
+                nr::SETITIMER,
+                ITIMER_REAL,
+                (&raw const new_it) as usize,
+                (&raw mut old_it) as usize,
+            )
+        };
+        if old_it.it_value.tv_sec <= 0 {
+            if old_it.it_value.tv_usec > 0 { 1 } else { 0 }
+        } else {
+            let mut secs = old_it.it_value.tv_sec;
+            if old_it.it_value.tv_usec > 500_000 || (secs == 0 && old_it.it_value.tv_usec > 0) {
+                secs = secs.saturating_add(1);
+            }
+            secs as c_uint
+        }
+    }
+}
+
+/// Adjusts the scheduling niceness of the calling process (`nice(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn nice(inc: c_int) -> c_int {
+    let saved = get_errno();
+    set_errno(0);
+    let cur = crate::sys::resource::getpriority(crate::sys::resource::PRIO_PROCESS, 0);
+    if cur == -1 && get_errno() != 0 {
+        return -1;
+    }
+    let next = cur.saturating_add(inc).clamp(-20, 19);
+    if crate::sys::resource::setpriority(crate::sys::resource::PRIO_PROCESS, 0, next) < 0 {
+        return -1;
+    }
+    set_errno(saved);
+    next
+}
+
+/// Applies or tests an advisory record lock on open descriptor `fd` (`lockf(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn lockf(fd: c_int, cmd: c_int, len: off_t) -> c_int {
+    let mut fl = flock {
+        l_type: F_WRLCK as i16,
+        l_whence: SEEK_CUR as i16,
+        l_start: 0,
+        l_len: len,
+        l_pid: 0,
+    };
+    if len < 0 {
+        let cur = lseek(fd, 0, SEEK_CUR);
+        if cur < 0 {
+            return -1;
+        }
+        if cur + len < 0 {
+            set_errno(EINVAL);
+            return -1;
+        }
+        fl.l_start = len;
+        fl.l_len = -len;
+    }
+    match cmd {
+        F_ULOCK => {
+            fl.l_type = F_UNLCK as i16;
+            // SAFETY: `F_SETLK` reads `struct flock`.
+            unsafe { fcntl(fd, F_SETLK, &raw mut fl) }
+        }
+        F_LOCK => {
+            // SAFETY: `F_SETLKW` reads `struct flock`.
+            unsafe { fcntl(fd, F_SETLKW, &raw mut fl) }
+        }
+        F_TLOCK => {
+            // SAFETY: `F_SETLK` reads `struct flock`.
+            let rc = unsafe { fcntl(fd, F_SETLK, &raw mut fl) };
+            if rc < 0 && get_errno() == EACCES {
+                set_errno(EAGAIN);
+            }
+            rc
+        }
+        F_TEST => {
+            // SAFETY: `F_GETLK` reads and writes `struct flock`.
+            if unsafe { fcntl(fd, F_GETLK, &raw mut fl) } < 0 {
+                return -1;
+            }
+            if fl.l_type == F_UNLCK as i16 {
+                0
+            } else {
+                set_errno(EACCES);
+                -1
+            }
+        }
+        _ => {
+            set_errno(EINVAL);
+            -1
+        }
+    }
+}
+
 /// Returns the system page size in bytes.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn getpagesize() -> c_int {
@@ -1007,8 +1621,10 @@ pub extern "C" fn getpagesize() -> c_int {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sysconf(name: c_int) -> c_long {
     match name {
-        _SC_PAGESIZE => c_long::from(getpagesize()),
+        _SC_ARG_MAX => 131_072,
+        _SC_CHILD_MAX => 4096,
         _SC_CLK_TCK => 100,
+        _SC_NGROUPS_MAX => 32,
         _SC_OPEN_MAX => {
             let mut rl = crate::types::rlimit::default();
             // SAFETY: `rl` is a valid stack `rlimit`.
@@ -1021,6 +1637,116 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
                 1024
             }
         }
+        _SC_STREAM_MAX => 1024,
+        _SC_TZNAME_MAX => 6,
+        _SC_JOB_CONTROL
+        | _SC_SAVED_IDS
+        | _SC_2_CHAR_TERM
+        | _SC_2_UPE
+        | _SC_XOPEN_UNIX
+        | _SC_XOPEN_CRYPT
+        | _SC_XOPEN_ENH_I18N
+        | _SC_XOPEN_SHM
+        | _SC_XOPEN_REALTIME
+        | _SC_XOPEN_REALTIME_THREADS
+        | _SC_REGEXP
+        | _SC_SHELL
+        | _SC_V7_LP64_OFF64 => 1,
+        _SC_XOPEN_VERSION => 700,
+        _SC_VERSION
+        | _SC_2_VERSION
+        | _SC_2_C_BIND
+        | _SC_2_C_DEV
+        | _SC_2_SW_DEV
+        | _SC_2_LOCALEDEF
+        | _SC_REALTIME_SIGNALS
+        | _SC_PRIORITY_SCHEDULING
+        | _SC_TIMERS
+        | _SC_ASYNCHRONOUS_IO
+        | _SC_SYNCHRONIZED_IO
+        | _SC_FSYNC
+        | _SC_MAPPED_FILES
+        | _SC_MEMLOCK
+        | _SC_MEMLOCK_RANGE
+        | _SC_MEMORY_PROTECTION
+        | _SC_MESSAGE_PASSING
+        | _SC_SEMAPHORES
+        | _SC_SHARED_MEMORY_OBJECTS
+        | _SC_THREADS
+        | _SC_THREAD_SAFE_FUNCTIONS
+        | _SC_THREAD_ATTR_STACKADDR
+        | _SC_THREAD_ATTR_STACKSIZE
+        | _SC_THREAD_PRIORITY_SCHEDULING
+        | _SC_THREAD_PRIO_INHERIT
+        | _SC_THREAD_PROCESS_SHARED
+        | _SC_THREAD_ROBUST_PRIO_INHERIT
+        | _SC_ADVISORY_INFO
+        | _SC_BARRIERS
+        | _SC_CLOCK_SELECTION
+        | _SC_CPUTIME
+        | _SC_THREAD_CPUTIME
+        | _SC_MONOTONIC_CLOCK
+        | _SC_READER_WRITER_LOCKS
+        | _SC_SPIN_LOCKS
+        | _SC_SPAWN
+        | _SC_TIMEOUTS
+        | _SC_IPV6
+        | _SC_RAW_SOCKETS => 200809,
+        _SC_PRIORITIZED_IO
+        | _SC_THREAD_PRIO_PROTECT
+        | _SC_THREAD_ROBUST_PRIO_PROTECT
+        | _SC_2_FORT_DEV
+        | _SC_2_FORT_RUN
+        | _SC_SPORADIC_SERVER
+        | _SC_THREAD_SPORADIC_SERVER
+        | _SC_TYPED_MEMORY_OBJECTS
+        | _SC_2_PBS
+        | _SC_2_PBS_ACCOUNTING
+        | _SC_2_PBS_LOCATE
+        | _SC_2_PBS_MESSAGE
+        | _SC_2_PBS_TRACK
+        | _SC_2_PBS_CHECKPOINT
+        | _SC_TRACE
+        | _SC_TRACE_EVENT_FILTER
+        | _SC_TRACE_INHERIT
+        | _SC_TRACE_LOG
+        | _SC_XOPEN_STREAMS
+        | _SC_XOPEN_UUCP
+        | _SC_V7_ILP32_OFF32
+        | _SC_V7_ILP32_OFFBIG
+        | _SC_V7_LPBIG_OFFBIG
+        | _SC_AIO_PRIO_DELTA_MAX
+        | _SC_SS_REPL_MAX
+        | _SC_TRACE_EVENT_NAME_MAX
+        | _SC_TRACE_NAME_MAX
+        | _SC_TRACE_SYS_MAX
+        | _SC_TRACE_USER_EVENT_MAX => -1,
+        _SC_AIO_LISTIO_MAX => 2,
+        _SC_AIO_MAX => 64,
+        _SC_DELAYTIMER_MAX => 0x7fff_ffff,
+        _SC_MQ_OPEN_MAX => 1024,
+        _SC_MQ_PRIO_MAX => 32768,
+        _SC_PAGESIZE => c_long::from(getpagesize()),
+        _SC_RTSIG_MAX => (crate::signal::SIGRTMAX - crate::signal::SIGRTMIN + 1) as c_long,
+        _SC_SEM_NSEMS_MAX => 256,
+        _SC_SEM_VALUE_MAX => 0x7fff_ffff,
+        _SC_SIGQUEUE_MAX => 1024,
+        _SC_TIMER_MAX => -1,
+        _SC_BC_BASE_MAX => 99,
+        _SC_BC_DIM_MAX => 2048,
+        _SC_BC_SCALE_MAX => 99,
+        _SC_BC_STRING_MAX => 1000,
+        _SC_COLL_WEIGHTS_MAX => 255,
+        _SC_EXPR_NEST_MAX => 32,
+        _SC_LINE_MAX => 4096,
+        _SC_RE_DUP_MAX => 255,
+        _SC_IOV_MAX => 1024,
+        _SC_GETGR_R_SIZE_MAX | _SC_GETPW_R_SIZE_MAX => 1024,
+        _SC_LOGIN_NAME_MAX | _SC_TTY_NAME_MAX => 32,
+        _SC_THREAD_DESTRUCTOR_ITERATIONS => crate::pthread::PTHREAD_DESTRUCTOR_ITERATIONS as c_long,
+        _SC_THREAD_KEYS_MAX => crate::pthread::PTHREAD_KEYS_MAX as c_long,
+        _SC_THREAD_STACK_MIN => crate::pthread::PTHREAD_STACK_MIN as c_long,
+        _SC_THREAD_THREADS_MAX => -1,
         _SC_NPROCESSORS_ONLN | _SC_NPROCESSORS_CONF => {
             let mut set = crate::sched::cpu_set_t::default();
             // SAFETY: `set` is writable for `size_of::<cpu_set_t>()` bytes.
@@ -1038,12 +1764,118 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
                 1
             }
         }
+        _SC_ATEXIT_MAX => 256,
+        _SC_SYMLOOP_MAX => 40,
         _SC_HOST_NAME_MAX => 64,
         _ => {
             set_errno(EINVAL);
             -1
         }
     }
+}
+
+fn eval_pathconf(name: c_int, sfs: &crate::sys::statfs::statfs) -> c_long {
+    match name {
+        _PC_LINK_MAX => 127,
+        _PC_MAX_CANON | _PC_MAX_INPUT => 255,
+        _PC_NAME_MAX => {
+            if sfs.f_namelen > 0 {
+                sfs.f_namelen
+            } else {
+                255
+            }
+        }
+        _PC_PATH_MAX | _PC_PIPE_BUF => 4096,
+        _PC_CHOWN_RESTRICTED | _PC_NO_TRUNC | _PC_2_SYMLINKS | _PC_SYNC_IO => 1,
+        _PC_VDISABLE => 0,
+        _PC_ASYNC_IO | _PC_PRIO_IO => -1,
+        _PC_FILESIZEBITS => 64,
+        _PC_REC_INCR_XFER_SIZE
+        | _PC_REC_MIN_XFER_SIZE
+        | _PC_REC_XFER_ALIGN
+        | _PC_ALLOC_SIZE_MIN => {
+            if sfs.f_bsize > 0 {
+                sfs.f_bsize
+            } else {
+                4096
+            }
+        }
+        _PC_REC_MAX_XFER_SIZE => 65536,
+        _PC_SYMLINK_MAX => 40,
+        _PC_TIMESTAMP_RESOLUTION => 1,
+        _ => {
+            set_errno(EINVAL);
+            -1
+        }
+    }
+}
+
+/// Queries configurable filesystem limits for `path` (`pathconf(3)`).
+///
+/// # Safety
+///
+/// `path` must point to a NUL-terminated string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pathconf(path: *const c_char, name: c_int) -> c_long {
+    let mut sfs = crate::sys::statfs::statfs::default();
+    // SAFETY: `path` is NUL-terminated per caller contract; `sfs` is writable.
+    if unsafe { statfs(path, &raw mut sfs) } < 0 {
+        return -1;
+    }
+    eval_pathconf(name, &sfs)
+}
+
+/// Queries configurable filesystem limits for open descriptor `fd` (`fpathconf(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn fpathconf(fd: c_int, name: c_int) -> c_long {
+    let mut sfs = crate::sys::statfs::statfs::default();
+    // SAFETY: `sfs` is a live writable `statfs`.
+    if unsafe { fstatfs(fd, &raw mut sfs) } < 0 {
+        return -1;
+    }
+    eval_pathconf(name, &sfs)
+}
+
+/// Queries configurable string values (`confstr(3)`).
+///
+/// # Safety
+///
+/// When `len > 0`, `buf` must be writable for `len` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn confstr(name: c_int, buf: *mut c_char, len: size_t) -> size_t {
+    let val: &[u8] = match name {
+        _CS_PATH => b"/bin:/usr/bin",
+        _CS_V7_ENV => b"POSIXLY_CORRECT=1",
+        _CS_POSIX_V7_ILP32_OFF32_CFLAGS
+        | _CS_POSIX_V7_ILP32_OFF32_LDFLAGS
+        | _CS_POSIX_V7_ILP32_OFF32_LIBS
+        | _CS_POSIX_V7_ILP32_OFFBIG_CFLAGS
+        | _CS_POSIX_V7_ILP32_OFFBIG_LDFLAGS
+        | _CS_POSIX_V7_ILP32_OFFBIG_LIBS
+        | _CS_POSIX_V7_LP64_OFF64_CFLAGS
+        | _CS_POSIX_V7_LP64_OFF64_LDFLAGS
+        | _CS_POSIX_V7_LP64_OFF64_LIBS
+        | _CS_POSIX_V7_LPBIG_OFFBIG_CFLAGS
+        | _CS_POSIX_V7_LPBIG_OFFBIG_LDFLAGS
+        | _CS_POSIX_V7_LPBIG_OFFBIG_LIBS
+        | _CS_POSIX_V7_THREADS_CFLAGS
+        | _CS_POSIX_V7_THREADS_LDFLAGS
+        | _CS_POSIX_V7_WIDTH_RESTRICTED_ENVS => b"",
+        _ => {
+            set_errno(EINVAL);
+            return 0;
+        }
+    };
+    let total = val.len() + 1;
+    if !buf.is_null() && len > 0 {
+        let copy = val.len().min(len - 1);
+        // SAFETY: `buf` is writable for `len >= copy + 1` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(val.as_ptr().cast::<c_char>(), buf, copy);
+            *buf.add(copy) = 0;
+        }
+    }
+    total
 }
 
 /// Flushes all modified cached filesystem data (`sync(2)`).
@@ -1231,6 +2063,226 @@ pub unsafe extern "C" fn gethostname(name: *mut c_char, len: size_t) -> c_int {
     0
 }
 
+/// Returns a unique 32-bit identifier for the current host (`gethostid(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn gethostid() -> c_long {
+    let saved = get_errno();
+    // SAFETY: `c"/etc/hostid"` is NUL-terminated.
+    let fd = unsafe {
+        crate::fcntl::openat_raw(
+            AT_FDCWD,
+            c"/etc/hostid".as_ptr(),
+            crate::fcntl::O_RDONLY | crate::fcntl::O_CLOEXEC,
+            0,
+        )
+    };
+    if fd >= 0 {
+        let mut raw = [0u8; 4];
+        // SAFETY: `raw` has 4 writable bytes.
+        let n = unsafe { read(fd, raw.as_mut_ptr().cast(), 4) };
+        // SAFETY: `fd` opened above.
+        let _ = unsafe { close(fd) };
+        set_errno(saved);
+        if n == 4 {
+            return c_long::from(i32::from_ne_bytes(raw));
+        }
+    }
+    set_errno(saved);
+    0x7f01_0001
+}
+
+/// Stores the login name of the calling user in `buf` (`getlogin_r(3)`).
+///
+/// # Safety
+///
+/// `buf` must be writable for `bufsize` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getlogin_r(buf: *mut c_char, bufsize: size_t) -> c_int {
+    if buf.is_null() {
+        return EFAULT;
+    }
+    if bufsize == 0 {
+        return ERANGE;
+    }
+    // SAFETY: static NUL-terminated env names.
+    for key in [c"LOGNAME", c"USER"] {
+        // SAFETY: static key.
+        let v = unsafe { crate::stdlib::getenv(key.as_ptr()) };
+        // SAFETY: `v` is null or NUL-terminated.
+        if let Some(bytes) = unsafe { cstr(v) }
+            && !bytes.is_empty()
+        {
+            if bytes.len() + 1 > bufsize {
+                return ERANGE;
+            }
+            // SAFETY: `buf` is writable for `bufsize >= bytes.len() + 1` bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), buf, bytes.len());
+                *buf.add(bytes.len()) = 0;
+            }
+            return 0;
+        }
+    }
+
+    let mut uid = getuid();
+    let mut tty_path = [0 as c_char; 256];
+    // SAFETY: `tty_path` has 256 writable bytes.
+    if unsafe { ttyname_r(STDIN_FILENO, tty_path.as_mut_ptr(), tty_path.len()) } == 0 {
+        let mut st = stat::default();
+        // SAFETY: `tty_path` is NUL-terminated and `st` is writable.
+        if unsafe { stat(tty_path.as_ptr(), &raw mut st) } == 0 {
+            uid = st.st_uid;
+        }
+    }
+
+    let mut pw = crate::pwd::passwd {
+        pw_name: null_mut(),
+        pw_passwd: null_mut(),
+        pw_uid: 0,
+        pw_gid: 0,
+        pw_gecos: null_mut(),
+        pw_dir: null_mut(),
+        pw_shell: null_mut(),
+    };
+    let mut pwbuf = [0 as c_char; 1024];
+    let mut res: *mut crate::pwd::passwd = null_mut();
+    // SAFETY: valid stack buffers.
+    let rc = unsafe {
+        crate::pwd::getpwuid_r(
+            uid,
+            &raw mut pw,
+            pwbuf.as_mut_ptr(),
+            pwbuf.len(),
+            &raw mut res,
+        )
+    };
+    if rc != 0 {
+        return rc;
+    }
+    if res.is_null() || pw.pw_name.is_null() {
+        return ENOENT;
+    }
+    // SAFETY: `pw.pw_name` is NUL-terminated inside `pwbuf`.
+    let name = unsafe { CStr::from_ptr(pw.pw_name) }.to_bytes_with_nul();
+    if name.len() > bufsize {
+        return ERANGE;
+    }
+    // SAFETY: `buf` is writable for `bufsize >= name.len()`.
+    unsafe { core::ptr::copy_nonoverlapping(name.as_ptr().cast::<c_char>(), buf, name.len()) };
+    0
+}
+
+/// Returns a static pointer to the calling user's login name (`getlogin(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn getlogin() -> *mut c_char {
+    static LOGIN_BUF: SyncCell<[c_char; 256]> = SyncCell::new([0; 256]);
+    // SAFETY: `LOGIN_BUF` has 256 writable bytes.
+    let err = unsafe { getlogin_r(LOGIN_BUF.as_ptr().cast(), 256) };
+    if err != 0 {
+        set_errno(err);
+        null_mut()
+    } else {
+        LOGIN_BUF.as_ptr().cast()
+    }
+}
+
+/// Copies `n` bytes from `from` to `to`, swapping each pair of adjacent bytes (`swab(3)`).
+///
+/// # Safety
+///
+/// `from` and `to` must be readable/writable for `n` bytes when `n > 1`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn swab(from: *const c_void, to: *mut c_void, n: ssize_t) {
+    if n <= 1 || from.is_null() || to.is_null() {
+        return;
+    }
+    let pairs = (n as usize) & !1usize;
+    let src = from.cast::<u8>();
+    let dst = to.cast::<u8>();
+    let mut i = 0usize;
+    while i < pairs {
+        // SAFETY: `i + 1 < pairs <= n` within caller-provided buffers.
+        unsafe {
+            let a = *src.add(i);
+            let b = *src.add(i + 1);
+            *dst.add(i) = b;
+            *dst.add(i + 1) = a;
+        }
+        i += 2;
+    }
+}
+
+/// Hashes password `key` with `salt` (`crypt(3)`), supporting DES, MD5 (`$1$`), SHA-256 (`$5$`), and SHA-512 (`$6$`).
+///
+/// # Safety
+///
+/// `key` and `salt` must point to NUL-terminated C strings.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn crypt(key: *const c_char, salt: *const c_char) -> *mut c_char {
+    static CRYPT_BUF: SyncCell<[u8; 128]> = SyncCell::new([0; 128]);
+    // SAFETY: `key` and `salt` are null or NUL-terminated per caller contract.
+    let (Some(k), Some(s)) = (unsafe { cstr(key) }, unsafe { cstr(salt) }) else {
+        set_errno(EINVAL);
+        return null_mut();
+    };
+    // SAFETY: `CRYPT_BUF` is the POSIX static return buffer for `crypt(3)`.
+    let out = unsafe { &mut *CRYPT_BUF.as_ptr() };
+    let Some(len) = purelibc_core::crypt::crypt_hash(k, s, out) else {
+        set_errno(EINVAL);
+        return null_mut();
+    };
+    out[len.min(127)] = 0;
+    out.as_mut_ptr().cast()
+}
+
+/// Reentrant password hashing (`crypt_r(3)`).
+///
+/// # Safety
+///
+/// `key` and `salt` must point to NUL-terminated C strings; `data` must point to a writable `crypt_data` struct (`int initialized; char __buf[256]`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn crypt_r(
+    key: *const c_char,
+    salt: *const c_char,
+    data: *mut c_void,
+) -> *mut c_char {
+    if data.is_null() {
+        set_errno(EINVAL);
+        return null_mut();
+    }
+    // SAFETY: `key` and `salt` are null or NUL-terminated per caller contract.
+    let (Some(k), Some(s)) = (unsafe { cstr(key) }, unsafe { cstr(salt) }) else {
+        set_errno(EINVAL);
+        return null_mut();
+    };
+    // SAFETY: `struct crypt_data` has `c_int initialized` (4 bytes) followed immediately by `char __buf[256]`.
+    let out = unsafe {
+        let base = data.cast::<u8>().add(core::mem::size_of::<c_int>());
+        core::slice::from_raw_parts_mut(base, 256)
+    };
+    let Ok(out_buf): Result<&mut [u8; 128], _> = (&mut out[..128]).try_into() else {
+        set_errno(EINVAL);
+        return null_mut();
+    };
+    let Some(len) = purelibc_core::crypt::crypt_hash(k, s, out_buf) else {
+        set_errno(EINVAL);
+        return null_mut();
+    };
+    out[len.min(255)] = 0;
+    out.as_mut_ptr().cast()
+}
+
+/// Encrypts or decrypts a 64-bit unpacked block in place using the key set by `setkey(3)` (`encrypt(3)`).
+///
+/// # Safety
+///
+/// `block` must point to at least 64 bytes (`0` or `1` per bit).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn encrypt(block: *mut c_char, edflag: c_int) {
+    // SAFETY: forwarded to `stdlib::des_encrypt_block`.
+    unsafe { crate::stdlib::des_encrypt_block(block, edflag) };
+}
+
 /// Parses POSIX command-line option characters (`getopt(3)`).
 ///
 /// # Safety
@@ -1305,6 +2357,75 @@ pub unsafe extern "C" fn getopt(
         }
         c_int::from(ch)
     }
+}
+
+/// Detaches the calling process into the background (`daemon(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
+    let devnull = if noclose == 0 {
+        // SAFETY: `c"/dev/null"` is a static NUL-terminated path; opened before `fork` so fd
+        // exhaustion (`EMFILE`/`ENFILE`) fails in the parent without spawning an orphan.
+        let fd = unsafe {
+            crate::fcntl::openat_raw(
+                crate::fcntl::AT_FDCWD,
+                c"/dev/null".as_ptr(),
+                crate::fcntl::O_RDWR,
+                0,
+            )
+        };
+        if fd < 0 {
+            return -1;
+        }
+        fd
+    } else {
+        -1
+    };
+
+    let pid = fork();
+    if pid < 0 {
+        if devnull >= 0 {
+            let saved = crate::errno::get_errno();
+            // SAFETY: `devnull` was opened above and is not shared across threads.
+            let _ = unsafe { close(devnull) };
+            set_errno(saved);
+        }
+        return -1;
+    }
+    if pid > 0 {
+        _exit(0);
+    }
+
+    if setsid() < 0 {
+        if devnull >= 0 {
+            let saved = crate::errno::get_errno();
+            // SAFETY: `devnull` was opened before `fork` and inherited exclusively by child.
+            let _ = unsafe { close(devnull) };
+            set_errno(saved);
+        }
+        return -1;
+    }
+    if nochdir == 0 {
+        // SAFETY: `c"/"` is a static NUL-terminated path.
+        if unsafe { chdir(c"/".as_ptr()) } < 0 {
+            if devnull >= 0 {
+                let saved = crate::errno::get_errno();
+                // SAFETY: `devnull` is an open fd owned by this child process.
+                let _ = unsafe { close(devnull) };
+                set_errno(saved);
+            }
+            return -1;
+        }
+    }
+    if devnull >= 0 {
+        let _ = dup2(devnull, 0);
+        let _ = dup2(devnull, 1);
+        let _ = dup2(devnull, 2);
+        if devnull > 2 {
+            // SAFETY: `devnull` has been duplicated onto descriptors 0..=2.
+            let _ = unsafe { close(devnull) };
+        }
+    }
+    0
 }
 
 #[cfg(test)]

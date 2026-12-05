@@ -8,9 +8,9 @@ use core::ffi::c_char;
 pub use purelibc_arch::ldbl::purelibc_strtold_bytes;
 #[cfg(target_arch = "aarch64")]
 pub use purelibc_arch::ldbl::strtold;
-use purelibc_core::strtod::parse_f64_slice;
+use purelibc_core::strtod::{parse_f32_slice, parse_f64_slice};
 
-use crate::errno::{ERANGE, set_errno};
+use crate::errno::set_errno;
 use crate::ffi::{cstr, write_out};
 
 unsafe fn parse_f64_core(nptr: *const c_char, endptr: *mut *mut c_char) -> f64 {
@@ -45,13 +45,17 @@ pub unsafe extern "C" fn strtod(nptr: *const c_char, endptr: *mut *mut c_char) -
 /// See [`strtod`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn strtof(nptr: *const c_char, endptr: *mut *mut c_char) -> f32 {
-    // SAFETY: forwarded to `strtod`; narrow to `f32` and flag `ERANGE` if finite overflow.
-    let val = unsafe { parse_f64_core(nptr, endptr) };
-    let narrow = val as f32;
-    if (val.is_finite() && narrow.is_infinite()) || (val != 0.0 && narrow == 0.0) {
-        set_errno(ERANGE);
+    // SAFETY: `nptr` is null or NUL-terminated per caller's contract.
+    let Some(bytes) = (unsafe { cstr(nptr) }) else {
+        return 0.0;
+    };
+    let parsed = parse_f32_slice(bytes);
+    // SAFETY: `parsed.consumed <= bytes.len()` and `endptr` is null or writable.
+    unsafe { write_out(endptr, nptr.add(parsed.consumed).cast_mut()) };
+    if let Some(err) = parsed.errno {
+        set_errno(err);
     }
-    narrow
+    parsed.value
 }
 
 /// Converts string `nptr` to `double` (`atof(3)`).
@@ -86,7 +90,7 @@ mod tests {
                 strtod(c"1e+1000000".as_ptr(), core::ptr::null_mut()),
                 f64::INFINITY
             );
-            assert_eq!(crate::errno::get_errno(), ERANGE);
+            assert_eq!(crate::errno::get_errno(), crate::errno::ERANGE);
         }
     }
 

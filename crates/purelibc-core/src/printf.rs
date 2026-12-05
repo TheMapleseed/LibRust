@@ -64,6 +64,12 @@ pub trait PrintArgs {
     fn with_next_wstr_utf8(&mut self, max_bytes: Option<usize>, f: &mut dyn FnMut(&[u8])) {
         self.with_next_cstr(max_bytes, f);
     }
+    /// Whether this formatter writes into a wide-character stream (`swprintf`/`fwprintf`),
+    /// so `%s` precision counts wide characters rather than raw UTF-8 bytes and width
+    /// counts wide characters.
+    fn wide_target(&self) -> bool {
+        false
+    }
     /// Writes byte `count` through the `%n` pointer argument matching `len`.
     fn write_count(&mut self, len: LenMod, count: usize);
 }
@@ -92,7 +98,36 @@ fn emit_padded_field(
     zeros: usize,
     body: &[u8],
 ) {
-    let content_len = prefix.len() + zeros + body.len();
+    emit_padded_field_impl(sink, flags, width, prefix, zeros, body, false);
+}
+
+fn emit_padded_field_chars(
+    sink: &mut dyn PrintSink,
+    flags: u8,
+    width: usize,
+    prefix: &[u8],
+    zeros: usize,
+    body: &[u8],
+    count_utf8_chars: bool,
+) {
+    emit_padded_field_impl(sink, flags, width, prefix, zeros, body, count_utf8_chars);
+}
+
+fn emit_padded_field_impl(
+    sink: &mut dyn PrintSink,
+    flags: u8,
+    width: usize,
+    prefix: &[u8],
+    zeros: usize,
+    body: &[u8],
+    count_utf8_chars: bool,
+) {
+    let body_units = if count_utf8_chars {
+        body.iter().filter(|&&b| (b & 0xc0) != 0x80).count()
+    } else {
+        body.len()
+    };
+    let content_len = prefix.len() + zeros + body_units;
     let pad = width.saturating_sub(content_len);
     if (flags & FLAG_LEFT) != 0 {
         sink.write_bytes(prefix);
@@ -186,14 +221,18 @@ fn format_long_double(
     width: usize,
     prec_opt: Option<usize>,
 ) {
-    let hex_nibs = if cfg!(target_arch = "x86_64") { 15 } else { 28 };
+    let (hex_nibs, sig, e2) = if cfg!(target_arch = "x86_64") {
+        (16, val.sig << 1, val.exp2 - 1)
+    } else {
+        (28, val.sig, val.exp2)
+    };
     let fs = FloatSpec {
         neg: val.neg,
         is_zero: val.is_zero,
         is_inf: val.is_inf,
         is_nan: val.is_nan,
-        sig: val.sig,
-        e2: val.exp2,
+        sig,
+        e2,
         hex_nibs,
     };
     let mut big = [0u32; 1280];
@@ -1026,25 +1065,51 @@ pub fn printf_core(
                 }
             }
             b'c' => {
+                let wide = args.wide_target();
                 if len_mod == LenMod::L {
                     let wc = args.next_wint();
                     let mut utf8 = [0u8; 4];
                     let n = crate::wchar::wcrtomb_slice(wc, &mut utf8).unwrap_or(0);
-                    emit_padded_field(sink, flags & !FLAG_ZERO, width, b"", 0, &utf8[..n]);
+                    emit_padded_field_chars(
+                        sink,
+                        flags & !FLAG_ZERO,
+                        width,
+                        b"",
+                        0,
+                        &utf8[..n],
+                        wide,
+                    );
                 } else {
                     let ch = args.next_cint() as u8;
                     let buf = [ch];
-                    emit_padded_field(sink, flags & !FLAG_ZERO, width, b"", 0, &buf);
+                    emit_padded_field_chars(sink, flags & !FLAG_ZERO, width, b"", 0, &buf, wide);
                 }
             }
             b's' => {
+                let wide = args.wide_target();
                 if len_mod == LenMod::L {
                     args.with_next_wstr_utf8(prec, &mut |slice| {
-                        emit_padded_field(sink, flags & !FLAG_ZERO, width, b"", 0, slice);
+                        emit_padded_field_chars(
+                            sink,
+                            flags & !FLAG_ZERO,
+                            width,
+                            b"",
+                            0,
+                            slice,
+                            wide,
+                        );
                     });
                 } else {
                     args.with_next_cstr(prec, &mut |slice| {
-                        emit_padded_field(sink, flags & !FLAG_ZERO, width, b"", 0, slice);
+                        emit_padded_field_chars(
+                            sink,
+                            flags & !FLAG_ZERO,
+                            width,
+                            b"",
+                            0,
+                            slice,
+                            wide,
+                        );
                     });
                 }
             }
@@ -1080,4 +1145,27 @@ pub fn printf_core(
         return Err(Some(EOVERFLOW));
     }
     Ok(total as c_int)
+}
+
+/// Formats Rust `core::fmt::Arguments` into a bounded byte slice, returning bytes written.
+pub fn format_to_slice(buf: &mut [u8], args: core::fmt::Arguments<'_>) -> usize {
+    struct SliceWriter<'a> {
+        buf: &'a mut [u8],
+        pos: usize,
+    }
+    impl core::fmt::Write for SliceWriter<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let bytes = s.as_bytes();
+            let avail = self.buf.len().saturating_sub(self.pos);
+            let n = bytes.len().min(avail);
+            self.buf[self.pos..self.pos + n].copy_from_slice(&bytes[..n]);
+            self.pos += n;
+            Ok(())
+        }
+    }
+    let mut writer = SliceWriter { buf, pos: 0 };
+    if core::fmt::write(&mut writer, args).is_err() {
+        return 0;
+    }
+    writer.pos
 }

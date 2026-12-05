@@ -2,9 +2,9 @@
 
 use core::ffi::{c_int, c_uint};
 
-use pure_syscall::{nr, syscall4, syscall5};
+use pure_syscall::nr;
 
-use crate::types::{pid_t, rusage, siginfo_t};
+use crate::types::{id_t, pid_t, rusage, siginfo_t};
 
 /// Do not block if no child has exited.
 pub const WNOHANG: c_int = 1;
@@ -37,12 +37,14 @@ pub unsafe extern "C" fn wait4(
 ) -> pid_t {
     // SAFETY: kernel checks `wstatus` and `usage` (returning `EFAULT` on bad addresses).
     let raw = unsafe {
-        syscall4(
+        crate::pthread::syscall_cp(
             nr::WAIT4,
             pid as isize as usize,
             wstatus as usize,
             options as usize,
             usage as usize,
+            0,
+            0,
         )
     };
     crate::ret_c_int(raw)
@@ -78,18 +80,19 @@ pub unsafe extern "C" fn wait(wstatus: *mut c_int) -> pid_t {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn waitid(
     idtype: c_uint,
-    id: pid_t,
+    id: id_t,
     infop: *mut siginfo_t,
     options: c_int,
 ) -> c_int {
     // SAFETY: kernel validates `infop` and ignores null rusage pointer (5th arg = 0).
     let raw = unsafe {
-        syscall5(
+        crate::pthread::syscall_cp(
             nr::WAITID,
             idtype as usize,
             id as usize,
             infop as usize,
             options as usize,
+            0,
             0,
         )
     };

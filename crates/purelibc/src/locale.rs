@@ -7,13 +7,18 @@
 
 use core::ffi::{c_char, c_int, c_uint};
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use purelibc_core::locale::{
-    CODESET, LC_ADDRESS, LC_ALL, LC_ALL_MASK, LC_COLLATE, LC_COLLATE_MASK, LC_CTYPE, LC_CTYPE_MASK,
-    LC_IDENTIFICATION, LC_MEASUREMENT, LC_MESSAGES, LC_MESSAGES_MASK, LC_MONETARY,
-    LC_MONETARY_MASK, LC_NAME, LC_NUMERIC, LC_NUMERIC_MASK, LC_PAPER, LC_TELEPHONE, LC_TIME,
-    LC_TIME_MASK, RADIXCHAR, THOUSEP, lconv, nl_item,
+    ABDAY_1, ABDAY_2, ABDAY_3, ABDAY_4, ABDAY_5, ABDAY_6, ABDAY_7, ABMON_1, ABMON_2, ABMON_3,
+    ABMON_4, ABMON_5, ABMON_6, ABMON_7, ABMON_8, ABMON_9, ABMON_10, ABMON_11, ABMON_12, ALT_DIGITS,
+    AM_STR, CODESET, CRNCYSTR, D_FMT, D_T_FMT, DAY_1, DAY_2, DAY_3, DAY_4, DAY_5, DAY_6, DAY_7,
+    ERA, ERA_D_FMT, ERA_D_T_FMT, ERA_T_FMT, LC_ADDRESS, LC_ALL, LC_ALL_MASK, LC_COLLATE,
+    LC_COLLATE_MASK, LC_CTYPE, LC_CTYPE_MASK, LC_IDENTIFICATION, LC_MEASUREMENT, LC_MESSAGES,
+    LC_MESSAGES_MASK, LC_MONETARY, LC_MONETARY_MASK, LC_NAME, LC_NUMERIC, LC_NUMERIC_MASK,
+    LC_PAPER, LC_TELEPHONE, LC_TIME, LC_TIME_MASK, MON_1, MON_2, MON_3, MON_4, MON_5, MON_6, MON_7,
+    MON_8, MON_9, MON_10, MON_11, MON_12, NOEXPR, PM_STR, RADIXCHAR, T_FMT, T_FMT_AMPM, THOUSEP,
+    YESEXPR, lconv, nl_item,
 };
 use purelibc_core::locale::{env_is_utf8, langinfo_cstr, parse_explicit_locale_name};
 
@@ -45,7 +50,6 @@ static UTF8_LOCALE_OBJ: LocaleObject = LocaleObject {
 };
 
 static GLOBAL_UTF8: AtomicBool = AtomicBool::new(false);
-static ACTIVE_LOCALE: AtomicPtr<LocaleObject> = AtomicPtr::new(null_mut());
 
 const CHAR_MAX_VAL: c_char = c_char::MAX;
 
@@ -93,6 +97,36 @@ fn parse_locale_name(bytes: &[u8]) -> Option<bool> {
     parse_explicit_locale_name(bytes)
 }
 
+/// Returns `true` if the active locale (thread `uselocale` or global `setlocale`) uses UTF-8.
+#[inline]
+pub(crate) fn is_utf8_locale() -> bool {
+    let active =
+        core::ptr::with_exposed_provenance::<LocaleObject>(crate::pthread::get_thread_locale_raw());
+    if active.is_null() || active == LC_GLOBAL_LOCALE {
+        GLOBAL_UTF8.load(Ordering::Acquire)
+    } else {
+        // SAFETY: `active` points to a valid `LocaleObject` installed via `uselocale`.
+        unsafe { (*active).utf8 }
+    }
+}
+
+/// Returns `true` if explicit locale handle `loc` uses UTF-8.
+#[inline]
+pub(crate) unsafe fn locale_is_utf8(loc: locale_t) -> bool {
+    if loc.is_null() || loc == LC_GLOBAL_LOCALE {
+        GLOBAL_UTF8.load(Ordering::Acquire)
+    } else {
+        // SAFETY: `loc` is valid per caller's contract.
+        unsafe { (*loc).utf8 }
+    }
+}
+
+/// Returns `MB_CUR_MAX` (`1` for `"C"`/`"POSIX"`, `4` for `"C.UTF-8"`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn __ctype_get_mb_cur_max() -> crate::types::size_t {
+    if is_utf8_locale() { 4 } else { 1 }
+}
+
 /// Sets or queries the process locale (`setlocale`).
 ///
 /// # Safety
@@ -131,7 +165,9 @@ pub extern "C" fn localeconv() -> *mut lconv {
 /// Queries locale string attributes (`nl_langinfo`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn nl_langinfo(item: nl_item) -> *mut c_char {
-    let active = ACTIVE_LOCALE.load(Ordering::Acquire);
+    let active = core::ptr::with_exposed_provenance_mut::<LocaleObject>(
+        crate::pthread::get_thread_locale_raw(),
+    );
     let loc = if active.is_null() || active == LC_GLOBAL_LOCALE {
         if GLOBAL_UTF8.load(Ordering::Acquire) {
             (&raw const UTF8_LOCALE_OBJ).cast_mut()
@@ -258,18 +294,38 @@ pub unsafe extern "C" fn freelocale(loc: locale_t) {
 /// `newloc` must be null, `LC_GLOBAL_LOCALE`, or a valid `locale_t`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn uselocale(newloc: locale_t) -> locale_t {
-    let cur = ACTIVE_LOCALE.load(Ordering::Acquire);
-    let prev = if cur.is_null() { LC_GLOBAL_LOCALE } else { cur };
     if newloc.is_null() {
-        return prev;
+        let cur = core::ptr::with_exposed_provenance_mut::<LocaleObject>(
+            crate::pthread::get_thread_locale_raw(),
+        );
+        return if cur.is_null() { LC_GLOBAL_LOCALE } else { cur };
     }
-    let next = if newloc == LC_GLOBAL_LOCALE {
-        null_mut()
+    let next_raw = if newloc == LC_GLOBAL_LOCALE {
+        0
     } else {
-        newloc
+        newloc.expose_provenance()
     };
-    ACTIVE_LOCALE.store(next, Ordering::Release);
-    prev
+    let prev_raw = crate::pthread::set_thread_locale_raw(next_raw);
+    if prev_raw == 0 {
+        LC_GLOBAL_LOCALE
+    } else {
+        core::ptr::with_exposed_provenance_mut(prev_raw)
+    }
+}
+
+/// Evaluates a gettext plural expression `s` for count `n` (`__pleval`).
+///
+/// # Safety
+///
+/// `s` must point to a valid NUL-terminated expression string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __pleval(s: *const c_char, n: core::ffi::c_ulong) -> core::ffi::c_ulong {
+    if s.is_null() {
+        return core::ffi::c_ulong::MAX;
+    }
+    // SAFETY: `s` is NUL-terminated per caller contract.
+    let bytes = unsafe { core::ffi::CStr::from_ptr(s) }.to_bytes();
+    purelibc_core::pleval::eval_plural(bytes, n)
 }
 
 const _: c_uint = 0;
@@ -281,6 +337,7 @@ mod tests {
 
     #[test]
     fn locale_and_langinfo_round_trip() {
+        let _serial = crate::errno_test_guard();
         // SAFETY: passing static NUL-terminated locale strings.
         unsafe {
             assert_eq!(

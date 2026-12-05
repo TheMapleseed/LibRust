@@ -43,14 +43,118 @@ pub const LC_COLLATE_MASK: c_int = 1 << LC_COLLATE;
 pub const LC_MONETARY_MASK: c_int = 1 << LC_MONETARY;
 /// Messages mask for `newlocale`.
 pub const LC_MESSAGES_MASK: c_int = 1 << LC_MESSAGES;
-/// Mask covering every locale category.
-pub const LC_ALL_MASK: c_int = 0x1fff;
+/// Mask covering every locale category (`LC_ALL_MASK`).
+pub const LC_ALL_MASK: c_int = 0x1fbf;
 
 /// `nl_langinfo` item identifier (`nl_item`).
 pub type nl_item = c_int;
 
 /// `nl_langinfo`: codeset name.
 pub const CODESET: nl_item = 14;
+/// `nl_langinfo`: abbreviated weekday 1 (Sun).
+pub const ABDAY_1: nl_item = 0x20000;
+/// `nl_langinfo`: abbreviated weekday 2 (Mon).
+pub const ABDAY_2: nl_item = 0x20001;
+/// `nl_langinfo`: abbreviated weekday 3 (Tue).
+pub const ABDAY_3: nl_item = 0x20002;
+/// `nl_langinfo`: abbreviated weekday 4 (Wed).
+pub const ABDAY_4: nl_item = 0x20003;
+/// `nl_langinfo`: abbreviated weekday 5 (Thu).
+pub const ABDAY_5: nl_item = 0x20004;
+/// `nl_langinfo`: abbreviated weekday 6 (Fri).
+pub const ABDAY_6: nl_item = 0x20005;
+/// `nl_langinfo`: abbreviated weekday 7 (Sat).
+pub const ABDAY_7: nl_item = 0x20006;
+/// `nl_langinfo`: full weekday 1 (Sunday).
+pub const DAY_1: nl_item = 0x20007;
+/// `nl_langinfo`: full weekday 2 (Monday).
+pub const DAY_2: nl_item = 0x20008;
+/// `nl_langinfo`: full weekday 3 (Tuesday).
+pub const DAY_3: nl_item = 0x20009;
+/// `nl_langinfo`: full weekday 4 (Wednesday).
+pub const DAY_4: nl_item = 0x2000a;
+/// `nl_langinfo`: full weekday 5 (Thursday).
+pub const DAY_5: nl_item = 0x2000b;
+/// `nl_langinfo`: full weekday 6 (Friday).
+pub const DAY_6: nl_item = 0x2000c;
+/// `nl_langinfo`: full weekday 7 (Saturday).
+pub const DAY_7: nl_item = 0x2000d;
+/// `nl_langinfo`: abbreviated month 1 (Jan).
+pub const ABMON_1: nl_item = 0x2000e;
+/// `nl_langinfo`: abbreviated month 2 (Feb).
+pub const ABMON_2: nl_item = 0x2000f;
+/// `nl_langinfo`: abbreviated month 3 (Mar).
+pub const ABMON_3: nl_item = 0x20010;
+/// `nl_langinfo`: abbreviated month 4 (Apr).
+pub const ABMON_4: nl_item = 0x20011;
+/// `nl_langinfo`: abbreviated month 5 (May).
+pub const ABMON_5: nl_item = 0x20012;
+/// `nl_langinfo`: abbreviated month 6 (Jun).
+pub const ABMON_6: nl_item = 0x20013;
+/// `nl_langinfo`: abbreviated month 7 (Jul).
+pub const ABMON_7: nl_item = 0x20014;
+/// `nl_langinfo`: abbreviated month 8 (Aug).
+pub const ABMON_8: nl_item = 0x20015;
+/// `nl_langinfo`: abbreviated month 9 (Sep).
+pub const ABMON_9: nl_item = 0x20016;
+/// `nl_langinfo`: abbreviated month 10 (Oct).
+pub const ABMON_10: nl_item = 0x20017;
+/// `nl_langinfo`: abbreviated month 11 (Nov).
+pub const ABMON_11: nl_item = 0x20018;
+/// `nl_langinfo`: abbreviated month 12 (Dec).
+pub const ABMON_12: nl_item = 0x20019;
+/// `nl_langinfo`: full month 1 (January).
+pub const MON_1: nl_item = 0x2001a;
+/// `nl_langinfo`: full month 2 (February).
+pub const MON_2: nl_item = 0x2001b;
+/// `nl_langinfo`: full month 3 (March).
+pub const MON_3: nl_item = 0x2001c;
+/// `nl_langinfo`: full month 4 (April).
+pub const MON_4: nl_item = 0x2001d;
+/// `nl_langinfo`: full month 5 (May).
+pub const MON_5: nl_item = 0x2001e;
+/// `nl_langinfo`: full month 6 (June).
+pub const MON_6: nl_item = 0x2001f;
+/// `nl_langinfo`: full month 7 (July).
+pub const MON_7: nl_item = 0x20020;
+/// `nl_langinfo`: full month 8 (August).
+pub const MON_8: nl_item = 0x20021;
+/// `nl_langinfo`: full month 9 (September).
+pub const MON_9: nl_item = 0x20022;
+/// `nl_langinfo`: full month 10 (October).
+pub const MON_10: nl_item = 0x20023;
+/// `nl_langinfo`: full month 11 (November).
+pub const MON_11: nl_item = 0x20024;
+/// `nl_langinfo`: full month 12 (December).
+pub const MON_12: nl_item = 0x20025;
+/// `nl_langinfo`: AM string (`"AM"`).
+pub const AM_STR: nl_item = 0x20026;
+/// `nl_langinfo`: PM string (`"PM"`).
+pub const PM_STR: nl_item = 0x20027;
+/// `nl_langinfo`: date and time format (`"%a %b %e %H:%M:%S %Y"`).
+pub const D_T_FMT: nl_item = 0x20028;
+/// `nl_langinfo`: date format (`"%m/%d/%y"`).
+pub const D_FMT: nl_item = 0x20029;
+/// `nl_langinfo`: time format (`"%H:%M:%S"`).
+pub const T_FMT: nl_item = 0x2002a;
+/// `nl_langinfo`: 12-hour time format (`"%I:%M:%S %p"`).
+pub const T_FMT_AMPM: nl_item = 0x2002b;
+/// `nl_langinfo`: era description segments.
+pub const ERA: nl_item = 0x2002c;
+/// `nl_langinfo`: era date format.
+pub const ERA_D_FMT: nl_item = 0x2002e;
+/// `nl_langinfo`: alternative symbols for digits.
+pub const ALT_DIGITS: nl_item = 0x2002f;
+/// `nl_langinfo`: era date and time format.
+pub const ERA_D_T_FMT: nl_item = 0x20030;
+/// `nl_langinfo`: era time format.
+pub const ERA_T_FMT: nl_item = 0x20031;
+/// `nl_langinfo`: currency symbol string (`CRNCYSTR`).
+pub const CRNCYSTR: nl_item = 0x4000f;
+/// `nl_langinfo`: positive response regex (`"^[yY]"`).
+pub const YESEXPR: nl_item = 0x50000;
+/// `nl_langinfo`: negative response regex (`"^[nN]"`).
+pub const NOEXPR: nl_item = 0x50001;
 /// `nl_langinfo`: radix character (`"."`).
 pub const RADIXCHAR: nl_item = 65536;
 /// `nl_langinfo`: thousands separator (`""`).
@@ -137,6 +241,52 @@ pub const fn langinfo_cstr(item: nl_item, utf8: bool) -> &'static core::ffi::CSt
                 c"ANSI_X3.4-1968"
             }
         }
+        ABDAY_1 => c"Sun",
+        ABDAY_2 => c"Mon",
+        ABDAY_3 => c"Tue",
+        ABDAY_4 => c"Wed",
+        ABDAY_5 => c"Thu",
+        ABDAY_6 => c"Fri",
+        ABDAY_7 => c"Sat",
+        DAY_1 => c"Sunday",
+        DAY_2 => c"Monday",
+        DAY_3 => c"Tuesday",
+        DAY_4 => c"Wednesday",
+        DAY_5 => c"Thursday",
+        DAY_6 => c"Friday",
+        DAY_7 => c"Saturday",
+        ABMON_1 => c"Jan",
+        ABMON_2 => c"Feb",
+        ABMON_3 => c"Mar",
+        ABMON_4 => c"Apr",
+        ABMON_5 => c"May",
+        ABMON_6 => c"Jun",
+        ABMON_7 => c"Jul",
+        ABMON_8 => c"Aug",
+        ABMON_9 => c"Sep",
+        ABMON_10 => c"Oct",
+        ABMON_11 => c"Nov",
+        ABMON_12 => c"Dec",
+        MON_1 => c"January",
+        MON_2 => c"February",
+        MON_3 => c"March",
+        MON_4 => c"April",
+        MON_5 => c"May",
+        MON_6 => c"June",
+        MON_7 => c"July",
+        MON_8 => c"August",
+        MON_9 => c"September",
+        MON_10 => c"October",
+        MON_11 => c"November",
+        MON_12 => c"December",
+        AM_STR => c"AM",
+        PM_STR => c"PM",
+        D_T_FMT => c"%a %b %e %H:%M:%S %Y",
+        D_FMT => c"%m/%d/%y",
+        T_FMT => c"%H:%M:%S",
+        T_FMT_AMPM => c"%I:%M:%S %p",
+        YESEXPR => c"^[yY]",
+        NOEXPR => c"^[nN]",
         RADIXCHAR => c".",
         _ => c"",
     }

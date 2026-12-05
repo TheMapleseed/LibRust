@@ -190,9 +190,14 @@ impl PrintSink for AllocSink {
 
 pub(crate) struct VaPrintArgs<'v> {
     pub(crate) ap: VaList<'v>,
+    pub(crate) wide_target: bool,
 }
 
 impl PrintArgs for VaPrintArgs<'_> {
+    fn wide_target(&self) -> bool {
+        self.wide_target
+    }
+
     fn next_cint(&mut self) -> c_int {
         // SAFETY: caller supplies `c_int` matching format specifier.
         unsafe { self.ap.next_arg::<c_int>() }
@@ -255,6 +260,36 @@ impl PrintArgs for VaPrintArgs<'_> {
             }
         } else {
             let len = match max_len {
+                Some(p) if self.wide_target => {
+                    // For wide output (`swprintf`), `%.Ns` counts up to `N` multibyte characters.
+                    let utf8 = crate::locale::is_utf8_locale();
+                    // SAFETY: `s` is NUL-terminated per caller's contract.
+                    let full = unsafe {
+                        core::slice::from_raw_parts(s.cast::<u8>(), crate::string::strlen(s))
+                    };
+                    let mut off = 0usize;
+                    let mut chars = 0usize;
+                    let mut st = crate::types::mbstate_t::default();
+                    while off < full.len() && chars < p {
+                        let rem = (full.len() - off).min(4);
+                        match purelibc_core::wchar::mbrtowc_slice_locale(
+                            &mut st,
+                            &full[off..off + rem],
+                            utf8,
+                        ) {
+                            purelibc_core::wchar::MbDecode::Char(used, _) => {
+                                off += used;
+                                chars += 1;
+                            }
+                            purelibc_core::wchar::MbDecode::Nul => break,
+                            _ => {
+                                off += 1;
+                                chars += 1;
+                            }
+                        }
+                    }
+                    off
+                }
                 // SAFETY: `strnlen` stops at `p` or NUL.
                 Some(p) => unsafe { strnlen(s, p) },
                 // SAFETY: `s` is NUL-terminated.
@@ -311,10 +346,14 @@ impl PrintArgs for VaPrintArgs<'_> {
             let Some(cn) = purelibc_core::wchar::wcrtomb_slice(wc, &mut ch_buf) else {
                 break;
             };
-            if let Some(limit) = max_bytes
-                && len + cn > limit
-            {
-                break;
+            if let Some(limit) = max_bytes {
+                if self.wide_target {
+                    if i >= limit {
+                        break;
+                    }
+                } else if len + cn > limit {
+                    break;
+                }
             }
             if len + cn > cap {
                 let new_cap = cap * 2;
@@ -408,7 +447,10 @@ unsafe fn run_printf(sink: &mut dyn PrintSink, format: *const c_char, ap: VaList
     let Some(fmt) = (unsafe { cstr(format) }) else {
         return -1;
     };
-    let mut args = VaPrintArgs { ap };
+    let mut args = VaPrintArgs {
+        ap,
+        wide_target: false,
+    };
     let res = printf_core(sink, fmt, &mut args, &mut |emit| {
         let err = get_errno();
         // SAFETY: `strerror` returns a static NUL-terminated buffer.
@@ -516,6 +558,7 @@ pub unsafe extern "C" fn vfprintf(
     // SAFETY: `stream` is valid per caller's contract.
     unsafe {
         (*stream).lock();
+        (*stream).ensure_byte_orient();
         let mut sink = FileSink {
             file: &mut *stream,
             total: 0,

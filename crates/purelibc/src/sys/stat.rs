@@ -9,7 +9,7 @@ pub use purelibc_core::types::{stat, utimbuf};
 
 use crate::errno::EFAULT;
 use crate::fcntl::{AT_FDCWD, AT_SYMLINK_NOFOLLOW};
-use crate::types::{mode_t, timespec};
+use crate::types::{dev_t, mode_t, timespec};
 
 /// File type bitmask (`S_IFMT`).
 pub const S_IFMT: mode_t = 0o170000;
@@ -178,6 +178,64 @@ pub unsafe extern "C" fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: mo
 pub unsafe extern "C" fn mkdir(pathname: *const c_char, mode: mode_t) -> c_int {
     // SAFETY: forwarded to `mkdirat`.
     unsafe { mkdirat(AT_FDCWD, pathname, mode) }
+}
+
+/// Creates a special or ordinary filesystem node relative to `dirfd` (`mknodat(2)`).
+///
+/// # Safety
+///
+/// `pathname` must be a readable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mknodat(
+    dirfd: c_int,
+    pathname: *const c_char,
+    mode: mode_t,
+    dev: dev_t,
+) -> c_int {
+    // SAFETY: kernel validates `pathname` and returns `EFAULT` if invalid.
+    let raw = unsafe {
+        syscall4(
+            nr::MKNODAT,
+            dirfd as usize,
+            pathname as usize,
+            mode as usize,
+            dev as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
+/// Creates a special or ordinary filesystem node (`mknod(2)`).
+///
+/// # Safety
+///
+/// `pathname` must be a readable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mknod(pathname: *const c_char, mode: mode_t, dev: dev_t) -> c_int {
+    // SAFETY: forwarded to `mknodat`.
+    unsafe { mknodat(AT_FDCWD, pathname, mode, dev) }
+}
+
+/// Creates a named pipe (FIFO) relative to `dirfd` (`mkfifoat(3)`).
+///
+/// # Safety
+///
+/// `pathname` must be a readable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mkfifoat(dirfd: c_int, pathname: *const c_char, mode: mode_t) -> c_int {
+    // SAFETY: forwarded to `mknodat` with `S_IFIFO`.
+    unsafe { mknodat(dirfd, pathname, S_IFIFO | (mode & !S_IFMT), 0) }
+}
+
+/// Creates a named pipe (FIFO) (`mkfifo(3)`).
+///
+/// # Safety
+///
+/// `pathname` must be a readable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mkfifo(pathname: *const c_char, mode: mode_t) -> c_int {
+    // SAFETY: forwarded to `mkfifoat`.
+    unsafe { mkfifoat(AT_FDCWD, pathname, mode) }
 }
 
 /// Changes permissions of `pathname` relative to `dirfd`.

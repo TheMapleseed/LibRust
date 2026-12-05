@@ -6,18 +6,27 @@ use core::ffi::{
 use core::ptr::{null, null_mut};
 
 use purelibc_alloc::{free, malloc, realloc};
+#[cfg(target_arch = "x86_64")]
+pub use purelibc_arch::ldbl::purelibc_wcstold_bytes;
+#[cfg(target_arch = "aarch64")]
+pub use purelibc_arch::ldbl::wcstold;
 use purelibc_core::printf::{PrintSink, printf_core};
+use purelibc_core::scanf::scanf_core;
 use purelibc_core::strtod::parse_f64_slice;
 use purelibc_core::wchar::{
-    MbDecode, mbrtowc_slice, towlower_cp, wcrtomb_slice, wcstol_slice, wcstoll_slice,
-    wcstoul_slice, wcstoull_slice,
+    MbDecode, mbrtowc_slice_locale, parse_wide_int, towlower_cp, wcrtomb_slice_locale, wcwidth_cp,
 };
 
 use crate::errno::{EILSEQ, EINVAL, EOVERFLOW, ERANGE, get_errno, set_errno};
 use crate::ffi::{SyncCell, cstr, write_out};
+use crate::locale::{is_utf8_locale, locale_t};
 use crate::stdio::printf::VaPrintArgs;
-use crate::stdio::{EOF, FILE, fgetc, fputc, stdout, ungetc};
-use crate::types::{intmax_t, mbstate_t, size_t, uintmax_t, wchar_t, wint_t};
+use crate::stdio::scanf::{FileScan, StrScan, VaScanOut};
+use crate::stdio::{
+    EOF, FILE, fgetc_unlocked_inner, fgetwc_wmem_unlocked, fputc_unlocked_inner,
+    fputwc_wmem_unlocked, open_wmemstream_file, stdin, stdout, unget_wide_bytes_file,
+};
+use crate::types::{intmax_t, mbstate_t, size_t, tm, uintmax_t, wchar_t, wint_t};
 
 pub use purelibc_core::types::WEOF;
 
@@ -67,17 +76,29 @@ pub unsafe extern "C" fn mbsinit(ps: *const mbstate_t) -> c_int {
 /// Converts single-byte character `c` to wide character, or returns `WEOF` (`btowc(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn btowc(c: c_int) -> wint_t {
-    if c == EOF || !(0..0x80).contains(&c) {
+    if c == EOF || !(0..=0xff).contains(&c) {
+        return WEOF;
+    }
+    if c < 0x80 {
+        return c as wint_t;
+    }
+    if is_utf8_locale() {
         WEOF
     } else {
-        c as wint_t
+        (0xdf00 | (c as u32)) as wint_t
     }
 }
 
 /// Converts wide character `c` to single-byte character, or returns `EOF` (`wctob(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn wctob(c: wint_t) -> c_int {
-    if c < 0x80 { c as c_int } else { EOF }
+    if c < 0x80 {
+        return c as c_int;
+    }
+    if !is_utf8_locale() && (0xdf80..=0xdfff).contains(&c) {
+        return (c - 0xdf00) as c_int;
+    }
+    EOF
 }
 
 /// Decodes one multibyte sequence up to `n` bytes (`mbrtowc(3)`).
@@ -110,8 +131,9 @@ pub unsafe extern "C" fn mbrtowc(
     if n == 0 {
         return usize::MAX - 1;
     }
+    let utf8 = is_utf8_locale();
     // SAFETY: `s` has at least `n` readable bytes (or up to first NUL).
-    let max_scan = n.min(4);
+    let max_scan = if utf8 { n.min(4) } else { 1 };
     let mut tmp = [0u8; 4];
     let mut len = 0usize;
     while len < max_scan {
@@ -130,7 +152,7 @@ pub unsafe extern "C" fn mbrtowc(
     }
     // SAFETY: `state_ptr` points to valid `mbstate_t`.
     let st = unsafe { &mut *state_ptr };
-    match mbrtowc_slice(st, &tmp[..len]) {
+    match mbrtowc_slice_locale(st, &tmp[..len], utf8) {
         MbDecode::Nul => {
             // SAFETY: `pwc` is null or writable.
             unsafe { write_out(pwc, 0) };
@@ -195,7 +217,7 @@ pub unsafe extern "C" fn wcrtomb(s: *mut c_char, wc: wchar_t, ps: *mut mbstate_t
         clippy::unnecessary_cast,
         reason = "wchar_t is i32 on x86_64 and u32 on aarch64"
     )]
-    let Some(n) = wcrtomb_slice(wc as u32, &mut out) else {
+    let Some(n) = wcrtomb_slice_locale(wc as u32, is_utf8_locale(), &mut out) else {
         set_errno(EILSEQ);
         return usize::MAX;
     };
@@ -347,7 +369,7 @@ pub unsafe extern "C" fn wcsnrtombs(
             clippy::unnecessary_cast,
             reason = "wchar_t is i32 on x86_64 and u32 on aarch64"
         )]
-        let Some(n) = wcrtomb_slice(wc as u32, &mut buf) else {
+        let Some(n) = wcrtomb_slice_locale(wc as u32, is_utf8_locale(), &mut buf) else {
             if !dst.is_null() {
                 // SAFETY: reporting offending pointer.
                 unsafe { *src = cur };
@@ -512,6 +534,62 @@ pub unsafe extern "C" fn wcsnlen(s: *const wchar_t, maxlen: size_t) -> size_t {
     i
 }
 
+/// Copies wide string `src` to `dest`, returning a pointer to the NUL terminator (`wcpcpy(3)`).
+///
+/// # Safety
+///
+/// `dest` must have sufficient capacity and not overlap `src`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn wcpcpy(dest: *mut wchar_t, src: *const wchar_t) -> *mut wchar_t {
+    let mut i = 0usize;
+    loop {
+        // SAFETY: reading `src` up to and including NUL; writing non-overlapping `dest`.
+        let wc = unsafe { core::ptr::read_volatile(src.add(i)) };
+        // SAFETY: non-overlapping writable `dest`.
+        unsafe { core::ptr::write_volatile(dest.add(i), wc) };
+        if wc == 0 {
+            // SAFETY: `dest.add(i)` points to the written wide NUL.
+            return unsafe { dest.add(i) };
+        }
+        i += 1;
+    }
+}
+
+/// Copies at most `n` wide characters from `src` to `dest`, returning a pointer to the NUL
+/// terminator (or `dest + n` if not reached) (`wcpncpy(3)`).
+///
+/// # Safety
+///
+/// `dest` must be writable for `n` wide characters and not overlap `src`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn wcpncpy(
+    dest: *mut wchar_t,
+    src: *const wchar_t,
+    n: size_t,
+) -> *mut wchar_t {
+    let mut i = 0usize;
+    let mut nul_pos = n;
+    while i < n {
+        // SAFETY: reading `src` up to NUL.
+        let wc = unsafe { *src.add(i) };
+        // SAFETY: writing `dest` within `n`.
+        unsafe { *dest.add(i) = wc };
+        if wc == 0 {
+            nul_pos = i;
+            i += 1;
+            break;
+        }
+        i += 1;
+    }
+    while i < n {
+        // SAFETY: padding remainder with wide NUL.
+        unsafe { *dest.add(i) = 0 };
+        i += 1;
+    }
+    // SAFETY: `nul_pos <= n` is within or one-past-end of `dest`.
+    unsafe { dest.add(nul_pos) }
+}
+
 /// Copies wide string `src` to `dest` (`wcscpy(3)`).
 ///
 /// # Safety
@@ -521,10 +599,10 @@ pub unsafe extern "C" fn wcsnlen(s: *const wchar_t, maxlen: size_t) -> size_t {
 pub unsafe extern "C" fn wcscpy(dest: *mut wchar_t, src: *const wchar_t) -> *mut wchar_t {
     let mut i = 0usize;
     loop {
-        // SAFETY: reading `src` up to and including NUL; writing `dest`.
-        let wc = unsafe { *src.add(i) };
+        // SAFETY: reading `src` up to and including NUL; writing `dest` with volatile ops so LLVM does not fold to recursive `wcscpy`.
+        let wc = unsafe { core::ptr::read_volatile(src.add(i)) };
         // SAFETY: non-overlapping writable `dest`.
-        unsafe { *dest.add(i) = wc };
+        unsafe { core::ptr::write_volatile(dest.add(i), wc) };
         if wc == 0 {
             break;
         }
@@ -666,6 +744,21 @@ pub unsafe extern "C" fn wcscoll(s1: *const wchar_t, s2: *const wchar_t) -> c_in
     unsafe { wcscmp(s1, s2) }
 }
 
+/// Locale-parameterized `wcscoll_l`.
+///
+/// # Safety
+///
+/// See [`wcscoll`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn wcscoll_l(
+    s1: *const wchar_t,
+    s2: *const wchar_t,
+    _loc: locale_t,
+) -> c_int {
+    // SAFETY: forwarded to `wcscoll`.
+    unsafe { wcscoll(s1, s2) }
+}
+
 /// Transforms wide string for locale collation (`wcsxfrm(3)`).
 ///
 /// # Safety
@@ -680,6 +773,22 @@ pub unsafe extern "C" fn wcsxfrm(dest: *mut wchar_t, src: *const wchar_t, n: siz
         unsafe { wcscpy(dest, src) };
     }
     len
+}
+
+/// Locale-parameterized `wcsxfrm_l`.
+///
+/// # Safety
+///
+/// See [`wcsxfrm`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn wcsxfrm_l(
+    dest: *mut wchar_t,
+    src: *const wchar_t,
+    n: size_t,
+    _loc: locale_t,
+) -> size_t {
+    // SAFETY: forwarded to `wcsxfrm`.
+    unsafe { wcsxfrm(dest, src, n) }
 }
 
 /// Case-insensitive wide string comparison (`wcscasecmp(3)`).
@@ -708,6 +817,21 @@ pub unsafe extern "C" fn wcscasecmp(s1: *const wchar_t, s2: *const wchar_t) -> c
     }
 }
 
+/// Locale-parameterized `wcscasecmp_l`.
+///
+/// # Safety
+///
+/// See [`wcscasecmp`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn wcscasecmp_l(
+    s1: *const wchar_t,
+    s2: *const wchar_t,
+    _loc: locale_t,
+) -> c_int {
+    // SAFETY: forwarded to `wcscasecmp`.
+    unsafe { wcscasecmp(s1, s2) }
+}
+
 /// Bounded case-insensitive wide string comparison (`wcsncasecmp(3)`).
 ///
 /// # Safety
@@ -733,6 +857,119 @@ pub unsafe extern "C" fn wcsncasecmp(s1: *const wchar_t, s2: *const wchar_t, n: 
         i += 1;
     }
     0
+}
+
+/// Locale-parameterized `wcsncasecmp_l`.
+///
+/// # Safety
+///
+/// See [`wcsncasecmp`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn wcsncasecmp_l(
+    s1: *const wchar_t,
+    s2: *const wchar_t,
+    n: size_t,
+    _loc: locale_t,
+) -> c_int {
+    // SAFETY: forwarded to `wcsncasecmp`.
+    unsafe { wcsncasecmp(s1, s2, n) }
+}
+
+/// Returns display column width of wide character `c` (`wcwidth(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn wcwidth(c: wchar_t) -> c_int {
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "wchar_t is i32 on x86_64 and u32 on aarch64"
+    )]
+    wcwidth_cp(c as u32)
+}
+
+/// Returns total display column width of up to `n` wide characters in `s` (`wcswidth(3)`).
+///
+/// # Safety
+///
+/// `s` must be readable up to `n` wide characters or NUL.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn wcswidth(s: *const wchar_t, n: size_t) -> c_int {
+    if s.is_null() {
+        return 0;
+    }
+    let mut total = 0i32;
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: `i < n`, within caller's wide string bounds.
+        let wc = unsafe { *s.add(i) };
+        if wc == 0 {
+            break;
+        }
+        let w = wcwidth(wc);
+        if w < 0 {
+            return -1;
+        }
+        total = total.saturating_add(w);
+        i += 1;
+    }
+    total
+}
+
+/// Formats broken-down time `timeptr` into wide string `wcs` (`wcsftime(3)`).
+///
+/// # Safety
+///
+/// `wcs` must be writable for `maxsize` wide characters; `format` must be NUL-terminated;
+/// `timeptr` must be a readable `struct tm`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn wcsftime(
+    wcs: *mut wchar_t,
+    maxsize: size_t,
+    format: *const wchar_t,
+    timeptr: *const tm,
+) -> size_t {
+    if wcs.is_null() || maxsize == 0 || format.is_null() || timeptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `format` is NUL-terminated per caller contract.
+    if unsafe { *format } == 0 {
+        // SAFETY: `maxsize >= 1` verified above.
+        unsafe { *wcs = 0 };
+        return 0;
+    }
+    let mut fmt_utf8 = Utf8GrowSink::new();
+    if !encode_wide_cstr_to_utf8(format, &mut fmt_utf8) {
+        return 0;
+    }
+    let mut tmp = [0u8; 1024];
+    // SAFETY: `timeptr` is non-null and readable per caller contract.
+    let t = unsafe { *timeptr };
+    let nbytes = purelibc_core::time::strftime_slice(&mut tmp, fmt_utf8.as_slice(), &t);
+    if nbytes == 0 {
+        return 0;
+    }
+    let utf8 = is_utf8_locale();
+    let bytes = &tmp[..nbytes];
+    let mut pos = 0usize;
+    let mut wcount = 0usize;
+    let mut st = mbstate_t::default();
+    while pos < bytes.len() {
+        let rem = if utf8 { (bytes.len() - pos).min(4) } else { 1 };
+        match mbrtowc_slice_locale(&mut st, &bytes[pos..pos + rem], utf8) {
+            MbDecode::Char(used, cp) => {
+                if wcount + 1 >= maxsize {
+                    return 0;
+                }
+                // SAFETY: `wcount + 1 < maxsize`.
+                unsafe { *wcs.add(wcount) = cp as wchar_t };
+                wcount += 1;
+                pos += used;
+            }
+            MbDecode::Nul => break,
+            MbDecode::Incomplete | MbDecode::Invalid => return 0,
+        }
+    }
+    // SAFETY: `wcount < maxsize`.
+    unsafe { *wcs.add(wcount) = 0 };
+    wcount
 }
 
 /// Duplicates wide string `s` on the heap (`wcsdup(3)`).
@@ -1046,15 +1283,17 @@ pub unsafe extern "C" fn wcstol(
     base: c_int,
 ) -> c_long {
     // SAFETY: `nptr` is NUL-terminated.
-    let (v, ov, consumed) = wcstol_slice(unsafe { wide_cstr_slice(nptr) }, base);
+    let (v, bad_base, ov, consumed) = parse_wide_int(unsafe { wide_cstr_slice(nptr) }, base, true);
     if !endptr.is_null() && !nptr.is_null() {
         // SAFETY: `consumed <= wcslen(nptr)`.
-        unsafe { *endptr = nptr.add(consumed).cast_mut() };
+        unsafe { *endptr = nptr.add(if bad_base { 0 } else { consumed }).cast_mut() };
     }
-    if ov {
+    if bad_base {
+        set_errno(EINVAL);
+    } else if ov {
         set_errno(ERANGE);
     }
-    v
+    v as i64 as c_long
 }
 
 /// Parses wide string as `long long` (`wcstoll(3)`).
@@ -1069,15 +1308,17 @@ pub unsafe extern "C" fn wcstoll(
     base: c_int,
 ) -> c_longlong {
     // SAFETY: `nptr` is NUL-terminated.
-    let (v, ov, consumed) = wcstoll_slice(unsafe { wide_cstr_slice(nptr) }, base);
+    let (v, bad_base, ov, consumed) = parse_wide_int(unsafe { wide_cstr_slice(nptr) }, base, true);
     if !endptr.is_null() && !nptr.is_null() {
         // SAFETY: `consumed <= wcslen(nptr)`.
-        unsafe { *endptr = nptr.add(consumed).cast_mut() };
+        unsafe { *endptr = nptr.add(if bad_base { 0 } else { consumed }).cast_mut() };
     }
-    if ov {
+    if bad_base {
+        set_errno(EINVAL);
+    } else if ov {
         set_errno(ERANGE);
     }
-    v
+    v as i64 as c_longlong
 }
 
 /// Parses wide string as `unsigned long` (`wcstoul(3)`).
@@ -1092,15 +1333,17 @@ pub unsafe extern "C" fn wcstoul(
     base: c_int,
 ) -> c_ulong {
     // SAFETY: `nptr` is NUL-terminated.
-    let (v, ov, consumed) = wcstoul_slice(unsafe { wide_cstr_slice(nptr) }, base);
+    let (v, bad_base, ov, consumed) = parse_wide_int(unsafe { wide_cstr_slice(nptr) }, base, false);
     if !endptr.is_null() && !nptr.is_null() {
         // SAFETY: `consumed <= wcslen(nptr)`.
-        unsafe { *endptr = nptr.add(consumed).cast_mut() };
+        unsafe { *endptr = nptr.add(if bad_base { 0 } else { consumed }).cast_mut() };
     }
-    if ov {
+    if bad_base {
+        set_errno(EINVAL);
+    } else if ov {
         set_errno(ERANGE);
     }
-    v
+    v as c_ulong
 }
 
 /// Parses wide string as `unsigned long long` (`wcstoull(3)`).
@@ -1115,15 +1358,17 @@ pub unsafe extern "C" fn wcstoull(
     base: c_int,
 ) -> c_ulonglong {
     // SAFETY: `nptr` is NUL-terminated.
-    let (v, ov, consumed) = wcstoull_slice(unsafe { wide_cstr_slice(nptr) }, base);
+    let (v, bad_base, ov, consumed) = parse_wide_int(unsafe { wide_cstr_slice(nptr) }, base, false);
     if !endptr.is_null() && !nptr.is_null() {
         // SAFETY: `consumed <= wcslen(nptr)`.
-        unsafe { *endptr = nptr.add(consumed).cast_mut() };
+        unsafe { *endptr = nptr.add(if bad_base { 0 } else { consumed }).cast_mut() };
     }
-    if ov {
+    if bad_base {
+        set_errno(EINVAL);
+    } else if ov {
         set_errno(ERANGE);
     }
-    v
+    v as c_ulonglong
 }
 
 /// Parses wide string as `intmax_t` (`wcstoimax(3)`).
@@ -1330,6 +1575,7 @@ fn encode_wide_cstr_to_utf8(fmt: *const wchar_t, sink: &mut Utf8GrowSink) -> boo
     if fmt.is_null() {
         return false;
     }
+    let utf8 = is_utf8_locale();
     let mut i = 0usize;
     let mut buf = [0u8; 4];
     loop {
@@ -1343,7 +1589,7 @@ fn encode_wide_cstr_to_utf8(fmt: *const wchar_t, sink: &mut Utf8GrowSink) -> boo
         if wc == 0 {
             break;
         }
-        let Some(n) = wcrtomb_slice(wc, &mut buf) else {
+        let Some(n) = wcrtomb_slice_locale(wc, utf8, &mut buf) else {
             set_errno(EILSEQ);
             return false;
         };
@@ -1377,7 +1623,10 @@ pub unsafe extern "C" fn vswprintf(
         return -1;
     }
     let mut out_utf8 = Utf8GrowSink::new();
-    let mut args = VaPrintArgs { ap };
+    let mut args = VaPrintArgs {
+        ap,
+        wide_target: true,
+    };
     if let Err(err_opt) = printf_core(&mut out_utf8, fmt_utf8.as_slice(), &mut args, &mut |emit| {
         let err = get_errno();
         // SAFETY: `strerror` returns a static NUL-terminated buffer.
@@ -1390,13 +1639,14 @@ pub unsafe extern "C" fn vswprintf(
         return -1;
     }
 
+    let utf8 = is_utf8_locale();
     let bytes = out_utf8.as_slice();
     let mut pos = 0usize;
     let mut wcount = 0usize;
     let mut st = mbstate_t::default();
     while pos < bytes.len() {
-        let rem = (bytes.len() - pos).min(4);
-        match mbrtowc_slice(&mut st, &bytes[pos..pos + rem]) {
+        let rem = if utf8 { (bytes.len() - pos).min(4) } else { 1 };
+        match mbrtowc_slice_locale(&mut st, &bytes[pos..pos + rem], utf8) {
             MbDecode::Char(used, cp) => {
                 if wcount + 1 >= maxlen {
                     // SAFETY: `maxlen >= 1` checked above.
@@ -1448,6 +1698,39 @@ pub unsafe extern "C" fn swprintf(
     unsafe { vswprintf(wcs, maxlen, format, ap) }
 }
 
+/// Opens a dynamically growing wide-character memory stream (`open_wmemstream(3)`).
+///
+/// # Safety
+///
+/// `ptr` and `sizeloc` must remain valid until `fclose` is called on the returned stream.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn open_wmemstream(
+    ptr: *mut *mut wchar_t,
+    sizeloc: *mut size_t,
+) -> *mut FILE {
+    // SAFETY: `ptr` and `sizeloc` validity guaranteed by caller.
+    unsafe { open_wmemstream_file(ptr.cast(), sizeloc) }
+}
+
+/// Gets or sets the orientation of `stream` (`fwide(3)`).
+///
+/// # Safety
+///
+/// `stream` must point to a valid `FILE`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fwide(stream: *mut FILE, mode: c_int) -> c_int {
+    if stream.is_null() {
+        return 0;
+    }
+    // SAFETY: `stream` is valid per caller contract.
+    unsafe {
+        (*stream).lock();
+        let res = (*stream).set_orient(mode);
+        (*stream).unlock();
+        res
+    }
+}
+
 /// Writes wide character `wc` to `stream` (`fputwc(3)`).
 ///
 /// # Safety
@@ -1459,22 +1742,36 @@ pub unsafe extern "C" fn fputwc(wc: wchar_t, stream: *mut FILE) -> wint_t {
         set_errno(EINVAL);
         return WEOF;
     }
-    let mut buf = [0u8; 4];
     #[allow(
         clippy::unnecessary_cast,
         reason = "wchar_t is i32 on x86_64 and u32 on aarch64"
     )]
-    let Some(n) = wcrtomb_slice(wc as u32, &mut buf) else {
-        set_errno(EILSEQ);
-        return WEOF;
-    };
-    for &b in &buf[..n] {
-        // SAFETY: `stream` is valid per caller contract.
-        if unsafe { fputc(c_int::from(b), stream) } == EOF {
-            return WEOF;
+    let wcu = wc as u32;
+    // SAFETY: `stream` is valid per caller contract.
+    unsafe {
+        (*stream).lock();
+        let f = &mut *stream;
+        f.ensure_wide_orient();
+        if f.is_wmem() {
+            let ok = fputwc_wmem_unlocked(f, wcu);
+            f.unlock();
+            return if ok { wcu } else { WEOF };
         }
+        let mut buf = [0u8; 4];
+        let Some(n) = wcrtomb_slice_locale(wcu, is_utf8_locale(), &mut buf) else {
+            f.unlock();
+            set_errno(EILSEQ);
+            return WEOF;
+        };
+        for &b in &buf[..n] {
+            if fputc_unlocked_inner(f, c_int::from(b)) == EOF {
+                f.unlock();
+                return WEOF;
+            }
+        }
+        f.unlock();
+        wcu
     }
-    wc as wint_t
 }
 
 /// Alias for [`fputwc`] (`putwc(3)`).
@@ -1506,29 +1803,50 @@ pub unsafe extern "C" fn fgetwc(stream: *mut FILE) -> wint_t {
         set_errno(EINVAL);
         return WEOF;
     }
-    let mut st = mbstate_t::default();
-    for _ in 0..4 {
-        // SAFETY: `stream` is valid per caller contract.
-        let ch = unsafe { fgetc(stream) };
-        if ch == EOF {
-            if st.__count != 0 {
-                set_errno(EILSEQ);
-            }
-            return WEOF;
+    // SAFETY: `stream` is valid per caller contract.
+    unsafe {
+        (*stream).lock();
+        let f = &mut *stream;
+        f.ensure_wide_orient();
+        if f.is_wmem() {
+            let res = fgetwc_wmem_unlocked(f).unwrap_or(WEOF);
+            f.unlock();
+            return res;
         }
-        let b = [ch as u8];
-        match mbrtowc_slice(&mut st, &b) {
-            MbDecode::Nul => return 0,
-            MbDecode::Char(_, cp) => return cp,
-            MbDecode::Incomplete => continue,
-            MbDecode::Invalid => {
-                set_errno(EILSEQ);
+        let utf8 = is_utf8_locale();
+        let mut st = mbstate_t::default();
+        let limit = if utf8 { 4 } else { 1 };
+        for _ in 0..limit {
+            let ch = fgetc_unlocked_inner(f);
+            if ch == EOF {
+                if st.__count != 0 {
+                    set_errno(EILSEQ);
+                }
+                f.unlock();
                 return WEOF;
             }
+            let b = [ch as u8];
+            match mbrtowc_slice_locale(&mut st, &b, utf8) {
+                MbDecode::Nul => {
+                    f.unlock();
+                    return 0;
+                }
+                MbDecode::Char(_, cp) => {
+                    f.unlock();
+                    return cp;
+                }
+                MbDecode::Incomplete => continue,
+                MbDecode::Invalid => {
+                    f.unlock();
+                    set_errno(EILSEQ);
+                    return WEOF;
+                }
+            }
         }
+        f.unlock();
+        set_errno(EILSEQ);
+        WEOF
     }
-    set_errno(EILSEQ);
-    WEOF
 }
 
 /// Alias for [`fgetwc`] (`getwc(3)`).
@@ -1549,7 +1867,7 @@ pub extern "C" fn getwchar() -> wint_t {
     unsafe { fgetwc(crate::stdio::stdin) }
 }
 
-/// Pushes single-byte ASCII wide character back onto `stream` (`ungetwc(3)`).
+/// Pushes wide character back onto `stream` (`ungetwc(3)`).
 ///
 /// # Safety
 ///
@@ -1560,15 +1878,15 @@ pub unsafe extern "C" fn ungetwc(wc: wint_t, stream: *mut FILE) -> wint_t {
         return WEOF;
     }
     let mut buf = [0u8; 4];
-    let Some(n) = wcrtomb_slice(wc, &mut buf) else {
+    let Some(n) = wcrtomb_slice_locale(wc, is_utf8_locale(), &mut buf) else {
         return WEOF;
     };
-    if n != 1 {
-        return WEOF;
+    // SAFETY: `stream` is valid per caller contract.
+    if unsafe { unget_wide_bytes_file(stream, &buf[..n]) } {
+        wc
+    } else {
+        WEOF
     }
-    // SAFETY: pushing single UTF-8 byte onto stream.
-    let r = unsafe { ungetc(c_int::from(buf[0]), stream) };
-    if r == EOF { WEOF } else { wc }
 }
 
 /// Writes wide string `ws` to `stream` (`fputws(3)`).
@@ -1582,6 +1900,8 @@ pub unsafe extern "C" fn fputws(ws: *const wchar_t, stream: *mut FILE) -> c_int 
         set_errno(EINVAL);
         return EOF;
     }
+    // SAFETY: `stream` is valid.
+    unsafe { fwide(stream, 1) };
     let mut i = 0usize;
     loop {
         // SAFETY: `ws` is NUL-terminated.
@@ -1607,6 +1927,8 @@ pub unsafe extern "C" fn fgetws(ws: *mut wchar_t, n: c_int, stream: *mut FILE) -
     if ws.is_null() || n <= 0 || stream.is_null() {
         return null_mut();
     }
+    // SAFETY: `stream` is valid.
+    unsafe { fwide(stream, 1) };
     let max = (n - 1) as usize;
     let mut count = 0usize;
     while count < max {
@@ -1650,7 +1972,10 @@ pub unsafe extern "C" fn vfwprintf(
         return -1;
     }
     let mut out_utf8 = Utf8GrowSink::new();
-    let mut args = VaPrintArgs { ap };
+    let mut args = VaPrintArgs {
+        ap,
+        wide_target: true,
+    };
     if let Err(err_opt) = printf_core(&mut out_utf8, fmt_utf8.as_slice(), &mut args, &mut |emit| {
         let err = get_errno();
         // SAFETY: `strerror` returns a static NUL-terminated buffer.
@@ -1662,11 +1987,49 @@ pub unsafe extern "C" fn vfwprintf(
         }
         return -1;
     }
-    for &b in out_utf8.as_slice() {
-        // SAFETY: `stream` is valid per caller contract.
-        if unsafe { fputc(c_int::from(b), stream) } == EOF {
-            return -1;
+    // SAFETY: `stream` is valid per caller contract.
+    unsafe {
+        (*stream).lock();
+        let f = &mut *stream;
+        f.ensure_wide_orient();
+        if f.is_wmem() {
+            let utf8 = is_utf8_locale();
+            let bytes = out_utf8.as_slice();
+            let mut pos = 0usize;
+            let mut st = mbstate_t::default();
+            while pos < bytes.len() {
+                let rem = if utf8 { (bytes.len() - pos).min(4) } else { 1 };
+                match mbrtowc_slice_locale(&mut st, &bytes[pos..pos + rem], utf8) {
+                    MbDecode::Char(used, cp) => {
+                        if !fputwc_wmem_unlocked(f, cp) {
+                            f.unlock();
+                            return -1;
+                        }
+                        pos += used;
+                    }
+                    MbDecode::Nul => {
+                        if !fputwc_wmem_unlocked(f, 0) {
+                            f.unlock();
+                            return -1;
+                        }
+                        pos += 1;
+                    }
+                    MbDecode::Incomplete | MbDecode::Invalid => {
+                        f.unlock();
+                        set_errno(EILSEQ);
+                        return -1;
+                    }
+                }
+            }
+        } else {
+            for &b in out_utf8.as_slice() {
+                if fputc_unlocked_inner(f, c_int::from(b)) == EOF {
+                    f.unlock();
+                    return -1;
+                }
+            }
         }
+        f.unlock();
     }
     out_utf8.chars as c_int
 }
@@ -1704,12 +2067,136 @@ pub unsafe extern "C" fn wprintf(format: *const wchar_t, ap: ...) -> c_int {
     unsafe { vwprintf(format, ap) }
 }
 
+/// Formatted wide input from `stream` (`vfwscanf(3)`).
+///
+/// # Safety
+///
+/// `stream` must be an open `FILE`; `format` must be NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn vfwscanf(
+    stream: *mut FILE,
+    format: *const wchar_t,
+    ap: VaList<'_>,
+) -> c_int {
+    if stream.is_null() || format.is_null() {
+        set_errno(EINVAL);
+        return EOF;
+    }
+    let mut fmt_utf8 = Utf8GrowSink::new();
+    if !encode_wide_cstr_to_utf8(format, &mut fmt_utf8) {
+        return EOF;
+    }
+    // SAFETY: `stream` is valid per caller's contract.
+    unsafe {
+        (*stream).lock();
+        (*stream).ensure_wide_orient();
+        let mut src = FileScan {
+            file: &mut *stream,
+            count: 0,
+            lookahead: None,
+        };
+        let mut out = VaScanOut {
+            ap,
+            cur_buf: null_mut(),
+        };
+        let rc = scanf_core(&mut src, fmt_utf8.as_slice(), &mut out).unwrap_or(EOF);
+        if let Some(b) = src.lookahead {
+            (*stream).push_unget_byte(b);
+        }
+        (*stream).unlock();
+        rc
+    }
+}
+
+/// Variadic formatted wide input from `stream` (`fwscanf(3)`).
+///
+/// # Safety
+///
+/// See [`vfwscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fwscanf(stream: *mut FILE, format: *const wchar_t, ap: ...) -> c_int {
+    // SAFETY: forwarding variadic args to `vfwscanf`.
+    unsafe { vfwscanf(stream, format, ap) }
+}
+
+/// Formatted wide input from `stdin` (`vwscanf(3)`).
+///
+/// # Safety
+///
+/// `format` must be NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn vwscanf(format: *const wchar_t, ap: VaList<'_>) -> c_int {
+    // SAFETY: `stdin` is always a valid global `FILE`.
+    unsafe { vfwscanf(stdin, format, ap) }
+}
+
+/// Variadic formatted wide input from `stdin` (`wscanf(3)`).
+///
+/// # Safety
+///
+/// See [`vwscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn wscanf(format: *const wchar_t, ap: ...) -> c_int {
+    // SAFETY: forwarding variadic args to `vwscanf`.
+    unsafe { vwscanf(format, ap) }
+}
+
+/// Formatted wide input from wide string `ws` (`vswscanf(3)`).
+///
+/// # Safety
+///
+/// `ws` and `format` must be NUL-terminated; variadic pointer arguments must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn vswscanf(
+    ws: *const wchar_t,
+    format: *const wchar_t,
+    ap: VaList<'_>,
+) -> c_int {
+    if ws.is_null() || format.is_null() {
+        set_errno(EINVAL);
+        return EOF;
+    }
+    let mut in_utf8 = Utf8GrowSink::new();
+    if !encode_wide_cstr_to_utf8(ws, &mut in_utf8) {
+        return EOF;
+    }
+    let mut fmt_utf8 = Utf8GrowSink::new();
+    if !encode_wide_cstr_to_utf8(format, &mut fmt_utf8) {
+        return EOF;
+    }
+    let mut src = StrScan {
+        bytes: in_utf8.as_slice(),
+        pos: 0,
+    };
+    let mut out = VaScanOut {
+        ap,
+        cur_buf: null_mut(),
+    };
+    scanf_core(&mut src, fmt_utf8.as_slice(), &mut out).unwrap_or(EOF)
+}
+
+/// Variadic formatted wide input from wide string `ws` (`swscanf(3)`).
+///
+/// # Safety
+///
+/// See [`vswscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn swscanf(ws: *const wchar_t, format: *const wchar_t, ap: ...) -> c_int {
+    // SAFETY: forwarding variadic args to `vswscanf`.
+    unsafe { vswscanf(ws, format, ap) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn mb_wide_conversion_and_swprintf_work() {
+        let _serial = crate::errno_test_guard();
+        // SAFETY: passing static NUL-terminated locale literal.
+        unsafe {
+            let _ = crate::locale::setlocale(crate::locale::LC_CTYPE, c"C.UTF-8".as_ptr());
+        }
         let mut wbuf = [0 as wchar_t; 16];
         // SAFETY: `wbuf` has capacity 16 and literal is NUL-terminated.
         let n = unsafe { mbstowcs(wbuf.as_mut_ptr(), c"hi-\u{00e9}".as_ptr(), wbuf.len()) };
@@ -1752,5 +2239,9 @@ mod tests {
         assert_eq!(out[0], b'v' as wchar_t);
         assert_eq!(out[8], 0x00e9 as wchar_t);
         assert_eq!(out[9], 0);
+        // SAFETY: restoring default `"C"` locale after test.
+        unsafe {
+            let _ = crate::locale::setlocale(crate::locale::LC_CTYPE, c"C".as_ptr());
+        }
     }
 }

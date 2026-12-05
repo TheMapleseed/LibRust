@@ -8,9 +8,9 @@ use purelibc_core::scanf::{ScanLen, ScanOut, ScanSource, scanf_core};
 use crate::ffi::cstr;
 use crate::stdio::{EOF, FILE, fgetc_unlocked_inner, stdin};
 
-struct StrScan<'a> {
-    bytes: &'a [u8],
-    pos: usize,
+pub(crate) struct StrScan<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 impl ScanSource for StrScan<'_> {
@@ -35,10 +35,10 @@ impl ScanSource for StrScan<'_> {
     }
 }
 
-struct FileScan<'a> {
-    file: &'a mut FILE,
-    count: usize,
-    lookahead: Option<u8>,
+pub(crate) struct FileScan<'a> {
+    pub(crate) file: &'a mut FILE,
+    pub(crate) count: usize,
+    pub(crate) lookahead: Option<u8>,
 }
 
 impl ScanSource for FileScan<'_> {
@@ -83,9 +83,9 @@ impl ScanSource for FileScan<'_> {
     }
 }
 
-struct VaScanOut<'v> {
-    ap: VaList<'v>,
-    cur_buf: *mut u8,
+pub(crate) struct VaScanOut<'v> {
+    pub(crate) ap: VaList<'v>,
+    pub(crate) cur_buf: *mut u8,
 }
 
 impl ScanOut for VaScanOut<'_> {
@@ -246,6 +246,7 @@ pub unsafe extern "C" fn vfscanf(
     // SAFETY: `stream` is valid per caller's contract.
     unsafe {
         (*stream).lock();
+        (*stream).ensure_byte_orient();
         let mut src = FileScan {
             file: &mut *stream,
             count: 0,

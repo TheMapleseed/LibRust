@@ -80,13 +80,13 @@ while [ "$i" -lt "$n" ]; do
     shift
     i=$((i + 1))
     case "$arg" in
-        -lc|-lm|-lpthread|-lrt|-ldl|-pthread)
+        -lc|-lm|-lpthread|-lrt|-ldl|-lcrypt|-lresolv|-lutil|-pthread)
             ;;
         -l)
             if [ "$i" -lt "$n" ]; then
                 next="$1"
                 case "$next" in
-                    c|m|pthread|rt|dl)
+                    c|m|pthread|rt|dl|crypt|resolv|util)
                         shift
                         i=$((i + 1))
                         ;;
@@ -119,4 +119,4 @@ if [ ! -f "$ARCHIVE" ] || [ "${PURELIBC_REBUILD:-0}" = "1" ]; then
     cargo build --manifest-path "$ROOT/Cargo.toml" -p purelibc-archive --release
 fi
 
-exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib -static -no-pie "$@" "$ARCHIVE"
+exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib -static -no-pie "$@" -x none "$ARCHIVE"

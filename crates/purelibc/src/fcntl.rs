@@ -2,13 +2,15 @@
 
 use core::ffi::{VaList, c_char, c_int, c_uint, c_void};
 
-use pure_syscall::{nr, syscall3, syscall4, syscall6};
+use pure_syscall::{decode, nr, syscall2, syscall3, syscall4, syscall6};
 pub use purelibc_core::fcntl::{
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, F_DUPFD,
     F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_GETOWN, F_RDLCK, F_SETFD, F_SETFL, F_SETLK,
     F_SETLKW, F_SETOWN, F_UNLCK, F_WRLCK, FD_CLOEXEC, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT,
-    O_DIRECT, O_DIRECTORY, O_DSYNC, O_EXCL, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_PATH, O_RDONLY,
-    O_RDWR, O_SYNC, O_TMPFILE, O_TRUNC, O_WRONLY,
+    O_DIRECT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_PATH,
+    O_RDONLY, O_RDWR, O_RSYNC, O_SEARCH, O_SYNC, O_TMPFILE, O_TRUNC, O_TTY_INIT, O_WRONLY,
+    POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_NORMAL, POSIX_FADV_RANDOM,
+    POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
 };
 pub use purelibc_core::io_events::{
     SPLICE_F_GIFT, SPLICE_F_MORE, SPLICE_F_MOVE, SPLICE_F_NONBLOCK,
@@ -25,12 +27,14 @@ pub(crate) unsafe fn openat_raw(
 ) -> c_int {
     // SAFETY: caller guarantees `pathname` is a NUL-terminated C string.
     let raw = unsafe {
-        syscall4(
+        crate::pthread::syscall_cp(
             nr::OPENAT,
             dirfd as usize,
             pathname as usize,
             flags as usize,
             mode as usize,
+            0,
+            0,
         )
     };
     crate::ret_c_int(raw)
@@ -159,8 +163,128 @@ unsafe fn vfcntl(fd: c_int, cmd: c_int, mut ap: VaList<'_>) -> c_int {
         }
     };
     // SAFETY: kernel validates `fd`, `cmd`, and `arg`.
-    let raw = unsafe { syscall3(nr::FCNTL, fd as usize, cmd as usize, arg) };
+    let raw = if cmd == F_SETLKW {
+        // SAFETY: `F_SETLKW` is a blocking POSIX cancellation point.
+        unsafe { crate::pthread::syscall_cp(nr::FCNTL, fd as usize, cmd as usize, arg, 0, 0, 0) }
+    } else {
+        // SAFETY: non-blocking `fcntl` command.
+        unsafe { syscall3(nr::FCNTL, fd as usize, cmd as usize, arg) }
+    };
     crate::ret_c_int(raw)
+}
+
+/// Predeclares an access pattern for file data (`posix_fadvise`).
+///
+/// Returns `0` on success or a positive `errno` error number directly without setting `errno`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn posix_fadvise(fd: c_int, offset: off_t, len: off_t, advice: c_int) -> c_int {
+    // SAFETY: `fadvise64` takes no pointer arguments; returns negative errno on error.
+    let raw = unsafe {
+        syscall4(
+            nr::FADVISE64,
+            fd as usize,
+            offset as usize,
+            len as usize,
+            advice as usize,
+        )
+    };
+    match decode(raw) {
+        Ok(_) => 0,
+        Err(err) => err.0,
+    }
+}
+
+/// Ensures disk space is allocated for `[offset, offset + len)` on open file `fd` (`posix_fallocate`).
+///
+/// Returns `0` on success or a positive `errno` error number directly without modifying `errno`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn posix_fallocate(fd: c_int, offset: off_t, len: off_t) -> c_int {
+    if offset < 0 || len <= 0 {
+        return crate::errno::EINVAL;
+    }
+    let Some(end) = offset.checked_add(len) else {
+        return crate::errno::EFBIG;
+    };
+    // SAFETY: `fallocate` takes no user pointers and returns negative errno on error.
+    let raw = unsafe { syscall4(nr::FALLOCATE, fd as usize, 0, offset as usize, len as usize) };
+    match decode(raw) {
+        Ok(_) => 0,
+        Err(err) if err.0 == crate::errno::EOPNOTSUPP || err.0 == crate::errno::ENOSYS => {
+            posix_fallocate_fallback(fd, offset, end)
+        }
+        Err(err) => err.0,
+    }
+}
+
+/// 64-bit alias (`posix_fallocate64`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn posix_fallocate64(fd: c_int, offset: off_t, len: off_t) -> c_int {
+    posix_fallocate(fd, offset, len)
+}
+
+fn posix_fallocate_fallback(fd: c_int, offset: off_t, end: off_t) -> c_int {
+    let mut st = core::mem::MaybeUninit::<crate::sys::stat::stat>::uninit();
+    // SAFETY: `st` is writable for `size_of::<stat>()`.
+    let fstat_raw = unsafe { syscall2(nr::FSTAT, fd as usize, st.as_mut_ptr() as usize) };
+    if let Err(err) = decode(fstat_raw) {
+        return err.0;
+    }
+    // SAFETY: `fstat` succeeded, so `st` is initialized.
+    let st = unsafe { st.assume_init() };
+    let ftype = st.st_mode & crate::sys::stat::S_IFMT;
+    if ftype == crate::sys::stat::S_IFIFO {
+        return crate::errno::ESPIPE;
+    }
+    if ftype != crate::sys::stat::S_IFREG {
+        return crate::errno::ENODEV;
+    }
+    if let Err(err) = decode(unsafe {
+        // SAFETY: `fcntl(fd, F_GETFL)` takes no pointer arguments.
+        syscall3(nr::FCNTL, fd as usize, F_GETFL as usize, 0)
+    }) {
+        return err.0;
+    }
+    let step = if st.st_blksize > 0 {
+        off_t::from(st.st_blksize)
+    } else {
+        4096
+    };
+    let mut pos = offset;
+    let mut byte = [0u8; 1];
+    while pos < end {
+        let write_pos = (pos.saturating_add(step).min(end)) - 1;
+        // SAFETY: `byte` is valid for 1-byte read/write.
+        let rraw = unsafe {
+            syscall4(
+                nr::PREAD64,
+                fd as usize,
+                byte.as_mut_ptr() as usize,
+                1,
+                write_pos as usize,
+            )
+        };
+        let b = match decode(rraw) {
+            Ok(0) => 0u8,
+            Ok(_) => byte[0],
+            Err(err) => return err.0,
+        };
+        byte[0] = b;
+        // SAFETY: `byte` holds 1 byte to materialize block without altering file contents.
+        let wraw = unsafe {
+            syscall4(
+                nr::PWRITE64,
+                fd as usize,
+                byte.as_ptr() as usize,
+                1,
+                write_pos as usize,
+            )
+        };
+        if let Err(err) = decode(wraw) {
+            return err.0;
+        }
+        pos = write_pos + 1;
+    }
+    0
 }
 
 /// Transfers bytes between pipe `fd_in`/`fd_out` in kernel space (`splice(2)`).

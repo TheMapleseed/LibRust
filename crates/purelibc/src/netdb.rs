@@ -13,16 +13,18 @@ use purelibc_core::net::{
 pub use purelibc_core::net::{
     AI_ADDRCONFIG, AI_ALL, AI_CANONNAME, AI_NUMERICHOST, AI_NUMERICSERV, AI_PASSIVE, AI_V4MAPPED,
     EAI_ADDRFAMILY, EAI_AGAIN, EAI_BADFLAGS, EAI_FAIL, EAI_FAMILY, EAI_MEMORY, EAI_NODATA,
-    EAI_NONAME, EAI_OVERFLOW, EAI_SERVICE, EAI_SOCKTYPE, EAI_SYSTEM, NI_DGRAM, NI_MAXHOST,
-    NI_MAXSERV, NI_NAMEREQD, NI_NOFQDN, NI_NUMERICHOST, NI_NUMERICSERV, addrinfo,
+    EAI_NONAME, EAI_OVERFLOW, EAI_SERVICE, EAI_SOCKTYPE, EAI_SYSTEM, IPPORT_RESERVED, NI_DGRAM,
+    NI_MAXHOST, NI_MAXSERV, NI_NAMEREQD, NI_NOFQDN, NI_NUMERICHOST, NI_NUMERICSCOPE,
+    NI_NUMERICSERV, addrinfo, hostent, netent, protoent, servent,
 };
 
 use crate::errno::{EINVAL, set_errno};
 use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_RDONLY, openat_raw};
-use crate::ffi::cstr;
+use crate::ffi::{SyncCell, cstr};
 use crate::net::if_::{IF_NAMESIZE, if_indextoname, if_nametoindex};
 use crate::netinet::in_::{in_addr, in6_addr, sockaddr_in, sockaddr_in6};
 use crate::poll::{POLLIN, poll, pollfd};
+use crate::sync::SpinLock;
 use crate::sys::socket::{SOCK_CLOEXEC, bind, recvfrom, sa_family_t, sendto, sockaddr, socket};
 use crate::time::{CLOCK_MONOTONIC, clock_gettime};
 use crate::types::{socklen_t, timespec};
@@ -893,6 +895,716 @@ pub unsafe extern "C" fn getnameinfo(
     }
 
     0
+}
+
+// ---------------------------------------------------------------------------
+// Legacy NSS enumerators: hosts / networks / protocols / services
+// ---------------------------------------------------------------------------
+
+struct EtcCursor {
+    buf: *mut u8,
+    len: usize,
+    pos: usize,
+    stayopen: bool,
+}
+
+// SAFETY: accessed exclusively under a `SpinLock`.
+unsafe impl Send for EtcCursor {}
+
+impl EtcCursor {
+    const fn new() -> Self {
+        Self {
+            buf: null_mut(),
+            len: 0,
+            pos: 0,
+            stayopen: false,
+        }
+    }
+
+    fn open(&mut self, path: &CStr, max_bytes: usize, stayopen: bool) {
+        self.stayopen = stayopen;
+        self.pos = 0;
+        if self.buf.is_null()
+            && let Some(data) = MallocSlice::read_file(path, max_bytes)
+        {
+            self.buf = data.ptr;
+            self.len = data.len;
+            core::mem::forget(data);
+        }
+    }
+
+    fn close(&mut self) {
+        if !self.buf.is_null() {
+            // SAFETY: `self.buf` came from `MallocSlice::read_file`.
+            unsafe { free(self.buf.cast()) };
+            self.buf = null_mut();
+        }
+        self.len = 0;
+        self.pos = 0;
+        self.stayopen = false;
+    }
+
+    fn next_line(&mut self, path: &CStr, max_bytes: usize) -> Option<&[u8]> {
+        if self.buf.is_null() {
+            let data = MallocSlice::read_file(path, max_bytes)?;
+            self.buf = data.ptr;
+            self.len = data.len;
+            core::mem::forget(data);
+            self.pos = 0;
+        }
+        while self.pos < self.len {
+            // SAFETY: `self.pos < self.len` inside owned `self.buf`.
+            let slice = unsafe { core::slice::from_raw_parts(self.buf, self.len) };
+            let rest = &slice[self.pos..];
+            let nl = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+            let mut line = &rest[..nl];
+            self.pos = (self.pos + nl + 1).min(self.len);
+            if let Some(hash) = line.iter().position(|&b| b == b'#') {
+                line = &line[..hash];
+            }
+            while line.first().is_some_and(|b| b.is_ascii_whitespace()) {
+                line = &line[1..];
+            }
+            while line.last().is_some_and(|b| b.is_ascii_whitespace()) {
+                line = &line[..line.len() - 1];
+            }
+            if !line.is_empty() {
+                return Some(line);
+            }
+        }
+        None
+    }
+}
+
+fn split_fields<'a>(mut line: &'a [u8], out: &mut [&'a [u8]; 16]) -> usize {
+    let mut n = 0usize;
+    while !line.is_empty() && n < out.len() {
+        while line.first().is_some_and(|b| b.is_ascii_whitespace()) {
+            line = &line[1..];
+        }
+        if line.is_empty() {
+            break;
+        }
+        let end = line
+            .iter()
+            .position(|b| b.is_ascii_whitespace())
+            .unwrap_or(line.len());
+        out[n] = &line[..end];
+        n += 1;
+        line = &line[end..];
+    }
+    n
+}
+
+fn copy_cstr_buf(dst: &mut [u8], src: &[u8]) -> *mut c_char {
+    let n = src.len().min(dst.len().saturating_sub(1));
+    dst[..n].copy_from_slice(&src[..n]);
+    dst[n] = 0;
+    dst.as_mut_ptr().cast()
+}
+
+fn parse_u32_ascii(s: &[u8]) -> Option<u32> {
+    if s.is_empty() || !s.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut v = 0u32;
+    for &b in s {
+        v = v.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(v)
+}
+
+fn parse_net_addr(s: &[u8]) -> Option<u32> {
+    let mut parts = [0u32; 4];
+    let mut cnt = 0usize;
+    for seg in s.split(|&b| b == b'.') {
+        if cnt >= 4 {
+            return None;
+        }
+        let val = parse_u32_ascii(seg)?;
+        if val > 255 {
+            return None;
+        }
+        parts[cnt] = val;
+        cnt += 1;
+    }
+    match cnt {
+        1 => Some(parts[0]),
+        2 => Some((parts[0] << 8) | parts[1]),
+        3 => Some((parts[0] << 16) | (parts[1] << 8) | parts[2]),
+        4 => Some((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]),
+        _ => None,
+    }
+}
+
+struct HostDbBuf {
+    name: [u8; 256],
+    aliases_buf: [[u8; 128]; 8],
+    aliases_ptrs: [*mut c_char; 9],
+    addr_bytes: [u8; 16],
+    addr_list: [*mut c_char; 2],
+    ent: hostent,
+}
+
+// SAFETY: accessed only under `HOST_CUR` lock or caller static `hostent` buffer.
+unsafe impl Sync for HostDbBuf {}
+
+static HOST_CUR: SpinLock<EtcCursor> = SpinLock::new(EtcCursor::new());
+static HOST_BUF: SyncCell<HostDbBuf> = SyncCell::new(HostDbBuf {
+    name: [0; 256],
+    aliases_buf: [[0; 128]; 8],
+    aliases_ptrs: [null_mut(); 9],
+    addr_bytes: [0; 16],
+    addr_list: [null_mut(); 2],
+    ent: hostent {
+        h_name: null_mut(),
+        h_aliases: null_mut(),
+        h_addrtype: 0,
+        h_length: 0,
+        h_addr_list: null_mut(),
+    },
+});
+
+/// Opens/rewinds host database (`/etc/hosts`) (`sethostent(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn sethostent(stayopen: c_int) {
+    HOST_CUR
+        .lock()
+        .open(c"/etc/hosts", 64 * 1024, stayopen != 0);
+}
+
+/// Closes host database (`/etc/hosts`) (`endhostent(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn endhostent() {
+    HOST_CUR.lock().close();
+}
+
+/// Reads next entry from `/etc/hosts` (`gethostent(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn gethostent() -> *mut hostent {
+    let mut cur = HOST_CUR.lock();
+    while let Some(line) = cur.next_line(c"/etc/hosts", 64 * 1024) {
+        let mut fields: [&[u8]; 16] = [&[]; 16];
+        let nf = split_fields(line, &mut fields);
+        if nf < 2 {
+            continue;
+        }
+        let (atype, alen, raw_addr): (c_int, c_int, [u8; 16]) =
+            if let Some(ip4) = parse_ipv4(fields[0]) {
+                let mut a = [0u8; 16];
+                a[..4].copy_from_slice(&ip4);
+                (AF_INET, 4, a)
+            } else if let Some(ip6) = parse_ipv6(fields[0]) {
+                (AF_INET6, 16, ip6)
+            } else {
+                continue;
+            };
+        // SAFETY: `HOST_BUF` is a static buffer per POSIX non-reentrant `gethostent` contract.
+        let hb = unsafe { &mut *HOST_BUF.as_ptr() };
+        hb.addr_bytes = raw_addr;
+        hb.addr_list[0] = hb.addr_bytes.as_mut_ptr().cast();
+        hb.addr_list[1] = null_mut();
+        hb.ent.h_name = copy_cstr_buf(&mut hb.name, fields[1]);
+        let acnt = (nf - 2).min(8);
+        for i in 0..acnt {
+            hb.aliases_ptrs[i] = copy_cstr_buf(&mut hb.aliases_buf[i], fields[2 + i]);
+        }
+        hb.aliases_ptrs[acnt] = null_mut();
+        hb.ent.h_aliases = hb.aliases_ptrs.as_mut_ptr();
+        hb.ent.h_addrtype = atype;
+        hb.ent.h_length = alen;
+        hb.ent.h_addr_list = hb.addr_list.as_mut_ptr();
+        return &raw mut hb.ent;
+    }
+    null_mut()
+}
+
+struct NetDbBuf {
+    name: [u8; 256],
+    aliases_buf: [[u8; 128]; 8],
+    aliases_ptrs: [*mut c_char; 9],
+    ent: netent,
+}
+
+// SAFETY: accessed only for POSIX non-reentrant static `netent` return buffer.
+unsafe impl Sync for NetDbBuf {}
+
+static NET_CUR: SpinLock<EtcCursor> = SpinLock::new(EtcCursor::new());
+static NET_BUF: SyncCell<NetDbBuf> = SyncCell::new(NetDbBuf {
+    name: [0; 256],
+    aliases_buf: [[0; 128]; 8],
+    aliases_ptrs: [null_mut(); 9],
+    ent: netent {
+        n_name: null_mut(),
+        n_aliases: null_mut(),
+        n_addrtype: 0,
+        n_net: 0,
+    },
+});
+
+/// Opens/rewinds network database (`/etc/networks`) (`setnetent(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn setnetent(stayopen: c_int) {
+    NET_CUR
+        .lock()
+        .open(c"/etc/networks", 64 * 1024, stayopen != 0);
+}
+
+/// Closes network database (`/etc/networks`) (`endnetent(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn endnetent() {
+    NET_CUR.lock().close();
+}
+
+/// Reads next entry from `/etc/networks` (`getnetent(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn getnetent() -> *mut netent {
+    let mut cur = NET_CUR.lock();
+    while let Some(line) = cur.next_line(c"/etc/networks", 64 * 1024) {
+        let mut fields: [&[u8]; 16] = [&[]; 16];
+        let nf = split_fields(line, &mut fields);
+        if nf < 2 {
+            continue;
+        }
+        let Some(net_num) = parse_net_addr(fields[1]) else {
+            continue;
+        };
+        // SAFETY: `NET_BUF` is static POSIX return buffer.
+        let nb = unsafe { &mut *NET_BUF.as_ptr() };
+        nb.ent.n_name = copy_cstr_buf(&mut nb.name, fields[0]);
+        let acnt = (nf - 2).min(8);
+        for i in 0..acnt {
+            nb.aliases_ptrs[i] = copy_cstr_buf(&mut nb.aliases_buf[i], fields[2 + i]);
+        }
+        nb.aliases_ptrs[acnt] = null_mut();
+        nb.ent.n_aliases = nb.aliases_ptrs.as_mut_ptr();
+        nb.ent.n_addrtype = AF_INET;
+        nb.ent.n_net = net_num;
+        return &raw mut nb.ent;
+    }
+    null_mut()
+}
+
+/// Finds network entry by address (`getnetbyaddr(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn getnetbyaddr(net: u32, type_: c_int) -> *mut netent {
+    let stay = NET_CUR.lock().stayopen;
+    setnetent(1);
+    let mut found = null_mut();
+    loop {
+        let ent = getnetent();
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `ent` points to static `NET_BUF.ent`.
+        let e = unsafe { &*ent };
+        if e.n_net == net && (type_ == 0 || e.n_addrtype == type_) {
+            found = ent;
+            break;
+        }
+    }
+    if !stay {
+        endnetent();
+    }
+    found
+}
+
+/// Finds network entry by name (`getnetbyname(3)`).
+///
+/// # Safety
+///
+/// `name` must point to a NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getnetbyname(name: *const c_char) -> *mut netent {
+    // SAFETY: `name` is null or NUL-terminated per caller contract.
+    let Some(target) = (unsafe { cstr(name) }) else {
+        return null_mut();
+    };
+    let stay = NET_CUR.lock().stayopen;
+    setnetent(1);
+    let mut found = null_mut();
+    loop {
+        let ent = getnetent();
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `ent` points to static `NET_BUF.ent`.
+        let e = unsafe { &*ent };
+        // SAFETY: `e.n_name` and aliases are NUL-terminated.
+        if unsafe { CStr::from_ptr(e.n_name) }.to_bytes() == target {
+            found = ent;
+            break;
+        }
+        let mut idx = 0isize;
+        let mut matched = false;
+        loop {
+            // SAFETY: `e.n_aliases` is NULL-terminated.
+            let al = unsafe { *e.n_aliases.offset(idx) };
+            if al.is_null() {
+                break;
+            }
+            // SAFETY: `al` is NUL-terminated.
+            if unsafe { CStr::from_ptr(al) }.to_bytes() == target {
+                matched = true;
+                break;
+            }
+            idx += 1;
+        }
+        if matched {
+            found = ent;
+            break;
+        }
+    }
+    if !stay {
+        endnetent();
+    }
+    found
+}
+
+struct ProtoDbBuf {
+    name: [u8; 64],
+    aliases_buf: [[u8; 64]; 8],
+    aliases_ptrs: [*mut c_char; 9],
+    ent: protoent,
+    builtin_idx: usize,
+}
+
+// SAFETY: static POSIX non-reentrant `protoent` return buffer.
+unsafe impl Sync for ProtoDbBuf {}
+
+static PROTO_CUR: SpinLock<EtcCursor> = SpinLock::new(EtcCursor::new());
+static PROTO_BUF: SyncCell<ProtoDbBuf> = SyncCell::new(ProtoDbBuf {
+    name: [0; 64],
+    aliases_buf: [[0; 64]; 8],
+    aliases_ptrs: [null_mut(); 9],
+    ent: protoent {
+        p_name: null_mut(),
+        p_aliases: null_mut(),
+        p_proto: 0,
+    },
+    builtin_idx: 0,
+});
+
+const BUILTIN_PROTOS: &[(&[u8], &[u8], c_int)] = &[
+    (b"ip", b"IP", 0),
+    (b"icmp", b"ICMP", 1),
+    (b"tcp", b"TCP", 6),
+    (b"udp", b"UDP", 17),
+    (b"ipv6", b"IPv6", 41),
+    (b"ipv6-icmp", b"IPv6-ICMP", 58),
+];
+
+/// Opens/rewinds protocol database (`/etc/protocols`) (`setprotoent(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn setprotoent(stayopen: c_int) {
+    PROTO_CUR
+        .lock()
+        .open(c"/etc/protocols", 64 * 1024, stayopen != 0);
+    // SAFETY: static `PROTO_BUF`.
+    unsafe { (*PROTO_BUF.as_ptr()).builtin_idx = 0 };
+}
+
+/// Closes protocol database (`/etc/protocols`) (`endprotoent(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn endprotoent() {
+    PROTO_CUR.lock().close();
+    // SAFETY: static `PROTO_BUF`.
+    unsafe { (*PROTO_BUF.as_ptr()).builtin_idx = 0 };
+}
+
+/// Reads next entry from `/etc/protocols` (or built-in fallback table) (`getprotoent(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn getprotoent() -> *mut protoent {
+    let mut cur = PROTO_CUR.lock();
+    while let Some(line) = cur.next_line(c"/etc/protocols", 64 * 1024) {
+        let mut fields: [&[u8]; 16] = [&[]; 16];
+        let nf = split_fields(line, &mut fields);
+        if nf < 2 {
+            continue;
+        }
+        let Some(num) = parse_u32_ascii(fields[1]) else {
+            continue;
+        };
+        // SAFETY: static `PROTO_BUF`.
+        let pb = unsafe { &mut *PROTO_BUF.as_ptr() };
+        pb.ent.p_name = copy_cstr_buf(&mut pb.name, fields[0]);
+        let acnt = (nf - 2).min(8);
+        for i in 0..acnt {
+            pb.aliases_ptrs[i] = copy_cstr_buf(&mut pb.aliases_buf[i], fields[2 + i]);
+        }
+        pb.aliases_ptrs[acnt] = null_mut();
+        pb.ent.p_aliases = pb.aliases_ptrs.as_mut_ptr();
+        pb.ent.p_proto = num as c_int;
+        return &raw mut pb.ent;
+    }
+    if cur.buf.is_null() {
+        // SAFETY: static `PROTO_BUF`.
+        let pb = unsafe { &mut *PROTO_BUF.as_ptr() };
+        if pb.builtin_idx < BUILTIN_PROTOS.len() {
+            let (name, alias, num) = BUILTIN_PROTOS[pb.builtin_idx];
+            pb.builtin_idx += 1;
+            pb.ent.p_name = copy_cstr_buf(&mut pb.name, name);
+            pb.aliases_ptrs[0] = copy_cstr_buf(&mut pb.aliases_buf[0], alias);
+            pb.aliases_ptrs[1] = null_mut();
+            pb.ent.p_aliases = pb.aliases_ptrs.as_mut_ptr();
+            pb.ent.p_proto = num;
+            return &raw mut pb.ent;
+        }
+    }
+    null_mut()
+}
+
+/// Finds protocol entry by name (`getprotobyname(3)`).
+///
+/// # Safety
+///
+/// `name` must point to a NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getprotobyname(name: *const c_char) -> *mut protoent {
+    // SAFETY: `name` is null or NUL-terminated per caller contract.
+    let Some(target) = (unsafe { cstr(name) }) else {
+        return null_mut();
+    };
+    let stay = PROTO_CUR.lock().stayopen;
+    setprotoent(1);
+    let mut found = null_mut();
+    loop {
+        let ent = getprotoent();
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `ent` points to static `PROTO_BUF.ent`.
+        let e = unsafe { &*ent };
+        // SAFETY: NUL-terminated string.
+        if unsafe { CStr::from_ptr(e.p_name) }
+            .to_bytes()
+            .eq_ignore_ascii_case(target)
+        {
+            found = ent;
+            break;
+        }
+        let mut idx = 0isize;
+        let mut matched = false;
+        loop {
+            // SAFETY: `e.p_aliases` is NULL-terminated.
+            let al = unsafe { *e.p_aliases.offset(idx) };
+            if al.is_null() {
+                break;
+            }
+            // SAFETY: NUL-terminated alias.
+            if unsafe { CStr::from_ptr(al) }
+                .to_bytes()
+                .eq_ignore_ascii_case(target)
+            {
+                matched = true;
+                break;
+            }
+            idx += 1;
+        }
+        if matched {
+            found = ent;
+            break;
+        }
+    }
+    if !stay {
+        endprotoent();
+    }
+    found
+}
+
+/// Finds protocol entry by protocol number (`getprotobynumber(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn getprotobynumber(proto: c_int) -> *mut protoent {
+    let stay = PROTO_CUR.lock().stayopen;
+    setprotoent(1);
+    let mut found = null_mut();
+    loop {
+        let ent = getprotoent();
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `ent` points to static `PROTO_BUF.ent`.
+        if unsafe { (*ent).p_proto } == proto {
+            found = ent;
+            break;
+        }
+    }
+    if !stay {
+        endprotoent();
+    }
+    found
+}
+
+struct ServDbBuf {
+    name: [u8; 64],
+    proto: [u8; 32],
+    aliases_buf: [[u8; 64]; 8],
+    aliases_ptrs: [*mut c_char; 9],
+    ent: servent,
+}
+
+// SAFETY: static POSIX non-reentrant `servent` return buffer.
+unsafe impl Sync for ServDbBuf {}
+
+static SERV_CUR: SpinLock<EtcCursor> = SpinLock::new(EtcCursor::new());
+static SERV_BUF: SyncCell<ServDbBuf> = SyncCell::new(ServDbBuf {
+    name: [0; 64],
+    proto: [0; 32],
+    aliases_buf: [[0; 64]; 8],
+    aliases_ptrs: [null_mut(); 9],
+    ent: servent {
+        s_name: null_mut(),
+        s_aliases: null_mut(),
+        s_port: 0,
+        s_proto: null_mut(),
+    },
+});
+
+/// Opens/rewinds service database (`/etc/services`) (`setservent(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn setservent(stayopen: c_int) {
+    SERV_CUR
+        .lock()
+        .open(c"/etc/services", 512 * 1024, stayopen != 0);
+}
+
+/// Closes service database (`/etc/services`) (`endservent(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn endservent() {
+    SERV_CUR.lock().close();
+}
+
+/// Reads next entry from `/etc/services` (`getservent(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn getservent() -> *mut servent {
+    let mut cur = SERV_CUR.lock();
+    while let Some(line) = cur.next_line(c"/etc/services", 512 * 1024) {
+        let mut fields: [&[u8]; 16] = [&[]; 16];
+        let nf = split_fields(line, &mut fields);
+        if nf < 2 {
+            continue;
+        }
+        let Some(slash) = fields[1].iter().position(|&b| b == b'/') else {
+            continue;
+        };
+        let Some(port) = parse_u32_ascii(&fields[1][..slash]).filter(|&p| p <= 65535) else {
+            continue;
+        };
+        let proto = &fields[1][slash + 1..];
+        if proto.is_empty() {
+            continue;
+        }
+        // SAFETY: static `SERV_BUF`.
+        let sb = unsafe { &mut *SERV_BUF.as_ptr() };
+        sb.ent.s_name = copy_cstr_buf(&mut sb.name, fields[0]);
+        sb.ent.s_proto = copy_cstr_buf(&mut sb.proto, proto);
+        sb.ent.s_port = c_int::from(htons_u16(port as u16));
+        let acnt = (nf - 2).min(8);
+        for i in 0..acnt {
+            sb.aliases_ptrs[i] = copy_cstr_buf(&mut sb.aliases_buf[i], fields[2 + i]);
+        }
+        sb.aliases_ptrs[acnt] = null_mut();
+        sb.ent.s_aliases = sb.aliases_ptrs.as_mut_ptr();
+        return &raw mut sb.ent;
+    }
+    null_mut()
+}
+
+/// Finds service entry by name and optional protocol (`getservbyname(3)`).
+///
+/// # Safety
+///
+/// `name` must be NUL-terminated; `proto`, if non-null, must be NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getservbyname(name: *const c_char, proto: *const c_char) -> *mut servent {
+    // SAFETY: `name` and `proto` are null or NUL-terminated per caller contract.
+    let Some(target) = (unsafe { cstr(name) }) else {
+        return null_mut();
+    };
+    // SAFETY: `proto` is null or NUL-terminated.
+    let proto_bytes = unsafe { cstr(proto) };
+    let stay = SERV_CUR.lock().stayopen;
+    setservent(1);
+    let mut found = null_mut();
+    loop {
+        let ent = getservent();
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `ent` points to static `SERV_BUF.ent`.
+        let e = unsafe { &*ent };
+        if let Some(pb) = proto_bytes
+            // SAFETY: `e.s_proto` is NUL-terminated.
+            && unsafe { CStr::from_ptr(e.s_proto) }.to_bytes() != pb
+        {
+            continue;
+        }
+        // SAFETY: `e.s_name` is NUL-terminated.
+        if unsafe { CStr::from_ptr(e.s_name) }.to_bytes() == target {
+            found = ent;
+            break;
+        }
+        let mut idx = 0isize;
+        let mut matched = false;
+        loop {
+            // SAFETY: `e.s_aliases` is NULL-terminated.
+            let al = unsafe { *e.s_aliases.offset(idx) };
+            if al.is_null() {
+                break;
+            }
+            // SAFETY: `al` is NUL-terminated.
+            if unsafe { CStr::from_ptr(al) }.to_bytes() == target {
+                matched = true;
+                break;
+            }
+            idx += 1;
+        }
+        if matched {
+            found = ent;
+            break;
+        }
+    }
+    if !stay {
+        endservent();
+    }
+    found
+}
+
+/// Finds service entry by network-order port and optional protocol (`getservbyport(3)`).
+///
+/// # Safety
+///
+/// `proto`, if non-null, must be NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getservbyport(port: c_int, proto: *const c_char) -> *mut servent {
+    // SAFETY: `proto` is null or NUL-terminated per caller contract.
+    let proto_bytes = unsafe { cstr(proto) };
+    let stay = SERV_CUR.lock().stayopen;
+    setservent(1);
+    let mut found = null_mut();
+    loop {
+        let ent = getservent();
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `ent` points to static `SERV_BUF.ent`.
+        let e = unsafe { &*ent };
+        if e.s_port != port {
+            continue;
+        }
+        if let Some(pb) = proto_bytes
+            // SAFETY: `e.s_proto` is NUL-terminated.
+            && unsafe { CStr::from_ptr(e.s_proto) }.to_bytes() != pb
+        {
+            continue;
+        }
+        found = ent;
+        break;
+    }
+    if !stay {
+        endservent();
+    }
+    found
 }
 
 #[cfg(test)]
