@@ -57,7 +57,9 @@ struct rusage {
 };
 
 int getrlimit(int resource, struct rlimit *rlim);
+int getrlimit64(int resource, struct rlimit *rlim);
 int setrlimit(int resource, const struct rlimit *rlim);
+int setrlimit64(int resource, const struct rlimit *rlim);
 int prlimit(
     pid_t pid,
     int resource,

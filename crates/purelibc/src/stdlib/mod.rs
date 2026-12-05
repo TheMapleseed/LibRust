@@ -194,6 +194,48 @@ pub unsafe extern "C" fn __cxa_atexit(
     0
 }
 
+/// Runs destructors registered for `dso` (`__cxa_finalize`).
+///
+/// Static purelibc ignores `dso` filtering: process-exit handlers still run via
+/// [`exit`]. A null `dso` drains the `__cxa_atexit` table immediately (glibc
+/// semantics for `exit` / shared-object unload).
+///
+/// # Safety
+///
+/// Registered callbacks must remain valid for the duration of this call.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __cxa_finalize(dso: *mut c_void) {
+    if !dso.is_null() {
+        // Static image: per-DSO filtering is a no-op until a dynamic loader exists.
+        return;
+    }
+    loop {
+        let entry = {
+            let mut table = ATEXIT.lock();
+            if table.len == 0 {
+                None
+            } else {
+                table.len -= 1;
+                Some(table.entries[table.len])
+            }
+        };
+        let Some(handler) = entry else {
+            break;
+        };
+        if handler.has_arg {
+            // SAFETY: registered via `__cxa_atexit` with matching `arg`.
+            let f: unsafe extern "C" fn(*mut c_void) =
+                unsafe { core::mem::transmute(handler.func) };
+            // SAFETY: callback contract guaranteed by registrant.
+            unsafe { f(handler.arg) };
+        } else {
+            // SAFETY: registered via `atexit` with `extern "C" fn()`.
+            let f: extern "C" fn() = unsafe { core::mem::transmute(handler.func) };
+            f();
+        }
+    }
+}
+
 /// Runs `atexit` handlers in LIFO order, `.fini_array`, flushes stdio, and terminates.
 ///
 /// # Safety
@@ -637,6 +679,17 @@ pub unsafe extern "C" fn mkstemp(template: *mut c_char) -> c_int {
     unsafe { mkostemps(template, 0, 0) }
 }
 
+/// 64-bit alias (`mkstemp64`).
+///
+/// # Safety
+///
+/// See [`mkstemp`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mkstemp64(template: *mut c_char) -> c_int {
+    // SAFETY: forwarded to `mkstemp`.
+    unsafe { mkstemp(template) }
+}
+
 /// Creates a unique temporary file from `template` with open `flags` (`mkostemp(3)`).
 ///
 /// # Safety
@@ -646,6 +699,17 @@ pub unsafe extern "C" fn mkstemp(template: *mut c_char) -> c_int {
 pub unsafe extern "C" fn mkostemp(template: *mut c_char, flags: c_int) -> c_int {
     // SAFETY: forwarded to `mkostemps` with `suffixlen = 0`.
     unsafe { mkostemps(template, 0, flags) }
+}
+
+/// 64-bit alias (`mkostemp64`).
+///
+/// # Safety
+///
+/// See [`mkostemp`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mkostemp64(template: *mut c_char, flags: c_int) -> c_int {
+    // SAFETY: forwarded to `mkostemp`.
+    unsafe { mkostemp(template, flags) }
 }
 
 /// Creates a unique temporary file from `template` preserving a `suffixlen`-byte suffix (`mkstemps(3)`).

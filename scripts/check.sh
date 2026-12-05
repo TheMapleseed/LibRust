@@ -96,6 +96,9 @@ if strings "$ARCHIVE" | grep -E 'GLIBC_[0-9]|libc\.so\.[0-9]|ld-linux|ld-musl|__
 fi
 echo "ok: $ARCHIVE built and free of glibc/musl references"
 
+step "glibc drop-in ABI audit"
+sh "$ROOT/scripts/glibc-abi-audit.sh" "$ARCHIVE"
+
 C_TMP=""
 CARGO_TMP=""
 cleanup_tmp() {

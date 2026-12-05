@@ -10,7 +10,7 @@ pub use purelibc_core::io_events::{
 };
 
 use crate::errno::{EINVAL, set_errno};
-use crate::types::sigset_t;
+use crate::types::{sigset_t, timespec};
 
 /// Opens a new epoll instance with `flags` (`EPOLL_CLOEXEC`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
@@ -98,6 +98,35 @@ pub unsafe extern "C" fn epoll_wait(
 ) -> c_int {
     // SAFETY: `events` matches `epoll_pwait`.
     unsafe { epoll_pwait(epfd, events, maxevents, timeout, core::ptr::null()) }
+}
+
+/// Waits for events with nanosecond timeout (`epoll_pwait2(2)`).
+///
+/// # Safety
+///
+/// `events` must point to `maxevents` writable `epoll_event` entries; `timeout` and
+/// `sigmask` must be null or readable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn epoll_pwait2(
+    epfd: c_int,
+    events: *mut epoll_event,
+    maxevents: c_int,
+    timeout: *const timespec,
+    sigmask: *const sigset_t,
+) -> c_int {
+    // SAFETY: matches Linux `epoll_pwait2(2)` ABI (`sigsetsize = 8`).
+    let raw = unsafe {
+        syscall6(
+            nr::EPOLL_PWAIT2,
+            epfd as usize,
+            events as usize,
+            maxevents as usize,
+            timeout as usize,
+            sigmask as usize,
+            core::mem::size_of::<u64>(),
+        )
+    };
+    crate::ret_c_int(raw)
 }
 
 #[cfg(test)]

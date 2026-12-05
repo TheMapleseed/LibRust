@@ -387,8 +387,12 @@ pub mod nr {
     pub const PWRITEV: usize = 296;
     /// `prlimit64(2)`.
     pub const PRLIMIT64: usize = 302;
+    /// `recvmmsg(2)`.
+    pub const RECVMMSG: usize = 299;
     /// `syncfs(2)`.
     pub const SYNCFS: usize = 306;
+    /// `sendmmsg(2)`.
+    pub const SENDMMSG: usize = 307;
     /// `getcpu(2)`.
     pub const GETCPU: usize = 309;
     /// `renameat2(2)`.
@@ -405,6 +409,8 @@ pub mod nr {
     pub const COPY_FILE_RANGE: usize = 326;
     /// `statx(2)`.
     pub const STATX: usize = 332;
+    /// `epoll_pwait2(2)`.
+    pub const EPOLL_PWAIT2: usize = 441;
     /// `poll(2)`.
     pub const POLL: usize = 7;
 }

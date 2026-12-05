@@ -357,6 +357,8 @@ pub mod nr {
     pub const MUNLOCKALL: usize = 231;
     /// `madvise(2)`.
     pub const MADVISE: usize = 233;
+    /// `recvmmsg(2)`.
+    pub const RECVMMSG: usize = 243;
     /// `accept4(2)`.
     pub const ACCEPT4: usize = 242;
     /// `wait4(2)`.
@@ -365,6 +367,8 @@ pub mod nr {
     pub const PRLIMIT64: usize = 261;
     /// `syncfs(2)`.
     pub const SYNCFS: usize = 267;
+    /// `sendmmsg(2)`.
+    pub const SENDMMSG: usize = 269;
     /// `renameat2(2)`.
     pub const RENAMEAT2: usize = 276;
     /// `getrandom(2)`.
@@ -379,6 +383,8 @@ pub mod nr {
     pub const COPY_FILE_RANGE: usize = 285;
     /// `statx(2)`.
     pub const STATX: usize = 291;
+    /// `epoll_pwait2(2)`.
+    pub const EPOLL_PWAIT2: usize = 441;
 }
 
 /// Issues a system call with up to six arguments and returns the raw result.

@@ -12,6 +12,7 @@ extern "C" {
 #define GRND_RANDOM 0x0002U
 
 ssize_t getrandom(void *buf, size_t buflen, unsigned int flags);
+int getentropy(void *buffer, size_t length);
 
 #ifdef __cplusplus
 }

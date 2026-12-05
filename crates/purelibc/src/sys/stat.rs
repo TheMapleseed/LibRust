@@ -2,14 +2,111 @@
 
 #![allow(non_camel_case_types)]
 
-use core::ffi::{c_char, c_int};
+use core::ffi::{c_char, c_int, c_uint};
 
-use pure_syscall::{nr, syscall1, syscall2, syscall3, syscall4};
+use pure_syscall::{nr, syscall1, syscall2, syscall3, syscall4, syscall5};
 pub use purelibc_core::types::{stat, utimbuf};
 
 use crate::errno::EFAULT;
 use crate::fcntl::{AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use crate::types::{dev_t, mode_t, timespec};
+
+/// Timestamp used by [`statx`] (`struct statx_timestamp`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct statx_timestamp {
+    /// Seconds.
+    pub tv_sec: i64,
+    /// Nanoseconds.
+    pub tv_nsec: u32,
+    /// Reserved.
+    pub __reserved: i32,
+}
+
+/// Extended file status (`struct statx`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct statx {
+    /// Mask of results filled by the kernel.
+    pub stx_mask: u32,
+    /// Preferred I/O block size.
+    pub stx_blksize: u32,
+    /// Extra file attribute flags.
+    pub stx_attributes: u64,
+    /// Number of hard links.
+    pub stx_nlink: u32,
+    /// Owner user ID.
+    pub stx_uid: u32,
+    /// Owner group ID.
+    pub stx_gid: u32,
+    /// File type and mode.
+    pub stx_mode: u16,
+    /// Padding.
+    pub __spare0: [u16; 1],
+    /// Inode number.
+    pub stx_ino: u64,
+    /// Total size in bytes.
+    pub stx_size: u64,
+    /// Number of 512-byte blocks allocated.
+    pub stx_blocks: u64,
+    /// Mask of supported `stx_attributes` bits.
+    pub stx_attributes_mask: u64,
+    /// Last access time.
+    pub stx_atime: statx_timestamp,
+    /// Creation / birth time.
+    pub stx_btime: statx_timestamp,
+    /// Last status change time.
+    pub stx_ctime: statx_timestamp,
+    /// Last modification time.
+    pub stx_mtime: statx_timestamp,
+    /// Device ID (major) of special file.
+    pub stx_rdev_major: u32,
+    /// Device ID (minor) of special file.
+    pub stx_rdev_minor: u32,
+    /// ID of device containing file (major).
+    pub stx_dev_major: u32,
+    /// ID of device containing file (minor).
+    pub stx_dev_minor: u32,
+    /// Mount ID.
+    pub stx_mnt_id: u64,
+    /// Memory alignment for direct I/O.
+    pub stx_dio_mem_align: u32,
+    /// Offset alignment for direct I/O.
+    pub stx_dio_offset_align: u32,
+    /// Spare space for future expansion.
+    pub __spare3: [u64; 12],
+}
+
+/// Request basic `statx` fields (`STATX_BASIC_STATS`).
+pub const STATX_TYPE: c_uint = 0x0000_0001;
+/// Request inode number.
+pub const STATX_MODE: c_uint = 0x0000_0002;
+/// Request hard-link count.
+pub const STATX_NLINK: c_uint = 0x0000_0004;
+/// Request owner UID.
+pub const STATX_UID: c_uint = 0x0000_0008;
+/// Request owner GID.
+pub const STATX_GID: c_uint = 0x0000_0010;
+/// Request access time.
+pub const STATX_ATIME: c_uint = 0x0000_0020;
+/// Request modification time.
+pub const STATX_MTIME: c_uint = 0x0000_0040;
+/// Request status-change time.
+pub const STATX_CTIME: c_uint = 0x0000_0080;
+/// Request inode number.
+pub const STATX_INO: c_uint = 0x0000_0100;
+/// Request size.
+pub const STATX_SIZE: c_uint = 0x0000_0200;
+/// Request allocated blocks.
+pub const STATX_BLOCKS: c_uint = 0x0000_0400;
+/// Basic `stat(2)`-compatible fields.
+pub const STATX_BASIC_STATS: c_uint = 0x0000_07ff;
+/// Request birth time.
+pub const STATX_BTIME: c_uint = 0x0000_0800;
+/// Request mount ID.
+pub const STATX_MNT_ID: c_uint = 0x0000_1000;
+/// Request all currently supported fields.
+pub const STATX_ALL: c_uint = 0x0000_0fff;
 
 /// File type bitmask (`S_IFMT`).
 pub const S_IFMT: mode_t = 0o170000;
@@ -148,6 +245,38 @@ pub unsafe extern "C" fn lstat(pathname: *const c_char, buf: *mut stat) -> c_int
 pub unsafe extern "C" fn lstat64(pathname: *const c_char, buf: *mut stat) -> c_int {
     // SAFETY: forwarded to `lstat`.
     unsafe { lstat(pathname, buf) }
+}
+
+/// Extended file status query (`statx(2)`).
+///
+/// # Safety
+///
+/// `pathname` must be a readable NUL-terminated C string (unless `AT_EMPTY_PATH` is set);
+/// `statxbuf` must be writable for one [`statx`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn statx(
+    dirfd: c_int,
+    pathname: *const c_char,
+    flags: c_int,
+    mask: c_uint,
+    statxbuf: *mut statx,
+) -> c_int {
+    if pathname.is_null() || statxbuf.is_null() {
+        crate::errno::set_errno(EFAULT);
+        return -1;
+    }
+    // SAFETY: kernel validates pathname/flags and fills `statxbuf`.
+    let raw = unsafe {
+        syscall5(
+            nr::STATX,
+            dirfd as usize,
+            pathname as usize,
+            flags as usize,
+            mask as usize,
+            statxbuf as usize,
+        )
+    };
+    crate::ret_c_int(raw)
 }
 
 /// Creates a directory relative to `dirfd`.

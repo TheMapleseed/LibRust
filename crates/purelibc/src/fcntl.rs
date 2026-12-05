@@ -137,6 +137,17 @@ pub unsafe extern "C" fn creat(pathname: *const c_char, mode: mode_t) -> c_int {
     unsafe { openat_raw(AT_FDCWD, pathname, O_WRONLY | O_CREAT | O_TRUNC, mode) }
 }
 
+/// 64-bit alias (`creat64`).
+///
+/// # Safety
+///
+/// See [`creat`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn creat64(pathname: *const c_char, mode: mode_t) -> c_int {
+    // SAFETY: forwarded to `creat`.
+    unsafe { creat(pathname, mode) }
+}
+
 /// Manipulates file descriptor `fd` (`fcntl(2)`).
 ///
 /// # Safety
@@ -145,6 +156,17 @@ pub unsafe extern "C" fn creat(pathname: *const c_char, mode: mode_t) -> c_int {
 /// be supplied and valid for that command.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, ap: ...) -> c_int {
+    // SAFETY: forwarded to helper taking `VaList`.
+    unsafe { vfcntl(fd, cmd, ap) }
+}
+
+/// 64-bit alias (`fcntl64`).
+///
+/// # Safety
+///
+/// See [`fcntl`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fcntl64(fd: c_int, cmd: c_int, ap: ...) -> c_int {
     // SAFETY: forwarded to helper taking `VaList`.
     unsafe { vfcntl(fd, cmd, ap) }
 }

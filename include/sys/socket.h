@@ -112,6 +112,11 @@ struct msghdr {
     int msg_flags;
 };
 
+struct mmsghdr {
+    struct msghdr msg_hdr;
+    unsigned int msg_len;
+};
+
 struct cmsghdr {
     socklen_t cmsg_len;
     int __pad1;
@@ -172,6 +177,7 @@ ssize_t sendto(
     socklen_t addrlen
 );
 ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags);
+int sendmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int flags);
 ssize_t recv(int sockfd, void *buf, size_t len, int flags);
 ssize_t recvfrom(
     int sockfd,
@@ -182,6 +188,13 @@ ssize_t recvfrom(
     socklen_t *addrlen
 );
 ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags);
+int recvmmsg(
+    int sockfd,
+    struct mmsghdr *msgvec,
+    unsigned int vlen,
+    int flags,
+    struct timespec *timeout
+);
 int shutdown(int sockfd, int how);
 int sockatmark(int sockfd);
 int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen);

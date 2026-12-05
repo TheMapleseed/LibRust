@@ -90,6 +90,17 @@ pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut rlimit) -> c_int 
     unsafe { prlimit(0, resource, core::ptr::null(), rlim) }
 }
 
+/// 64-bit alias (`getrlimit64`).
+///
+/// # Safety
+///
+/// See [`getrlimit`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getrlimit64(resource: c_int, rlim: *mut rlimit) -> c_int {
+    // SAFETY: forwarded to `getrlimit`.
+    unsafe { getrlimit(resource, rlim) }
+}
+
 /// Sets resource limit `resource` from `rlim`.
 ///
 /// # Safety
@@ -103,6 +114,17 @@ pub unsafe extern "C" fn setrlimit(resource: c_int, rlim: *const rlimit) -> c_in
     }
     // SAFETY: `rlim` is non-null and readable per caller's contract.
     unsafe { prlimit(0, resource, rlim, core::ptr::null_mut()) }
+}
+
+/// 64-bit alias (`setrlimit64`).
+///
+/// # Safety
+///
+/// See [`setrlimit`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn setrlimit64(resource: c_int, rlim: *const rlimit) -> c_int {
+    // SAFETY: forwarded to `setrlimit`.
+    unsafe { setrlimit(resource, rlim) }
 }
 
 /// Retrieves resource usage statistics into `usage`.

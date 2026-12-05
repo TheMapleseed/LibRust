@@ -402,6 +402,26 @@ pub struct KernelMsghdr {
     pub msg_flags: c_int,
 }
 
+/// Batched message header for `sendmmsg`/`recvmmsg` (`struct mmsghdr`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct mmsghdr {
+    /// Nested `sendmsg`/`recvmsg` header.
+    pub msg_hdr: msghdr,
+    /// Bytes transferred for this entry.
+    pub msg_len: c_uint,
+}
+
+/// Linux kernel ABI batched message header for `sendmmsg`/`recvmmsg` syscalls.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KernelMmsghdr {
+    /// Nested kernel message header.
+    pub msg_hdr: KernelMsghdr,
+    /// Bytes transferred for this entry.
+    pub msg_len: c_uint,
+}
+
 /// Ancillary data header (`struct cmsghdr`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

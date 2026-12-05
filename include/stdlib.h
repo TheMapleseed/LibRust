@@ -41,6 +41,7 @@ void *memalign(size_t alignment, size_t size);
 
 int atexit(void (*function)(void));
 int __cxa_atexit(void (*func)(void *), void *arg, void *dso_handle);
+void __cxa_finalize(void *dso);
 #if defined(__GNUC__) || defined(__clang__)
 void exit(int status) __attribute__((__noreturn__));
 void _Exit(int status) __attribute__((__noreturn__));
@@ -120,7 +121,9 @@ void *bsearch(
 
 char *mktemp(char *template_str);
 int mkstemp(char *template_str);
+int mkstemp64(char *template_str);
 int mkostemp(char *template_str, int flags);
+int mkostemp64(char *template_str, int flags);
 int mkstemps(char *template_str, int suffixlen);
 int mkostemps(char *template_str, int suffixlen, int flags);
 char *mkdtemp(char *template_str);

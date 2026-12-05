@@ -3,11 +3,11 @@
 pub mod printf;
 pub mod scanf;
 
-use core::ffi::{CStr, c_char, c_int, c_long, c_void};
+use core::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
-use pure_syscall::{nr, syscall4};
+use pure_syscall::{nr, syscall4, syscall5};
 use purelibc_core::fcntl::{F_APPEND, F_READ, F_WRITE, parse_fopen_mode};
 
 use crate::errno::{EBADF, EINVAL, EISDIR, ENOMEM, EOVERFLOW, get_errno, set_errno};
@@ -776,6 +776,21 @@ pub unsafe extern "C" fn freopen(
     stream
 }
 
+/// 64-bit alias (`freopen64`).
+///
+/// # Safety
+///
+/// See [`freopen`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn freopen64(
+    pathname: *const c_char,
+    mode: *const c_char,
+    stream: *mut FILE,
+) -> *mut FILE {
+    // SAFETY: forwarded to `freopen`.
+    unsafe { freopen(pathname, mode, stream) }
+}
+
 /// Flushes buffered output on `stream` (or all streams if `stream == NULL`).
 ///
 /// # Safety
@@ -793,6 +808,21 @@ pub unsafe extern "C" fn fflush(stream: *mut FILE) -> c_int {
         (*stream).unlock();
         rc
     }
+}
+
+/// Unlocked `fflush` (`fflush_unlocked(3)`).
+///
+/// # Safety
+///
+/// Caller must hold the stream lock (when `stream` is non-null) or otherwise exclude
+/// concurrent use. A null `stream` flushes all streams.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fflush_unlocked(stream: *mut FILE) -> c_int {
+    if stream.is_null() {
+        return flush_all_streams();
+    }
+    // SAFETY: caller guarantees exclusive access to `stream`.
+    unsafe { flush_unlocked(&mut *stream) }
 }
 
 /// Flushes and closes `stream` (`fclose(3)`).
@@ -908,13 +938,7 @@ pub unsafe extern "C" fn setlinebuf(stream: *mut FILE) {
     }
 }
 
-/// Reads `nmemb` elements of `size` bytes from `stream` into `ptr`.
-///
-/// # Safety
-///
-/// `ptr` must be writable for `size * nmemb` bytes; `stream` must be an open `FILE`.
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn fread(
+unsafe fn fread_unlocked_inner(
     ptr: *mut c_void,
     size: size_t,
     nmemb: size_t,
@@ -928,9 +952,8 @@ pub unsafe extern "C" fn fread(
         return 0;
     };
     let dst = ptr.cast::<u8>();
-    // SAFETY: `stream` is valid per caller's contract.
+    // SAFETY: caller holds exclusive access; `stream`/`ptr` are valid.
     unsafe {
-        (*stream).lock();
         let f = &mut *stream;
         f.ensure_byte_orient();
         let mut got = 0usize;
@@ -949,8 +972,76 @@ pub unsafe extern "C" fn fread(
             *dst.add(got) = ch as u8;
             got += 1;
         }
-        f.unlock();
         got / size
+    }
+}
+
+/// Reads `nmemb` elements of `size` bytes from `stream` into `ptr`.
+///
+/// # Safety
+///
+/// `ptr` must be writable for `size * nmemb` bytes; `stream` must be an open `FILE`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fread(
+    ptr: *mut c_void,
+    size: size_t,
+    nmemb: size_t,
+    stream: *mut FILE,
+) -> size_t {
+    if stream.is_null() {
+        return 0;
+    }
+    // SAFETY: `stream` is valid per caller's contract.
+    unsafe {
+        (*stream).lock();
+        let n = fread_unlocked_inner(ptr, size, nmemb, stream);
+        (*stream).unlock();
+        n
+    }
+}
+
+/// Unlocked `fread` (`fread_unlocked(3)`).
+///
+/// # Safety
+///
+/// Caller must hold the stream lock; see [`fread`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fread_unlocked(
+    ptr: *mut c_void,
+    size: size_t,
+    nmemb: size_t,
+    stream: *mut FILE,
+) -> size_t {
+    // SAFETY: caller guarantees exclusive access.
+    unsafe { fread_unlocked_inner(ptr, size, nmemb, stream) }
+}
+
+unsafe fn fwrite_unlocked_inner(
+    ptr: *const c_void,
+    size: size_t,
+    nmemb: size_t,
+    stream: *mut FILE,
+) -> size_t {
+    if size == 0 || nmemb == 0 || ptr.is_null() || stream.is_null() {
+        return 0;
+    }
+    let Some(total) = size.checked_mul(nmemb) else {
+        set_errno(EOVERFLOW);
+        return 0;
+    };
+    let src = ptr.cast::<u8>();
+    // SAFETY: caller holds exclusive access; `stream`/`ptr` are valid.
+    unsafe {
+        let f = &mut *stream;
+        f.ensure_byte_orient();
+        let mut put = 0usize;
+        while put < total {
+            if fputc_unlocked_inner(f, c_int::from(*src.add(put))) == EOF {
+                break;
+            }
+            put += 1;
+        }
+        put / size
     }
 }
 
@@ -966,29 +1057,32 @@ pub unsafe extern "C" fn fwrite(
     nmemb: size_t,
     stream: *mut FILE,
 ) -> size_t {
-    if size == 0 || nmemb == 0 || ptr.is_null() || stream.is_null() {
+    if stream.is_null() {
         return 0;
     }
-    let Some(total) = size.checked_mul(nmemb) else {
-        set_errno(EOVERFLOW);
-        return 0;
-    };
-    let src = ptr.cast::<u8>();
     // SAFETY: `stream` is valid per caller's contract.
     unsafe {
         (*stream).lock();
-        let f = &mut *stream;
-        f.ensure_byte_orient();
-        let mut put = 0usize;
-        while put < total {
-            if fputc_unlocked_inner(f, c_int::from(*src.add(put))) == EOF {
-                break;
-            }
-            put += 1;
-        }
-        f.unlock();
-        put / size
+        let n = fwrite_unlocked_inner(ptr, size, nmemb, stream);
+        (*stream).unlock();
+        n
     }
+}
+
+/// Unlocked `fwrite` (`fwrite_unlocked(3)`).
+///
+/// # Safety
+///
+/// Caller must hold the stream lock; see [`fwrite`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fwrite_unlocked(
+    ptr: *const c_void,
+    size: size_t,
+    nmemb: size_t,
+    stream: *mut FILE,
+) -> size_t {
+    // SAFETY: caller guarantees exclusive access.
+    unsafe { fwrite_unlocked_inner(ptr, size, nmemb, stream) }
 }
 
 /// Reads the next byte from `stream` (`fgetc` / `getc`).
@@ -1023,13 +1117,13 @@ pub unsafe extern "C" fn getc(stream: *mut FILE) -> c_int {
     unsafe { fgetc(stream) }
 }
 
-/// Reads the next byte from `stream` without locking (`getc_unlocked`).
+/// Reads the next byte from `stream` without locking (`fgetc_unlocked(3)`).
 ///
 /// # Safety
 ///
 /// `stream` must point to an open `FILE` and caller must synchronize concurrent access.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn getc_unlocked(stream: *mut FILE) -> c_int {
+pub unsafe extern "C" fn fgetc_unlocked(stream: *mut FILE) -> c_int {
     if stream.is_null() {
         return EOF;
     }
@@ -1039,6 +1133,17 @@ pub unsafe extern "C" fn getc_unlocked(stream: *mut FILE) -> c_int {
         f.ensure_byte_orient();
         fgetc_unlocked_inner(f)
     }
+}
+
+/// Alias of [`fgetc_unlocked`] (`getc_unlocked(3)`).
+///
+/// # Safety
+///
+/// See [`fgetc_unlocked`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getc_unlocked(stream: *mut FILE) -> c_int {
+    // SAFETY: forwarded to `fgetc_unlocked`.
+    unsafe { fgetc_unlocked(stream) }
 }
 
 /// Reads one character from `stdin`.
@@ -1091,13 +1196,13 @@ pub unsafe extern "C" fn putc(c: c_int, stream: *mut FILE) -> c_int {
     unsafe { fputc(c, stream) }
 }
 
-/// Writes byte `c` to `stream` without locking (`putc_unlocked`).
+/// Writes byte `c` to `stream` without locking (`fputc_unlocked(3)`).
 ///
 /// # Safety
 ///
 /// `stream` must point to an open `FILE` and caller must synchronize concurrent access.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn putc_unlocked(c: c_int, stream: *mut FILE) -> c_int {
+pub unsafe extern "C" fn fputc_unlocked(c: c_int, stream: *mut FILE) -> c_int {
     if stream.is_null() {
         return EOF;
     }
@@ -1107,6 +1212,17 @@ pub unsafe extern "C" fn putc_unlocked(c: c_int, stream: *mut FILE) -> c_int {
         f.ensure_byte_orient();
         fputc_unlocked_inner(f, c)
     }
+}
+
+/// Alias of [`fputc_unlocked`] (`putc_unlocked(3)`).
+///
+/// # Safety
+///
+/// See [`fputc_unlocked`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn putc_unlocked(c: c_int, stream: *mut FILE) -> c_int {
+    // SAFETY: forwarded to `fputc_unlocked`.
+    unsafe { fputc_unlocked(c, stream) }
 }
 
 /// Writes byte `c` to `stdout`.
@@ -1159,20 +1275,13 @@ pub unsafe extern "C" fn ungetc(c: c_int, stream: *mut FILE) -> c_int {
     }
 }
 
-/// Reads at most `size - 1` characters from `stream` into `s` until `'\n'` or EOF.
-///
-/// # Safety
-///
-/// `s` must be writable for `size` bytes; `stream` must point to an open `FILE`.
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn fgets(s: *mut c_char, size: c_int, stream: *mut FILE) -> *mut c_char {
+unsafe fn fgets_unlocked_inner(s: *mut c_char, size: c_int, stream: *mut FILE) -> *mut c_char {
     if s.is_null() || size <= 0 || stream.is_null() {
         return null_mut();
     }
     let max_chars = (size - 1) as usize;
-    // SAFETY: `stream` and `s` are valid per caller's contract.
+    // SAFETY: caller holds exclusive access; `stream`/`s` are valid.
     unsafe {
-        (*stream).lock();
         let f = &mut *stream;
         f.ensure_byte_orient();
         let mut i = 0usize;
@@ -1187,15 +1296,47 @@ pub unsafe extern "C" fn fgets(s: *mut c_char, size: c_int, stream: *mut FILE) -
                 break;
             }
         }
-        let res = if i == 0 {
+        if i == 0 {
             null_mut()
         } else {
             *s.add(i) = 0;
             s
-        };
-        f.unlock();
+        }
+    }
+}
+
+/// Reads at most `size - 1` characters from `stream` into `s` until `'\n'` or EOF.
+///
+/// # Safety
+///
+/// `s` must be writable for `size` bytes; `stream` must point to an open `FILE`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fgets(s: *mut c_char, size: c_int, stream: *mut FILE) -> *mut c_char {
+    if stream.is_null() {
+        return null_mut();
+    }
+    // SAFETY: `stream` and `s` are valid per caller's contract.
+    unsafe {
+        (*stream).lock();
+        let res = fgets_unlocked_inner(s, size, stream);
+        (*stream).unlock();
         res
     }
+}
+
+/// Unlocked `fgets` (`fgets_unlocked(3)`).
+///
+/// # Safety
+///
+/// Caller must hold the stream lock; see [`fgets`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fgets_unlocked(
+    s: *mut c_char,
+    size: c_int,
+    stream: *mut FILE,
+) -> *mut c_char {
+    // SAFETY: caller guarantees exclusive access.
+    unsafe { fgets_unlocked_inner(s, size, stream) }
 }
 
 /// Legacy POSIX `gets(3)`: reads line from `stdin` (without trailing newline) into `s`.
@@ -1251,6 +1392,23 @@ pub unsafe extern "C" fn fputs(s: *const c_char, stream: *mut FILE) -> c_int {
     let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
     // SAFETY: `bytes` is readable and `stream` is open.
     let wrote = unsafe { fwrite(bytes.as_ptr().cast(), 1, bytes.len(), stream) };
+    if wrote < bytes.len() { EOF } else { 0 }
+}
+
+/// Unlocked `fputs` (`fputs_unlocked(3)`).
+///
+/// # Safety
+///
+/// Caller must hold the stream lock; see [`fputs`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fputs_unlocked(s: *const c_char, stream: *mut FILE) -> c_int {
+    if s.is_null() || stream.is_null() {
+        return EOF;
+    }
+    // SAFETY: `s` is NUL-terminated; caller holds the stream lock.
+    let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
+    // SAFETY: exclusive stream access; `bytes` is readable.
+    let wrote = unsafe { fwrite_unlocked_inner(bytes.as_ptr().cast(), 1, bytes.len(), stream) };
     if wrote < bytes.len() { EOF } else { 0 }
 }
 
@@ -1479,6 +1637,17 @@ pub unsafe extern "C" fn fgetpos(stream: *mut FILE, pos: *mut off_t) -> c_int {
     0
 }
 
+/// 64-bit alias (`fgetpos64`).
+///
+/// # Safety
+///
+/// See [`fgetpos`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fgetpos64(stream: *mut FILE, pos: *mut off_t) -> c_int {
+    // SAFETY: forwarded to `fgetpos`.
+    unsafe { fgetpos(stream, pos) }
+}
+
 /// Sets the file position from `pos` (`fsetpos(3)`).
 ///
 /// # Safety
@@ -1492,6 +1661,17 @@ pub unsafe extern "C" fn fsetpos(stream: *mut FILE, pos: *const off_t) -> c_int 
     }
     // SAFETY: `pos` is non-null and readable; `stream` is open.
     unsafe { fseeko(stream, *pos, SEEK_SET) }
+}
+
+/// 64-bit alias (`fsetpos64`).
+///
+/// # Safety
+///
+/// See [`fsetpos`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fsetpos64(stream: *mut FILE, pos: *const off_t) -> c_int {
+    // SAFETY: forwarded to `fsetpos`.
+    unsafe { fsetpos(stream, pos) }
 }
 
 /// Tests the end-of-file indicator (`feof(3)`).
@@ -1513,6 +1693,20 @@ pub unsafe extern "C" fn feof(stream: *mut FILE) -> c_int {
     }
 }
 
+/// Unlocked `feof` (`feof_unlocked(3)`).
+///
+/// # Safety
+///
+/// Caller must hold the stream lock or otherwise exclude concurrent use.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn feof_unlocked(stream: *mut FILE) -> c_int {
+    if stream.is_null() {
+        return 0;
+    }
+    // SAFETY: caller guarantees exclusive access to `stream`.
+    unsafe { c_int::from(((*stream).flags & F_EOF) != 0) }
+}
+
 /// Tests the error indicator (`ferror(3)`).
 ///
 /// # Safety
@@ -1532,6 +1726,20 @@ pub unsafe extern "C" fn ferror(stream: *mut FILE) -> c_int {
     }
 }
 
+/// Unlocked `ferror` (`ferror_unlocked(3)`).
+///
+/// # Safety
+///
+/// Caller must hold the stream lock or otherwise exclude concurrent use.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ferror_unlocked(stream: *mut FILE) -> c_int {
+    if stream.is_null() {
+        return 0;
+    }
+    // SAFETY: caller guarantees exclusive access to `stream`.
+    unsafe { c_int::from(((*stream).flags & F_ERR) != 0) }
+}
+
 /// Clears EOF and error indicators (`clearerr(3)`).
 ///
 /// # Safety
@@ -1545,6 +1753,21 @@ pub unsafe extern "C" fn clearerr(stream: *mut FILE) {
             (*stream).lock();
             (*stream).flags &= !(F_EOF | F_ERR);
             (*stream).unlock();
+        }
+    }
+}
+
+/// Unlocked `clearerr` (`clearerr_unlocked(3)`).
+///
+/// # Safety
+///
+/// Caller must hold the stream lock or otherwise exclude concurrent use.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn clearerr_unlocked(stream: *mut FILE) {
+    if !stream.is_null() {
+        // SAFETY: caller guarantees exclusive access to `stream`.
+        unsafe {
+            (*stream).flags &= !(F_EOF | F_ERR);
         }
     }
 }
@@ -1629,6 +1852,33 @@ pub unsafe extern "C" fn renameat(
     crate::ret_c_int(raw)
 }
 
+/// Renames with flags (`renameat2(2)`).
+///
+/// # Safety
+///
+/// `oldpath` and `newpath` must point to NUL-terminated strings.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn renameat2(
+    olddirfd: c_int,
+    oldpath: *const c_char,
+    newdirfd: c_int,
+    newpath: *const c_char,
+    flags: c_uint,
+) -> c_int {
+    // SAFETY: kernel validates pointers and flags.
+    let raw = unsafe {
+        syscall5(
+            nr::RENAMEAT2,
+            olddirfd as usize,
+            oldpath as usize,
+            newdirfd as usize,
+            newpath as usize,
+            flags as usize,
+        )
+    };
+    crate::ret_c_int(raw)
+}
+
 /// Renames `oldpath` to `newpath` (`rename(2)`).
 ///
 /// # Safety
@@ -1658,6 +1908,12 @@ pub extern "C" fn tmpfile() -> *mut FILE {
         let _ = unsafe { close(fd) };
     }
     f
+}
+
+/// 64-bit alias (`tmpfile64`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn tmpfile64() -> *mut FILE {
+    tmpfile()
 }
 
 /// Opens a memory buffer as a `FILE` stream (`fmemopen(3)`).

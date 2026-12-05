@@ -1,24 +1,42 @@
 //! Berkeley sockets API (`<sys/socket.h>`).
 
-use core::ffi::{c_int, c_void};
+use core::ffi::{c_int, c_uint, c_void};
 
 use pure_syscall::{nr, syscall2, syscall3, syscall4, syscall5};
 pub use purelibc_core::net::{
-    AF_INET, AF_INET6, AF_LOCAL, AF_NETLINK, AF_PACKET, AF_UNIX, AF_UNSPEC, KernelMsghdr,
-    MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTROUTE, MSG_DONTWAIT, MSG_EOR, MSG_NOSIGNAL, MSG_OOB,
-    MSG_PEEK, MSG_TRUNC, MSG_WAITALL, PF_INET, PF_INET6, PF_LOCAL, PF_NETLINK, PF_PACKET, PF_UNIX,
-    PF_UNSPEC, SCM_CREDENTIALS, SCM_RIGHTS, SHUT_RD, SHUT_RDWR, SHUT_WR, SIOCATMARK, SO_ACCEPTCONN,
-    SO_BROADCAST, SO_DEBUG, SO_DONTROUTE, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE,
-    SO_PEERCRED, SO_RCVBUF, SO_RCVLOWAT, SO_RCVTIMEO, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF,
-    SO_SNDLOWAT, SO_SNDTIMEO, SO_TYPE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_RDM,
-    SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, SOMAXCONN, cmsghdr, linger, msghdr, sa_family_t,
-    sockaddr, sockaddr_storage, ucred,
+    AF_INET, AF_INET6, AF_LOCAL, AF_NETLINK, AF_PACKET, AF_UNIX, AF_UNSPEC, KernelMmsghdr,
+    KernelMsghdr, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTROUTE, MSG_DONTWAIT, MSG_EOR, MSG_NOSIGNAL,
+    MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, PF_INET, PF_INET6, PF_LOCAL, PF_NETLINK, PF_PACKET,
+    PF_UNIX, PF_UNSPEC, SCM_CREDENTIALS, SCM_RIGHTS, SHUT_RD, SHUT_RDWR, SHUT_WR, SIOCATMARK,
+    SO_ACCEPTCONN, SO_BROADCAST, SO_DEBUG, SO_DONTROUTE, SO_ERROR, SO_KEEPALIVE, SO_LINGER,
+    SO_OOBINLINE, SO_PEERCRED, SO_RCVBUF, SO_RCVLOWAT, SO_RCVTIMEO, SO_REUSEADDR, SO_REUSEPORT,
+    SO_SNDBUF, SO_SNDLOWAT, SO_SNDTIMEO, SO_TYPE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK,
+    SOCK_RAW, SOCK_RDM, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, SOMAXCONN, cmsghdr, linger,
+    mmsghdr, msghdr, sa_family_t, sockaddr, sockaddr_storage, ucred,
 };
 pub use purelibc_core::net::{
     cmsg_align as CMSG_ALIGN, cmsg_len as CMSG_LEN, cmsg_space as CMSG_SPACE,
 };
 
-use crate::types::{size_t, socklen_t, ssize_t};
+use crate::types::{size_t, socklen_t, ssize_t, timespec};
+
+fn to_kernel_msghdr(m: &msghdr) -> KernelMsghdr {
+    KernelMsghdr {
+        msg_name: m.msg_name,
+        msg_namelen: m.msg_namelen,
+        msg_iov: m.msg_iov,
+        msg_iovlen: m.msg_iovlen as size_t,
+        msg_control: m.msg_control,
+        msg_controllen: m.msg_controllen as size_t,
+        msg_flags: m.msg_flags,
+    }
+}
+
+fn from_kernel_msghdr(dst: &mut msghdr, src: &KernelMsghdr) {
+    dst.msg_namelen = src.msg_namelen;
+    dst.msg_controllen = src.msg_controllen as socklen_t;
+    dst.msg_flags = src.msg_flags;
+}
 
 /// Creates a communication endpoint (`socket(2)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
@@ -427,10 +445,210 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
     if res >= 0 {
         // SAFETY: `msg` is non-null and writable; update received lengths and flags.
         unsafe {
-            (*msg).msg_namelen = kmsg.msg_namelen;
-            (*msg).msg_controllen = kmsg.msg_controllen as socklen_t;
-            (*msg).msg_flags = kmsg.msg_flags;
+            from_kernel_msghdr(&mut *msg, &kmsg);
         }
+    }
+    res
+}
+
+/// Sends multiple messages on a socket (`sendmmsg(2)`).
+///
+/// # Safety
+///
+/// `msgvec` must point to `vlen` readable/writable `mmsghdr` entries.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sendmmsg(
+    sockfd: c_int,
+    msgvec: *mut mmsghdr,
+    vlen: c_uint,
+    flags: c_int,
+) -> c_int {
+    if vlen == 0 {
+        return 0;
+    }
+    if msgvec.is_null() {
+        crate::errno::set_errno(crate::errno::EFAULT);
+        return -1;
+    }
+    let n = vlen as usize;
+    // Prefer a stack buffer for the common small-batch case.
+    let mut stack = [KernelMmsghdr {
+        msg_hdr: KernelMsghdr {
+            msg_name: core::ptr::null_mut(),
+            msg_namelen: 0,
+            msg_iov: core::ptr::null_mut(),
+            msg_iovlen: 0,
+            msg_control: core::ptr::null_mut(),
+            msg_controllen: 0,
+            msg_flags: 0,
+        },
+        msg_len: 0,
+    }; 8];
+    let heap = if n > stack.len() {
+        let p = crate::malloc::malloc(n * core::mem::size_of::<KernelMmsghdr>())
+            .cast::<KernelMmsghdr>();
+        if p.is_null() {
+            crate::errno::set_errno(crate::errno::ENOMEM);
+            return -1;
+        }
+        p
+    } else {
+        core::ptr::null_mut()
+    };
+    let kvec = if heap.is_null() {
+        stack.as_mut_ptr()
+    } else {
+        heap
+    };
+    // SAFETY: `msgvec` has `n` entries; `kvec` is writable for `n` kernel entries.
+    unsafe {
+        for i in 0..n {
+            let m = &*msgvec.add(i);
+            *kvec.add(i) = KernelMmsghdr {
+                msg_hdr: to_kernel_msghdr(&m.msg_hdr),
+                msg_len: 0,
+            };
+        }
+    }
+    let mut cleanup_node = crate::pthread::CleanupNode::new();
+    if !heap.is_null() {
+        // SAFETY: cleanup pops `free(heap)` if cancelled during the syscall.
+        unsafe {
+            crate::pthread::__purelibc_cleanup_push(
+                &raw mut cleanup_node,
+                Some(crate::malloc::free),
+                heap.cast(),
+            );
+        }
+    }
+    // SAFETY: kernel validates `kvec` over `vlen` entries.
+    let raw = unsafe {
+        crate::pthread::syscall_cp(
+            nr::SENDMMSG,
+            sockfd as usize,
+            kvec as usize,
+            vlen as usize,
+            flags as usize,
+            0,
+            0,
+        )
+    };
+    let res = crate::ret_c_int(raw);
+    if res > 0 {
+        let sent = res as usize;
+        // SAFETY: copy transferred lengths back into caller entries.
+        unsafe {
+            for i in 0..sent {
+                (*msgvec.add(i)).msg_len = (*kvec.add(i)).msg_len;
+            }
+        }
+    }
+    if !heap.is_null() {
+        // SAFETY: matches `__purelibc_cleanup_push` above.
+        unsafe { crate::pthread::__purelibc_cleanup_pop(&raw mut cleanup_node, 1) };
+    }
+    res
+}
+
+/// Receives multiple messages on a socket (`recvmmsg(2)`).
+///
+/// # Safety
+///
+/// `msgvec` must point to `vlen` writable `mmsghdr` entries; `timeout`, if non-null, must
+/// be readable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn recvmmsg(
+    sockfd: c_int,
+    msgvec: *mut mmsghdr,
+    vlen: c_uint,
+    flags: c_int,
+    timeout: *mut timespec,
+) -> c_int {
+    if vlen == 0 {
+        return 0;
+    }
+    if msgvec.is_null() {
+        crate::errno::set_errno(crate::errno::EFAULT);
+        return -1;
+    }
+    let n = vlen as usize;
+    let mut stack = [KernelMmsghdr {
+        msg_hdr: KernelMsghdr {
+            msg_name: core::ptr::null_mut(),
+            msg_namelen: 0,
+            msg_iov: core::ptr::null_mut(),
+            msg_iovlen: 0,
+            msg_control: core::ptr::null_mut(),
+            msg_controllen: 0,
+            msg_flags: 0,
+        },
+        msg_len: 0,
+    }; 8];
+    let heap = if n > stack.len() {
+        let p = crate::malloc::malloc(n * core::mem::size_of::<KernelMmsghdr>())
+            .cast::<KernelMmsghdr>();
+        if p.is_null() {
+            crate::errno::set_errno(crate::errno::ENOMEM);
+            return -1;
+        }
+        p
+    } else {
+        core::ptr::null_mut()
+    };
+    let kvec = if heap.is_null() {
+        stack.as_mut_ptr()
+    } else {
+        heap
+    };
+    // SAFETY: convert userspace msghdr layout to kernel layout.
+    unsafe {
+        for i in 0..n {
+            let m = &*msgvec.add(i);
+            *kvec.add(i) = KernelMmsghdr {
+                msg_hdr: to_kernel_msghdr(&m.msg_hdr),
+                msg_len: 0,
+            };
+        }
+    }
+    let mut cleanup_node = crate::pthread::CleanupNode::new();
+    if !heap.is_null() {
+        // SAFETY: cleanup pops `free(heap)` if cancelled during the syscall.
+        unsafe {
+            crate::pthread::__purelibc_cleanup_push(
+                &raw mut cleanup_node,
+                Some(crate::malloc::free),
+                heap.cast(),
+            );
+        }
+    }
+    // SAFETY: kernel validates `kvec` and optional `timeout`.
+    let raw = unsafe {
+        crate::pthread::syscall_cp(
+            nr::RECVMMSG,
+            sockfd as usize,
+            kvec as usize,
+            vlen as usize,
+            flags as usize,
+            timeout as usize,
+            0,
+        )
+    };
+    let res = crate::ret_c_int(raw);
+    if res > 0 {
+        let got = res as usize;
+        // SAFETY: copy lengths/flags back into caller entries.
+        unsafe {
+            for i in 0..got {
+                let k = &*kvec.add(i);
+                let m = &mut *msgvec.add(i);
+                from_kernel_msghdr(&mut m.msg_hdr, &k.msg_hdr);
+                m.msg_len = k.msg_len;
+            }
+        }
+    }
+    if !heap.is_null() {
+        // SAFETY: matches `__purelibc_cleanup_push` above.
+        unsafe { crate::pthread::__purelibc_cleanup_pop(&raw mut cleanup_node, 1) };
     }
     res
 }

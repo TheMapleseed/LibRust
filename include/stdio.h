@@ -41,7 +41,9 @@ FILE *fopen(const char *pathname, const char *mode);
 FILE *fopen64(const char *pathname, const char *mode);
 FILE *fdopen(int fd, const char *mode);
 FILE *freopen(const char *pathname, const char *mode, FILE *stream);
+FILE *freopen64(const char *pathname, const char *mode, FILE *stream);
 FILE *tmpfile(void);
+FILE *tmpfile64(void);
 FILE *fmemopen(void *buf, size_t size, const char *mode);
 FILE *open_memstream(char **ptr, size_t *sizeloc);
 FILE *popen(const char *command, const char *type);
@@ -49,6 +51,7 @@ int pclose(FILE *stream);
 
 int fclose(FILE *stream);
 int fflush(FILE *stream);
+int fflush_unlocked(FILE *stream);
 int setvbuf(FILE *stream, char *buf, int mode, size_t size);
 void setbuf(FILE *stream, char *buf);
 void setlinebuf(FILE *stream);
@@ -58,21 +61,27 @@ int ftrylockfile(FILE *stream);
 void funlockfile(FILE *stream);
 
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream);
+size_t fread_unlocked(void *ptr, size_t size, size_t nmemb, FILE *stream);
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream);
+size_t fwrite_unlocked(const void *ptr, size_t size, size_t nmemb, FILE *stream);
 int fgetc(FILE *stream);
+int fgetc_unlocked(FILE *stream);
 int getc(FILE *stream);
 int getc_unlocked(FILE *stream);
 int getchar(void);
 int getchar_unlocked(void);
 int fputc(int c, FILE *stream);
+int fputc_unlocked(int c, FILE *stream);
 int putc(int c, FILE *stream);
 int putc_unlocked(int c, FILE *stream);
 int putchar(int c);
 int putchar_unlocked(int c);
 int ungetc(int c, FILE *stream);
 char *fgets(char *s, int size, FILE *stream);
+char *fgets_unlocked(char *s, int size, FILE *stream);
 char *gets(char *s);
 int fputs(const char *s, FILE *stream);
+int fputs_unlocked(const char *s, FILE *stream);
 int puts(const char *s);
 ssize_t getdelim(char **lineptr, size_t *n, int delim, FILE *stream);
 ssize_t getline(char **lineptr, size_t *n, FILE *stream);
@@ -85,16 +94,28 @@ int fseeko64(FILE *stream, off_t offset, int whence);
 off_t ftello64(FILE *stream);
 void rewind(FILE *stream);
 int fgetpos(FILE *stream, fpos_t *pos);
+int fgetpos64(FILE *stream, fpos_t *pos);
 int fsetpos(FILE *stream, const fpos_t *pos);
+int fsetpos64(FILE *stream, const fpos_t *pos);
 
 int feof(FILE *stream);
+int feof_unlocked(FILE *stream);
 int ferror(FILE *stream);
+int ferror_unlocked(FILE *stream);
 void clearerr(FILE *stream);
+void clearerr_unlocked(FILE *stream);
 int fileno(FILE *stream);
 void perror(const char *s);
 int remove(const char *pathname);
 int rename(const char *oldpath, const char *newpath);
 int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
+int renameat2(
+    int olddirfd,
+    const char *oldpath,
+    int newdirfd,
+    const char *newpath,
+    unsigned int flags
+);
 
 int printf(const char *format, ...);
 int fprintf(FILE *stream, const char *format, ...);

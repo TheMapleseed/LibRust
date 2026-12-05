@@ -1115,6 +1115,17 @@ pub unsafe extern "C" fn truncate(path: *const c_char, length: off_t) -> c_int {
     crate::ret_c_int(unsafe { syscall2(nr::TRUNCATE, path as usize, length as usize) })
 }
 
+/// 64-bit alias (`truncate64`).
+///
+/// # Safety
+///
+/// See [`truncate`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn truncate64(path: *const c_char, length: off_t) -> c_int {
+    // SAFETY: forwarded to `truncate`.
+    unsafe { truncate(path, length) }
+}
+
 /// Truncates open file `fd` to `length` bytes.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
