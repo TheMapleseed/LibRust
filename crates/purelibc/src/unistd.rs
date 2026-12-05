@@ -457,6 +457,8 @@ pub extern "C" fn getegid() -> gid_t {
     unsafe { syscall0(nr::GETEGID) as gid_t }
 }
 
+pub use crate::secure::issetugid;
+
 /// Sets the user ID of the calling process.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setuid(uid: uid_t) -> c_int {

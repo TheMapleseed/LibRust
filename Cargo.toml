@@ -10,6 +10,8 @@ members = [
     "crates/libc-pure",
     "examples/freestanding-hello",
 ]
+# Host-only std tooling (Tokio/Rayon). Must not join the no_std Linux libc graph.
+exclude = ["tools/librust-matrix"]
 # `freestanding-hello` and `purelibc-archive` enable `export-symbols` and `crt` on
 # `purelibc`, which must never leak into `purelibc`'s own unit tests.
 default-members = [

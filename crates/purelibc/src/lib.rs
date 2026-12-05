@@ -61,6 +61,7 @@ pub mod regex;
 pub mod resolv;
 pub mod sched;
 pub mod search;
+pub(crate) mod secure;
 pub mod semaphore;
 pub mod setjmp;
 pub mod signal;

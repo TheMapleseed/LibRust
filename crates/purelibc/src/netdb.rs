@@ -25,10 +25,10 @@ use crate::net::if_::{IF_NAMESIZE, if_indextoname, if_nametoindex};
 use crate::netinet::in_::{in_addr, in6_addr, sockaddr_in, sockaddr_in6};
 use crate::poll::{POLLIN, poll, pollfd};
 use crate::sync::SpinLock;
-use crate::sys::socket::{SOCK_CLOEXEC, bind, recvfrom, sa_family_t, sendto, sockaddr, socket};
-use crate::time::{CLOCK_MONOTONIC, clock_gettime};
-use crate::types::{socklen_t, timespec};
-use crate::unistd::{close, getpid, read};
+use crate::sys::random::getrandom;
+use crate::sys::socket::{SOCK_CLOEXEC, bind, connect, recv, sa_family_t, send, sockaddr, socket};
+use crate::types::{size_t, socklen_t};
+use crate::unistd::{close, read};
 
 const MAX_CANDIDATES: usize = 32;
 const MAX_DNS_NAMESERVERS: usize = 3;
@@ -241,18 +241,18 @@ fn send_dns_udp(
         ResolvedAddr::None => return Ok(false),
     };
 
+    // Connect so the kernel drops replies from anyone other than this nameserver
+    // (matches the hardened `res_send` path).
+    // SAFETY: `dst_buf` holds a sockaddr of `dst_len` bytes for `ns`.
+    if unsafe { connect(fd, dst_buf.as_ptr().cast(), dst_len) } != 0 {
+        // SAFETY: `fd` was opened above for this query.
+        let _ = unsafe { close(fd) };
+        return Ok(false);
+    }
+
     for attempt in 0..2 {
-        // SAFETY: `pkt` and `dst_buf` are valid.
-        let sent = unsafe {
-            sendto(
-                fd,
-                pkt.as_ptr().cast(),
-                pkt_len,
-                0,
-                dst_buf.as_ptr().cast(),
-                dst_len,
-            )
-        };
+        // SAFETY: connected datagram socket; `pkt` is readable for `pkt_len`.
+        let sent = unsafe { send(fd, pkt.as_ptr().cast(), pkt_len, 0) };
         if sent < 0 {
             continue;
         }
@@ -267,17 +267,8 @@ fn send_dns_udp(
             continue;
         }
         let mut resp = [0u8; 1024];
-        // SAFETY: `resp` is writable.
-        let n = unsafe {
-            recvfrom(
-                fd,
-                resp.as_mut_ptr().cast(),
-                resp.len(),
-                0,
-                null_mut(),
-                null_mut(),
-            )
-        };
+        // SAFETY: `resp` is writable; connected socket filters peer.
+        let n = unsafe { recv(fd, resp.as_mut_ptr().cast(), resp.len(), 0) };
         if n <= 0 {
             continue;
         }
@@ -296,12 +287,9 @@ fn send_dns_udp(
                 let _ = unsafe { close(fd) };
                 return Err(EAI_NONAME);
             }
-            DnsStatus::TryAgain => continue,
-            DnsStatus::Fail => {
-                // SAFETY: `fd` opened above.
-                let _ = unsafe { close(fd) };
-                return Err(EAI_FAIL);
-            }
+            // Keep polling on decode failure / TryAgain — a single bad datagram
+            // must not abort an otherwise-valid lookup.
+            DnsStatus::TryAgain | DnsStatus::Fail => continue,
         }
     }
     // SAFETY: `fd` opened above.
@@ -326,10 +314,11 @@ fn query_dns_nameservers(
         ns_cnt = 1;
     }
 
-    let mut ts = timespec::default();
-    // SAFETY: `ts` is writable.
-    let _ = unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) };
-    let base_id = ((ts.tv_nsec as u32) ^ ((getpid() as u32) << 8)) as u16;
+    // Independent random transaction IDs (not clock/pid-derived).
+    let mut id_bytes = [0u8; 2];
+    // SAFETY: `id_bytes` is a writable stack buffer.
+    let _ = unsafe { getrandom(id_bytes.as_mut_ptr().cast(), id_bytes.len() as size_t, 0) };
+    let base_id = u16::from_ne_bytes(id_bytes);
 
     let mut any_nxdomain = false;
     let mut any_fail = false;
@@ -340,7 +329,7 @@ fn query_dns_nameservers(
                 ns,
                 host,
                 DNS_TYPE_A,
-                base_id.wrapping_add((idx as u16) * 2),
+                base_id.wrapping_add((idx as u16).wrapping_mul(2)),
                 out,
                 out_len,
             ) {
@@ -354,7 +343,7 @@ fn query_dns_nameservers(
                 ns,
                 host,
                 DNS_TYPE_AAAA,
-                base_id.wrapping_add((idx as u16) * 2 + 1),
+                base_id.wrapping_add((idx as u16).wrapping_mul(2).wrapping_add(1)),
                 out,
                 out_len,
             ) {

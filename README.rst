@@ -64,6 +64,7 @@ Repository layout
      libc-pure/          Thin packaging / re-exports as needed
    include/              Public C headers
    scripts/              check, libc-test, Docker, compiler wrapper, matrix
+   tools/librust-matrix/ Host matrix runner (Tokio + Rayon; not in libc workspace)
    docker/               Debian Bookworm + Rust + gcc/clang image
    examples/             Freestanding Rust hello / smoke binary
    abi/                  ABI notes / audit helpers
@@ -173,6 +174,14 @@ Full matrix (what ``TEST_RESULTS.kdl`` records)
 
    ./scripts/run-test-matrix.sh
 
+The script prefers the host-side Rust runner ``tools/librust-matrix``:
+
+- **Tokio** — concurrent Docker cells (bounded by ``JOBS``, default ``2``)
+- **Rayon** — parallel fail-log detail extraction and KDL assembly
+
+That tool lives outside the ``no_std`` purelibc workspace (host ``std`` only).
+If ``cargo`` cannot build it, the script falls back to a sequential shell loop.
+
 Default matrix:
 
 - platforms: ``linux/arm64``, ``linux/amd64``
@@ -181,7 +190,7 @@ Default matrix:
 
 Override with environment variables::
 
-   PLATFORMS="linux/amd64" COMPILERS="clang" SUITES="libc-test" \
+   PLATFORMS="linux/amd64" COMPILERS="clang" SUITES="libc-test" JOBS=4 \
      ./scripts/run-test-matrix.sh
 
 Results are written to **``TEST_RESULTS.kdl``** at the repository root.
@@ -319,6 +328,8 @@ Variable             Meaning
 ``LIBC_TEST_DIR``    Override libc-test checkout path
 ``PLATFORMS`` / ``COMPILERS`` / ``SUITES``
                      Matrix overrides for ``run-test-matrix.sh``
+``JOBS``             Max concurrent matrix cells for ``librust-matrix``
+                     (default ``2``)
 ==================== ======================================================
 
 Design notes

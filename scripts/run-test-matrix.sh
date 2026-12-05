@@ -1,7 +1,8 @@
 #!/bin/sh
-# Runs the purelibc verification matrix from any host (including macOS) via
-# scripts/in-docker.sh, then writes aggregated results to TEST_RESULTS.kdl
-# in the repository root.
+# Runs the purelibc verification matrix from any host (including macOS).
+#
+# Prefers the host-side Rust runner (Tokio + Rayon) at tools/librust-matrix.
+# Falls back to a sequential shell loop if `cargo` cannot build that tool.
 #
 # Matrix:
 #   platforms: linux/arm64, linux/amd64
@@ -10,24 +11,34 @@
 #
 # Usage:
 #   scripts/run-test-matrix.sh
-#   PLATFORMS="linux/arm64" COMPILERS="clang" scripts/run-test-matrix.sh
+#   PLATFORMS="linux/arm64" COMPILERS="clang" JOBS=2 scripts/run-test-matrix.sh
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-RESULTS="$ROOT/TEST_RESULTS.kdl"
-PLATFORMS="${PLATFORMS:-linux/arm64 linux/amd64}"
-COMPILERS="${COMPILERS:-gcc clang}"
-SUITES="${SUITES:-check libc-test}"
+export PLATFORMS="${PLATFORMS:-linux/arm64 linux/amd64}"
+export COMPILERS="${COMPILERS:-gcc clang}"
+export SUITES="${SUITES:-check libc-test}"
+export JOBS="${JOBS:-2}"
+export ROOT
 
+MATRIX_MANIFEST="$ROOT/tools/librust-matrix/Cargo.toml"
+
+if command -v cargo >/dev/null 2>&1 && [ -f "$MATRIX_MANIFEST" ]; then
+    echo "run-test-matrix: using tools/librust-matrix (Tokio + Rayon, JOBS=$JOBS)"
+    exec cargo run --manifest-path "$MATRIX_MANIFEST" --release --quiet
+fi
+
+echo "run-test-matrix: cargo/librust-matrix unavailable; using sequential shell fallback" >&2
+
+RESULTS="$ROOT/TEST_RESULTS.kdl"
 HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
 HOST_DATE="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
 # shellcheck disable=SC2016
 kdl_escape() {
-    # Minimal escaping for double-quoted KDL string values.
     printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
@@ -104,7 +115,6 @@ run_one() {
             detail="exit $rc (see matrix logs)"
         fi
         printf 'FAIL: %s (%ss) — %s\n' "$label" "$elapsed" "$detail" >&2
-        # Keep the last failing log next to the results file for inspection.
         cp "$log" "$ROOT/TEST_RESULTS.last-fail.log"
     fi
     append_run "$platform" "$compiler" "$suite" "$status" "$detail" "$elapsed"

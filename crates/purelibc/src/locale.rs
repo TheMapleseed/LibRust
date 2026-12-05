@@ -82,6 +82,11 @@ static C_LCONV: SyncCell<lconv> = SyncCell::new(lconv {
 
 fn parse_locale_name(bytes: &[u8]) -> Option<bool> {
     if bytes.is_empty() {
+        // Under AT_SECURE / setuid, ignore attacker-controlled locale environment
+        // (glibc/musl policy) and stay in the `"C"` locale.
+        if crate::secure::is_secure_execution() {
+            return Some(false);
+        }
         for key in [c"LC_ALL", c"LC_CTYPE", c"LANG"] {
             // SAFETY: static NUL-terminated env key.
             let val = unsafe { crate::stdlib::getenv(key.as_ptr()) };

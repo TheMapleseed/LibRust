@@ -296,6 +296,8 @@ pub extern "C" fn abort() -> ! {
     _exit(127);
 }
 
+pub use crate::secure::secure_getenv;
+
 /// Returns the value of environment variable `name`, or null if absent.
 ///
 /// # Safety

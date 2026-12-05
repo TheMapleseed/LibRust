@@ -834,7 +834,12 @@ unsafe fn resolve_sym_value(m: &DlModule, sym_idx: u32) -> Option<usize> {
     if sym_idx == 0 || m.symtab.is_null() {
         return Some(0);
     }
-    let sym = unsafe { *m.symtab.add(sym_idx as usize) };
+    let idx = sym_idx as usize;
+    let limit = if m.symcount == 0 { 4096 } else { m.symcount };
+    if idx >= limit {
+        return None;
+    }
+    let sym = unsafe { *m.symtab.add(idx) };
     let bind = sym.st_info >> 4;
     if sym.st_shndx == 0 {
         // Undefined: resolve against already-loaded global modules / self.
@@ -888,7 +893,12 @@ unsafe fn resolve_tls_reloc(m: &DlModule, sym_idx: u32, addend: i64) -> Option<(
     if m.symtab.is_null() {
         return None;
     }
-    let sym = unsafe { *m.symtab.add(sym_idx as usize) };
+    let idx = sym_idx as usize;
+    let limit = if m.symcount == 0 { 4096 } else { m.symcount };
+    if idx >= limit {
+        return None;
+    }
+    let sym = unsafe { *m.symtab.add(idx) };
     if sym.st_shndx != 0 {
         if (sym.st_info & 0xf) != STT_TLS {
             return None;
@@ -1707,7 +1717,9 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
         return open_candidate(path, flags);
     }
 
-    // Bare name: search `$ORIGIN` (executable directory) then cwd.
+    // Bare name: search `$ORIGIN` (executable directory). Never fall back to
+    // cwd under secure execution — a planted soname in an attacker cwd would
+    // otherwise run with elevated privilege.
     let mut origin = [0u8; MAX_PATH];
     let mut origin_len = 0usize;
     // SAFETY: read `/proc/self/exe` into a stack buffer.
@@ -1733,6 +1745,10 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
         if !h.is_null() {
             return h;
         }
+    }
+    if crate::secure::is_secure_execution() {
+        set_dlerror(Some(c"dlopen: shared object not found"));
+        return null_mut();
     }
     open_candidate(path, flags)
 }

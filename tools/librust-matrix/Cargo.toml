@@ -1,0 +1,26 @@
+# Standalone host package (excluded from the root purelibc workspace).
+[workspace]
+
+[package]
+name = "librust-matrix"
+description = "Host-side parallel LibRust verification matrix (Tokio process orchestration + Rayon result aggregation)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "librust-matrix"
+path = "src/main.rs"
+
+[dependencies]
+rayon = "1.10"
+tokio = { version = "1.43", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+
+[lints.rust]
+unused_must_use = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"

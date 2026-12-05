@@ -74,6 +74,9 @@ pub unsafe extern "C" fn purelibc_crt_init(
         }
 
         auxv::install(auxv_ptr);
+        // Drop attacker-controlled loader/locale/tmpdir vars before constructors
+        // or `main` run (setuid / `AT_SECURE`).
+        crate::secure::scrub_environ_if_secure();
 
         let rnd = auxv::getauxval(auxv::AT_RANDOM) as *const usize;
         if !rnd.is_null() {

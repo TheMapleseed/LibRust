@@ -12,8 +12,8 @@ pub use purelibc_core::mman::{
     POSIX_MADV_SEQUENTIAL, POSIX_MADV_WILLNEED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 
-use crate::errno::{EACCES, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, set_errno};
-use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_NOFOLLOW};
+use crate::errno::{EINVAL, ENAMETOOLONG, ENOMEM, set_errno};
+use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_NOFOLLOW};
 use crate::types::{mode_t, off_t, size_t};
 use crate::unistd::unlink;
 
@@ -332,8 +332,10 @@ pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: mode_
         return -1;
     }
     let open_flags = oflag | O_NOFOLLOW | O_CLOEXEC;
+    // Only `/dev/shm` — never fall back to world-writable `/tmp` (name squatting /
+    // cross-user unlink races). Systems without POSIX shm simply fail.
     // SAFETY: `path_buf` is NUL-terminated; `shm_open` must not act as a cancellation point.
-    let fd = crate::ret_c_int(unsafe {
+    crate::ret_c_int(unsafe {
         syscall4(
             nr::OPENAT,
             AT_FDCWD as isize as usize,
@@ -341,33 +343,7 @@ pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: mode_
             open_flags as isize as usize,
             mode as usize,
         )
-    });
-    if fd >= 0 {
-        return fd;
-    }
-    let err = crate::errno::get_errno();
-    // Fallback lives in world-writable `/tmp`; require `O_EXCL` with `O_CREAT` so
-    // an existing predictable name cannot be opened for cross-user confusion.
-    if (err == ENOENT || err == EACCES) && (oflag & O_CREAT) != 0 {
-        let mut fallback = [0u8; 320];
-        if format_shm_path(name, b"/tmp/.purelibc_shm_", &mut fallback).is_ok() {
-            let fb_flags = open_flags | crate::fcntl::O_EXCL;
-            // SAFETY: `fallback` is NUL-terminated; `shm_open` must not act as a cancellation point.
-            let ffd = crate::ret_c_int(unsafe {
-                syscall4(
-                    nr::OPENAT,
-                    AT_FDCWD as isize as usize,
-                    fallback.as_ptr() as usize,
-                    fb_flags as isize as usize,
-                    mode as usize,
-                )
-            });
-            if ffd >= 0 {
-                return ffd;
-            }
-        }
-    }
-    -1
+    })
 }
 
 /// Unlinks a POSIX shared memory object (`shm_unlink`).
@@ -382,19 +358,8 @@ pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
         set_errno(err);
         return -1;
     }
-    // SAFETY: `path_buf` is NUL-terminated.
-    let rc = unsafe { unlink(path_buf.as_ptr().cast()) };
-    if rc == 0 {
-        return 0;
-    }
-    let mut fallback = [0u8; 320];
-    if format_shm_path(name, b"/tmp/.purelibc_shm_", &mut fallback).is_ok() {
-        // SAFETY: `fallback` is NUL-terminated.
-        if unsafe { unlink(fallback.as_ptr().cast()) } == 0 {
-            return 0;
-        }
-    }
-    -1
+    // SAFETY: `path_buf` is NUL-terminated; unlink only under `/dev/shm`.
+    unsafe { unlink(path_buf.as_ptr().cast()) }
 }
 
 #[cfg(test)]

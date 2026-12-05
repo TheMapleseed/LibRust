@@ -2173,7 +2173,7 @@ pub unsafe extern "C" fn ctermid(s: *mut c_char) -> *mut c_char {
     s
 }
 
-fn format_tmp_name(dir: &[u8], pfx: &[u8], seq: u32, pid: u32, dst: &mut [u8]) -> usize {
+fn format_tmp_name(dir: &[u8], pfx: &[u8], entropy: u64, dst: &mut [u8]) -> usize {
     let mut pos = 0usize;
     let copy_dir = dir.len().min(dst.len().saturating_sub(1));
     dst[..copy_dir].copy_from_slice(&dir[..copy_dir]);
@@ -2186,7 +2186,7 @@ fn format_tmp_name(dir: &[u8], pfx: &[u8], seq: u32, pid: u32, dst: &mut [u8]) -
     dst[pos..pos + copy_pfx].copy_from_slice(&pfx[..copy_pfx]);
     pos += copy_pfx;
     const ALPH: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut v = u64::from(pid).wrapping_mul(1_000_003) ^ u64::from(seq);
+    let mut v = entropy;
     for _ in 0..6 {
         if pos + 1 >= dst.len() {
             break;
@@ -2203,6 +2203,21 @@ fn format_tmp_name(dir: &[u8], pfx: &[u8], seq: u32, pid: u32, dst: &mut [u8]) -
     pos
 }
 
+/// Mixes kernel entropy with a local sequence for unpredictable temp names.
+fn tmp_name_entropy() -> u64 {
+    let mut rnd = [0u8; 8];
+    // SAFETY: `rnd` is a writable stack buffer.
+    let n = unsafe { crate::sys::random::getrandom(rnd.as_mut_ptr().cast(), rnd.len(), 0) };
+    let seq = u64::from(TMPNAM_SEQ.fetch_add(1, Ordering::Relaxed));
+    if n as usize >= rnd.len() {
+        u64::from_ne_bytes(rnd) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    } else {
+        // Fallback if getrandom is unavailable: still mix pid so names differ.
+        let pid = crate::unistd::getpid() as u64;
+        pid.wrapping_mul(1_000_003) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+}
+
 /// Generates a unique temporary filename (`tmpnam(3)`).
 ///
 /// # Safety
@@ -2215,11 +2230,9 @@ pub unsafe extern "C" fn tmpnam(s: *mut c_char) -> *mut c_char {
     } else {
         s
     };
-    let pid = crate::unistd::getpid() as u32;
     let mut buf = [0u8; 20];
     for _ in 0..1024 {
-        let seq = TMPNAM_SEQ.fetch_add(1, Ordering::Relaxed);
-        let len = format_tmp_name(b"/tmp", b"t", seq, pid, &mut buf);
+        let len = format_tmp_name(b"/tmp", b"t", tmp_name_entropy(), &mut buf);
         // SAFETY: `buf` is NUL-terminated.
         if unsafe { crate::unistd::access(buf.as_ptr().cast(), crate::unistd::F_OK) } != 0 {
             // SAFETY: `out` has `L_tmpnam` (20) writable bytes.
@@ -2238,7 +2251,7 @@ pub unsafe extern "C" fn tmpnam(s: *mut c_char) -> *mut c_char {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn tempnam(dir: *const c_char, pfx: *const c_char) -> *mut c_char {
     // Ignore attacker-controlled `TMPDIR` under secure execution (setuid/AT_SECURE).
-    let env_dir = if crate::sys::auxv::getauxval(crate::sys::auxv::AT_SECURE) != 0 {
+    let env_dir = if crate::secure::is_secure_execution() {
         core::ptr::null()
     } else {
         // SAFETY: static `"TMPDIR"` literal.
@@ -2260,7 +2273,6 @@ pub unsafe extern "C" fn tempnam(dir: *const c_char, pfx: *const c_char) -> *mut
     };
     // SAFETY: `pfx` is null or NUL-terminated.
     let prefix = unsafe { cstr(pfx) }.unwrap_or(b"file");
-    let pid = crate::unistd::getpid() as u32;
     let cap = chosen_dir.len() + 32;
     let out = malloc(cap).cast::<u8>();
     if out.is_null() {
@@ -2270,8 +2282,7 @@ pub unsafe extern "C" fn tempnam(dir: *const c_char, pfx: *const c_char) -> *mut
     // SAFETY: `out` is writable for `cap` bytes.
     let slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
     for _ in 0..1024 {
-        let seq = TMPNAM_SEQ.fetch_add(1, Ordering::Relaxed);
-        let _ = format_tmp_name(chosen_dir, prefix, seq, pid, slice);
+        let _ = format_tmp_name(chosen_dir, prefix, tmp_name_entropy(), slice);
         // SAFETY: `out` is NUL-terminated.
         if unsafe { crate::unistd::access(out.cast(), crate::unistd::F_OK) } != 0 {
             return out.cast();

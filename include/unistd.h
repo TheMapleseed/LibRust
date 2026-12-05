@@ -286,6 +286,7 @@ uid_t getuid(void);
 uid_t geteuid(void);
 gid_t getgid(void);
 gid_t getegid(void);
+int issetugid(void);
 int setuid(uid_t uid);
 int seteuid(uid_t uid);
 int setreuid(uid_t ruid, uid_t euid);
