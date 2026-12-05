@@ -15,6 +15,12 @@ extern "C" {
 #define WRDE_UNDEF 0x0010
 #define WRDE_NOCMD 0x0020
 
+/*
+ * Without WRDE_NOCMD, command substitution ($() / ``) runs /bin/sh -c.
+ * Pass WRDE_NOCMD for untrusted input. Under AT_SECURE/setuid, purelibc forces
+ * WRDE_NOCMD automatically.
+ */
+
 #define WRDE_NOSYS (-1)
 #define WRDE_NOSPACE 1
 #define WRDE_BADCHAR 2

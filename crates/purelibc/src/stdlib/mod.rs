@@ -911,11 +911,21 @@ pub unsafe extern "C" fn realpath(path: *const c_char, resolved_path: *mut c_cha
 
 /// Executes shell command `command` via `/bin/sh -c command` (`system(3)`).
 ///
+/// Under secure execution, non-null commands are refused (`EPERM`) and
+/// `system(NULL)` reports that a shell is unavailable (`0`).
+///
 /// # Safety
 ///
 /// `command`, if non-null, must point to a NUL-terminated C string.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
+    if crate::secure::is_secure_execution() {
+        if command.is_null() {
+            return 0;
+        }
+        crate::errno::set_errno(crate::errno::EPERM);
+        return -1;
+    }
     if command.is_null() {
         return 1;
     }

@@ -7,12 +7,14 @@ use purelibc_core::resolv::{
     dn_comp_simple, dn_expand as core_dn_expand, dn_skipname as core_dn_skipname,
 };
 
+use crate::arpa::inet::htons;
 use crate::errno::{EINVAL, EMSGSIZE, set_errno};
 use crate::fcntl::{O_RDONLY, open};
 use crate::netinet::in_::{in_addr, sockaddr_in};
 use crate::poll::{POLLIN, poll, pollfd};
-use crate::sys::socket::{AF_INET, SOCK_CLOEXEC, SOCK_DGRAM, connect, recv, send, socket};
-use crate::types::socklen_t;
+use crate::sys::random::getrandom;
+use crate::sys::socket::{AF_INET, SOCK_CLOEXEC, SOCK_DGRAM, bind, connect, recv, send, socket};
+use crate::types::{size_t, socklen_t};
 use crate::unistd::{close, read};
 
 /// Maximum packet buffer size.
@@ -318,6 +320,36 @@ pub unsafe extern "C" fn dn_comp(
     dn_comp_simple(src, out).map_or(-1, |n| n as c_int)
 }
 
+fn random_txid() -> u16 {
+    let mut b = [0u8; 2];
+    // SAFETY: stack buffer for `getrandom`.
+    let n = unsafe { getrandom(b.as_mut_ptr().cast(), b.len() as size_t, 0) };
+    if n as usize >= 2 {
+        u16::from_ne_bytes(b)
+    } else {
+        // Extremely degraded fallback: still advance `_res.id` so consecutive
+        // queries differ when entropy is unavailable.
+        // SAFETY: single-threaded-ish best-effort update of global resolver state.
+        unsafe {
+            _res.id = _res.id.wrapping_add(0x9E37);
+            _res.id
+        }
+    }
+}
+
+fn ephemeral_sport() -> u16 {
+    let mut b = [0u8; 2];
+    // SAFETY: stack buffer for `getrandom`.
+    let n = unsafe { getrandom(b.as_mut_ptr().cast(), b.len() as size_t, 0) };
+    let v = if n as usize >= 2 {
+        u16::from_ne_bytes(b)
+    } else {
+        0
+    };
+    // Ephemeral range 49152–65535 (Kaminsky: port + txid entropy).
+    49152 + (v % (65535 - 49152 + 1))
+}
+
 /// Constructs a DNS query message in `buf` (`res_mkquery(3)`).
 ///
 /// # Safety
@@ -339,14 +371,18 @@ pub unsafe extern "C" fn res_mkquery(
         set_errno(EINVAL);
         return -1;
     }
-    // SAFETY: `_res` read/increment.
-    let (id, recurse) = unsafe {
+    // SAFETY: `_res` read.
+    let recurse = unsafe {
         if (_res.options & RES_INIT) == 0 {
             res_init();
         }
-        _res.id = _res.id.wrapping_add(1);
-        (_res.id, (_res.options & 0x40) != 0)
+        (_res.options & 0x40) != 0
     };
+    let id = random_txid();
+    // SAFETY: publish last id for ABI observers of `_res.id`.
+    unsafe {
+        _res.id = id;
+    }
     // SAFETY: `buf` is writable for `buflen` bytes.
     let out = unsafe { core::slice::from_raw_parts_mut(buf, buflen as usize) };
     out[..12].fill(0);
@@ -412,6 +448,21 @@ pub unsafe extern "C" fn res_send(
         if fd < 0 {
             continue;
         }
+        // Explicit ephemeral source port (Kaminsky: port + txid entropy).
+        let bind_sa = sockaddr_in {
+            sin_family: AF_INET as _,
+            sin_port: htons(ephemeral_sport()),
+            sin_addr: in_addr { s_addr: 0 },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: `bind_sa` is a valid IPv4 sockaddr for this datagram socket.
+        let _ = unsafe {
+            bind(
+                fd,
+                (&raw const bind_sa).cast(),
+                core::mem::size_of::<sockaddr_in>() as socklen_t,
+            )
+        };
         // SAFETY: `ns` is stack-allocated `sockaddr_in`.
         let conn = unsafe {
             connect(

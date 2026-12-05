@@ -263,6 +263,8 @@ struct DlModule {
     global: bool,
     init_done: bool,
     fini_done: bool,
+    /// Set under `DL_LOCK` by the thread that claims final unmap/`free`.
+    unloaded: bool,
     phdr: *const Elf64Phdr,
     phnum: usize,
     symtab: *const Elf64Sym,
@@ -1026,16 +1028,20 @@ unsafe fn apply_rela(m: &mut DlModule, rela: *const Elf64Rela, count: usize) -> 
                 if arg.is_null() {
                     return false;
                 }
+                if m.tlsdesc_count >= MAX_TLSDESC_ARGS {
+                    // Fail closed: untracked TLSDESC args would leak on `dlclose`.
+                    // SAFETY: `arg` was just allocated with `malloc` above.
+                    unsafe { free(arg.cast()) };
+                    return false;
+                }
                 unsafe {
                     (*arg).modid = mid;
                     (*arg).offset = off;
                     let desc = where_ as *mut TlsDesc;
                     (*desc).entry = purelibc_tlsdesc_entry;
                     (*desc).arg = arg as usize;
-                    if m.tlsdesc_count < MAX_TLSDESC_ARGS {
-                        m.tlsdesc_args[m.tlsdesc_count] = arg;
-                        m.tlsdesc_count += 1;
-                    }
+                    m.tlsdesc_args[m.tlsdesc_count] = arg;
+                    m.tlsdesc_count += 1;
                 }
             }
             _ => {
@@ -1106,14 +1112,59 @@ pub(crate) unsafe fn unlock_for_fork() {
 /// Runs constructors for every newly loaded module in modid order (deps first).
 /// Must be called without [`DL_LOCK`] held.
 unsafe fn run_pending_inits() {
-    let count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
-    for id in 2..count {
-        let p = unsafe { (*MODULES.as_ptr())[id] };
-        if p.is_null() {
-            continue;
+    let mut snap = [null_mut::<DlModule>(); MAX_MODULES];
+    let n = {
+        let _g = DL_LOCK.lock();
+        let count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
+        let mut n = 0usize;
+        for id in 2..count {
+            // SAFETY: `MODULES[id]` is published under `DL_LOCK`.
+            let p = unsafe { (*MODULES.as_ptr())[id] };
+            if p.is_null() {
+                continue;
+            }
+            // SAFETY: `p` is a live module while listed in `MODULES` with refcount > 0.
+            let m = unsafe { &mut *p };
+            if m.init_done || m.refcount == 0 {
+                continue;
+            }
+            // Pin so concurrent `dlclose` cannot free while constructors run.
+            m.refcount += 1;
+            snap[n] = p;
+            n += 1;
         }
-        // SAFETY: published modules stay live; constructors may re-enter the loader.
+        n
+    };
+    for &p in snap.iter().take(n) {
+        // SAFETY: pin above keeps `p` alive across the unlocked constructor call.
         unsafe { run_init(&mut *p) };
+        // Only the thread that drops the final reference owns fini+unload.
+        let mut owned = false;
+        let mut need_fini = false;
+        {
+            let _g = DL_LOCK.lock();
+            // SAFETY: still pinned; drop the pin taken above.
+            unsafe {
+                (*p).refcount -= 1;
+                if (*p).refcount == 0 {
+                    let modid = (*p).modid;
+                    if modid < MAX_MODULES {
+                        (*MODULES.as_ptr())[modid] = null_mut();
+                    }
+                    need_fini = (*p).init_done && !(*p).fini_done;
+                    owned = true;
+                }
+            }
+        }
+        if owned {
+            if need_fini {
+                // SAFETY: exclusive teardown owner; module stays allocated until unload.
+                unsafe { run_fini(&mut *p) };
+            }
+            let _g = DL_LOCK.lock();
+            // SAFETY: sole teardown owner for this module.
+            unsafe { unload_module(p) };
+        }
     }
 }
 
@@ -1403,11 +1454,10 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         m.fini_array_len = fini_arraysz / core::mem::size_of::<usize>();
     }
 
-    // Assign module id before relocs so TLS relocs see it. Caller holds `DL_LOCK`,
-    // so concurrent allocation cannot race; rewind on failure is therefore safe.
-    let modid = MODULE_COUNT.fetch_add(1, Ordering::AcqRel);
-    if modid >= MAX_MODULES {
-        MODULE_COUNT.fetch_sub(1, Ordering::AcqRel);
+    // Assign module id before relocs so TLS relocs see it. Caller holds `DL_LOCK`.
+    // Prefer recycling a nulled slot left by `dlclose` / failed loads so the
+    // fixed `MAX_MODULES` pool cannot be exhausted by gaps.
+    let Some(modid) = alloc_module_id() else {
         unsafe {
             munmap(map_base.cast(), map_len);
             free(file.cast());
@@ -1415,7 +1465,7 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         }
         set_dlerror_locked(Some(c"dlopen: too many modules"));
         return None;
-    }
+    };
     m.modid = modid;
 
     let abort_load = |modid: usize,
@@ -1424,10 +1474,10 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
                       file: *mut u8,
                       mod_mem: *mut DlModule,
                       msg: &'static CStr| {
-        // Only rewind if we still own the high-water mark (lock makes this the common case).
-        let _ =
-            MODULE_COUNT.compare_exchange(modid + 1, modid, Ordering::AcqRel, Ordering::Acquire);
+        // Drop the published slot; do not bump `DTV_GENERATION` on failure.
         unsafe {
+            (*MODULES.as_ptr())[modid] = null_mut();
+            shrink_module_count_if_tail(modid);
             munmap(map_base.cast(), map_len);
             free(file.cast());
             free(mod_mem.cast());
@@ -1436,10 +1486,10 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     };
 
     // Publish before dep load / reloc so cross-module lookups see this object.
+    // `DTV_GENERATION` is bumped only after a fully successful load.
     unsafe {
         (*MODULES.as_ptr())[modid] = mod_mem;
     }
-    DTV_GENERATION.fetch_add(1, Ordering::AcqRel);
 
     // Load DT_NEEDED dependencies before applying relocations (still under `DL_LOCK`).
     if !m.strtab.is_null() {
@@ -1568,8 +1618,43 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     if m.tls_memsz > 0 {
         let _ = unsafe { module_tls_block(modid) };
     }
+    // Only successful loads invalidate DTVs (avoids permanent inflation on abort).
+    DTV_GENERATION.fetch_add(1, Ordering::AcqRel);
     unsafe { free(file.cast()) };
     Some(mod_mem)
+}
+
+/// Picks a free `MODULES` slot under `DL_LOCK` (recycle gaps, else grow the high-water mark).
+fn alloc_module_id() -> Option<usize> {
+    let count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
+    // SAFETY: caller holds `DL_LOCK`; scan published slots for a recycled hole.
+    for id in 2..count {
+        if unsafe { (*MODULES.as_ptr())[id] }.is_null() {
+            return Some(id);
+        }
+    }
+    if count >= MAX_MODULES {
+        return None;
+    }
+    MODULE_COUNT.store(count + 1, Ordering::Release);
+    Some(count)
+}
+
+/// Shrinks `MODULE_COUNT` when the highest slot is freed (caller holds `DL_LOCK`).
+unsafe fn shrink_module_count_if_tail(modid: usize) {
+    let mut count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
+    if modid + 1 != count {
+        return;
+    }
+    // SAFETY: walk the high-water mark downward while trailing slots are empty.
+    while count > 2 {
+        let last = count - 1;
+        if !unsafe { (*MODULES.as_ptr())[last] }.is_null() {
+            break;
+        }
+        count = last;
+    }
+    MODULE_COUNT.store(count, Ordering::Release);
 }
 
 fn soname_parts_prefix(name: &[u8], parts: &[&[u8]]) -> bool {
@@ -1718,6 +1803,11 @@ fn find_loaded(path: &[u8]) -> Option<*mut DlModule> {
             continue;
         }
         let m = unsafe { &*p };
+        // Skip modules whose last live reference dropped; they stay mapped only
+        // until `unload_module` finishes and must not be re-handed out.
+        if m.refcount == 0 {
+            continue;
+        }
         let plen = unsafe { strlen(path_cstr(m)) };
         if plen == path.len()
             && unsafe { memcmp(path_cstr(m).cast(), path.as_ptr().cast(), plen) } == 0
@@ -2094,10 +2184,18 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
     h
 }
 
+/// Final teardown for a refcount-0 module.
+///
+/// # Safety
+///
+/// Caller holds `DL_LOCK` and is the unique teardown owner (the thread that
+/// dropped the final reference). `m` must still be allocated.
 unsafe fn unload_module(m: *mut DlModule) {
-    // SAFETY: `m` is a live `DlModule` with refcount 0; caller holds `DL_LOCK`.
+    // SAFETY: unique owner; `m` is live until `free` below.
     unsafe {
         let modref = &mut *m;
+        debug_assert_eq!(modref.refcount, 0);
+        modref.unloaded = true;
         let modid = modref.modid;
         let map_base = modref.map_base;
         let map_len = modref.map_len;
@@ -2110,17 +2208,14 @@ unsafe fn unload_module(m: *mut DlModule) {
             }
         }
         modref.tlsdesc_count = 0;
-        if has_tls {
-            // TLS blocks may still be referenced from live DTVs; keep the mapping
-            // but drop the module from the symbol table so `dlsym` cannot revive it.
-            if modid < MAX_MODULES {
-                (*MODULES.as_ptr())[modid] = null_mut();
-            }
-            // Leak the `DlModule` metadata + mapping for TLS lifetime safety.
-            return;
-        }
         if modid < MAX_MODULES {
             (*MODULES.as_ptr())[modid] = null_mut();
+            shrink_module_count_if_tail(modid);
+        }
+        if has_tls {
+            // TLS blocks may still be referenced from live DTVs; keep the mapping.
+            // Leak the `DlModule` metadata + mapping for TLS lifetime safety.
+            return;
         }
         if !map_base.is_null() && map_len > 0 {
             munmap(map_base.cast(), map_len);
@@ -2142,32 +2237,40 @@ pub extern "C" fn dlclose(handle: *mut c_void) -> c_int {
     }
     let m = handle.cast::<DlModule>();
     let mut run_destructors = false;
-    let mut do_unload = false;
+    let mut owned_teardown = false;
     {
         let _g = DL_LOCK.lock();
         // SAFETY: handle came from `dlopen`.
         unsafe {
-            if (*m).refcount == 0 {
+            if (*m).refcount == 0 || (*m).unloaded {
                 set_dlerror_locked(Some(c"dlclose: invalid handle"));
                 return -1;
             }
             (*m).refcount -= 1;
             if (*m).refcount == 0 {
+                // Drop from the module table before releasing `DL_LOCK` so a
+                // concurrent `dlopen`/`find_loaded` cannot revive a dying handle.
+                let modid = (*m).modid;
+                if modid < MAX_MODULES {
+                    (*MODULES.as_ptr())[modid] = null_mut();
+                }
                 if (*m).init_done && !(*m).fini_done {
                     run_destructors = true;
                 }
-                do_unload = true;
+                // This thread owns fini+unload; a concurrent init pin would have
+                // kept refcount > 0 so we would not be here.
+                owned_teardown = true;
             }
         }
         set_dlerror_locked(None);
     }
     if run_destructors {
-        // SAFETY: module stays registered until unload; destructors must not hold `DL_LOCK`.
+        // SAFETY: exclusive teardown owner; destructors must not hold `DL_LOCK`.
         unsafe { run_fini(&mut *m) };
     }
-    if do_unload {
+    if owned_teardown {
         let _g = DL_LOCK.lock();
-        // SAFETY: last reference dropped; unload under the loader lock.
+        // SAFETY: sole teardown owner for this module.
         unsafe { unload_module(m) };
     }
     0

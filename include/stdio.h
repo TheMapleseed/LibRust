@@ -35,6 +35,7 @@ extern FILE *stdout;
 extern FILE *stderr;
 
 char *ctermid(char *s);
+/* Deprecated TOCTOU-prone APIs — prefer mkstemp(3) / mkdtemp(3). */
 char *tmpnam(char *s);
 char *tempnam(const char *dir, const char *pfx);
 FILE *fopen(const char *pathname, const char *mode);
@@ -46,6 +47,7 @@ FILE *tmpfile(void);
 FILE *tmpfile64(void);
 FILE *fmemopen(void *buf, size_t size, const char *mode);
 FILE *open_memstream(char **ptr, size_t *sizeloc);
+/* Spawns /bin/sh — refused under AT_SECURE/setuid. Prefer fork+exec without a shell. */
 FILE *popen(const char *command, const char *type);
 int pclose(FILE *stream);
 
@@ -79,6 +81,7 @@ int putchar_unlocked(int c);
 int ungetc(int c, FILE *stream);
 char *fgets(char *s, int size, FILE *stream);
 char *fgets_unlocked(char *s, int size, FILE *stream);
+/* Deprecated unbounded gets(3) — prefer fgets(3). */
 char *gets(char *s);
 int fputs(const char *s, FILE *stream);
 int fputs_unlocked(const char *s, FILE *stream);

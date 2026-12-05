@@ -125,9 +125,8 @@ unsafe extern "C" fn start_main(sp: *const usize) -> ! {
         let aux_ptr = env_end.add(1).cast::<c_ulong>();
 
         let canary = purelibc_crt_init(argc, argv, envp, aux_ptr);
-        if canary != 0 {
-            __stack_chk_guard = canary;
-        }
+        // Always overwrite the published compile-time sentinel.
+        __stack_chk_guard = if canary != 0 { canary } else { 0x0100 };
         crate::tls::init_main_tls(aux_ptr, __stack_chk_guard);
 
         let init_start = (&raw const __init_array_start).cast::<extern "C" fn()>();

@@ -393,23 +393,42 @@ struct CancelKernelSigAction {
     mask: u64,
 }
 
+/// Runs `pthread_exit` after `sigreturn`, not inside the `SIGCANCEL` handler.
+///
+/// Async cancellation must not call `pthread_exit` from signal context: cleanup
+/// handlers and TLS destructors may re-enter SpinLocks held by the interrupted
+/// critical section. Redirecting PC so exit runs post-`sigreturn` matches the
+/// deferred cancellation-point path.
+unsafe extern "C" fn async_cancel_trampoline() -> ! {
+    pthread_exit(core::ptr::without_provenance_mut(PTHREAD_CANCELED));
+}
+
 unsafe extern "C" fn sigcancel_handler(_sig: c_int, _info: *mut siginfo_t, uctx: *mut c_void) {
     // SAFETY: `current_thread_record` returns this thread's `ThreadRecord`.
     let rec = unsafe { &*current_thread_record() };
     if !rec.is_cancel_enabled() {
         return;
     }
-    if rec.cancel_async.load(Ordering::Acquire) == PTHREAD_CANCEL_ASYNCHRONOUS {
-        pthread_exit(core::ptr::without_provenance_mut(PTHREAD_CANCELED));
-    }
     if uctx.is_null() {
+        return;
+    }
+    // SAFETY: kernel passes valid `ucontext_t *` to `SA_SIGINFO` handler.
+    let uc = unsafe { &mut *uctx.cast::<ucontext_t>() };
+    if rec.cancel_async.load(Ordering::Acquire) == PTHREAD_CANCEL_ASYNCHRONOUS {
+        let entry = (async_cancel_trampoline as *const ()).addr();
+        #[cfg(target_arch = "x86_64")]
+        {
+            uc.uc_mcontext.gregs[16] = entry as c_ulong;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            uc.uc_mcontext.pc = entry as u64;
+        }
         return;
     }
     let cp_begin = (__purelibc_cp_begin as *const ()).addr();
     let cp_after = (__purelibc_cp_after as *const ()).addr();
     let cp_cancel = (__purelibc_cp_cancel as *const ()).addr();
-    // SAFETY: kernel passes valid `ucontext_t *` to `SA_SIGINFO` handler.
-    let uc = unsafe { &mut *uctx.cast::<ucontext_t>() };
     #[cfg(target_arch = "x86_64")]
     {
         let pc = uc.uc_mcontext.gregs[16] as usize;

@@ -1751,6 +1751,10 @@ fn report_showerr(flags: c_int, code: c_int) {
 
 /// Performs POSIX shell-like word expansion on `words` (`wordexp(3)`).
 ///
+/// Command substitution (`$()` / backticks) runs `/bin/sh -c` unless `WRDE_NOCMD`
+/// is set. Under secure execution, `WRDE_NOCMD` is forced so untrusted input cannot
+/// spawn a shell from a privileged process.
+///
 /// # Safety
 ///
 /// `words` must point to a valid NUL-terminated string; `p` must point to a valid `wordexp_t`.
@@ -1760,6 +1764,11 @@ pub unsafe extern "C" fn wordexp(words: *const c_char, p: *mut wordexp_t, flags:
         report_showerr(flags, WRDE_SYNTAX);
         return WRDE_SYNTAX;
     }
+    let flags = if crate::secure::is_secure_execution() {
+        flags | WRDE_NOCMD
+    } else {
+        flags
+    };
     if flags & WRDE_REUSE != 0 {
         // SAFETY: `p` is valid per caller contract.
         unsafe { wordfree(p) };

@@ -48,7 +48,7 @@ pub unsafe extern "C" fn __assert_fail(
 }
 
 /// Initializes `purelibc` process globals (`environ`, `program_invocation_*`, `auxv`)
-/// and returns a randomized stack canary from `AT_RANDOM` (or `0` when absent).
+/// and returns a randomized stack canary (never the published compile-time sentinel).
 ///
 /// Called by `purelibc_arch::crt::start_main` prior to `.init_array` and `main`.
 ///
@@ -81,10 +81,36 @@ pub unsafe extern "C" fn purelibc_crt_init(
         let rnd = auxv::getauxval(auxv::AT_RANDOM) as *const usize;
         if !rnd.is_null() {
             // Keep one NUL byte in the low byte to block C string over-reads into the canary.
-            return (*rnd) & !0xffusize;
+            let c = (*rnd) & !0xffusize;
+            if c != 0 {
+                return c;
+            }
         }
+        // `AT_RANDOM` absent/zero: reseed via `getrandom(2)` so we never keep the
+        // known compile-time `__stack_chk_guard` sentinel.
+        let mut buf = 0usize;
+        let n = pure_syscall::syscall3(
+            pure_syscall::nr::GETRANDOM,
+            (&raw mut buf) as usize,
+            core::mem::size_of::<usize>(),
+            0,
+        );
+        if n == core::mem::size_of::<usize>() as isize {
+            let c = buf & !0xffusize;
+            if c != 0 {
+                return c;
+            }
+        }
+        // Last-resort mix; still clears the low byte and forces non-zero.
+        let pid = pure_syscall::syscall0(pure_syscall::nr::GETPID) as usize;
+        let tid = pure_syscall::syscall0(pure_syscall::nr::GETTID) as usize;
+        let mut c = (pid.wrapping_mul(0x9E37_79B9)) ^ tid.wrapping_shl(16) ^ 0xA5A5_5A5A;
+        c &= !0xffusize;
+        if c == 0 {
+            c = 0x0100;
+        }
+        c
     }
-    0
 }
 
 /// Terminates the process cleanly through [`exit`] when `main` returns.

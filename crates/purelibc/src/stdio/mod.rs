@@ -11,7 +11,9 @@ use pure_syscall::{nr, syscall4, syscall5};
 use purelibc_core::fcntl::{F_APPEND, F_READ, F_WRITE, parse_fopen_mode};
 
 use crate::errno::{EBADF, EINVAL, EISDIR, ENOMEM, EOVERFLOW, get_errno, set_errno};
-use crate::fcntl::{AT_FDCWD, F_GETFL, F_SETFL, O_APPEND, fcntl, openat_raw};
+use crate::fcntl::{
+    AT_FDCWD, F_GETFL, F_SETFL, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, fcntl, openat_raw,
+};
 use crate::ffi::{SyncCell, cstr};
 use crate::malloc::{free, malloc, realloc};
 use crate::string::memcpy;
@@ -295,7 +297,7 @@ pub(crate) unsafe fn unlock_for_fork() {
 /// Flushes all open writable streams. Called by `fflush(NULL)` and `exit`.
 pub(crate) fn flush_all_streams() -> c_int {
     let mut rc = 0;
-    // SAFETY: standard streams are always valid `FILE` objects.
+    // SAFETY: standard streams are always valid `FILE` objects (never freed).
     unsafe {
         if fflush(stdout) != 0 {
             rc = EOF;
@@ -304,20 +306,24 @@ pub(crate) fn flush_all_streams() -> c_int {
             rc = EOF;
         }
     }
-    let mut snap = [0usize; MAX_OPEN_FILES];
-    let count = {
-        let reg = STREAMS.lock();
-        let n = reg.len;
-        snap[..n].copy_from_slice(&reg.slots[..n]);
-        n
-    };
-    for &addr in &snap[..count] {
+    // Hold `STREAMS` for the whole walk so `fclose` cannot unregister+free a
+    // stream while we still have its pointer. `fclose` takes the `FILE` lock
+    // before `STREAMS`, so `try_lock` skips streams mid-close without deadlock.
+    let reg = STREAMS.lock();
+    for &addr in reg.slots.iter().take(reg.len) {
         let f = core::ptr::with_exposed_provenance_mut::<FILE>(addr);
-        // SAFETY: `f` is registered as an open stream (single-threaded / locked caller).
+        // SAFETY: entry remains registered while `STREAMS` is held.
         unsafe {
-            if ((*f).flags & F_WRITE) != 0 && fflush(f) != 0 {
+            if ((*f).flags & F_WRITE) == 0 {
+                continue;
+            }
+            if !(*f).try_lock() {
+                continue;
+            }
+            if flush_unlocked(&mut *f) != 0 {
                 rc = EOF;
             }
+            (*f).unlock();
         }
     }
     rc
@@ -1358,7 +1364,15 @@ pub unsafe extern "C" fn fgets_unlocked(
     unsafe { fgets_unlocked_inner(s, size, stream) }
 }
 
+/// Linker warning for the inherently unsafe `gets` ABI (glibc/musl-compatible).
+#[cfg(feature = "export-symbols")]
+#[used]
+#[unsafe(link_section = ".gnu.warning.gets")]
+static GNU_WARNING_GETS: [u8; 57] = *b"the `gets' function is dangerous and should not be used.\0";
+
 /// Legacy POSIX `gets(3)`: reads line from `stdin` (without trailing newline) into `s`.
+///
+/// Prefer [`fgets`]. This API cannot bound the write and is refused under secure execution.
 ///
 /// # Safety
 ///
@@ -1368,8 +1382,9 @@ pub unsafe extern "C" fn gets(s: *mut c_char) -> *mut c_char {
     if s.is_null() {
         return null_mut();
     }
-    // Refuse the unbounded-write API under secure execution.
+    // Refuse the unbounded-write API under secure execution (setuid / `AT_SECURE`).
     if crate::secure::is_secure_execution() {
+        set_errno(crate::errno::EPERM);
         return null_mut();
     }
     // SAFETY: `stdin` is live static stream; `s` is valid per caller's contract.
@@ -2241,13 +2256,33 @@ fn tmp_name_entropy() -> u64 {
     }
 }
 
+/// Linker warning for the TOCTOU-prone `tmpnam` ABI.
+#[cfg(feature = "export-symbols")]
+#[used]
+#[unsafe(link_section = ".gnu.warning.tmpnam")]
+static GNU_WARNING_TMPNAM: [u8; 59] =
+    *b"the `tmpnam' function is dangerous; use `mkstemp' instead.\0";
+
+/// Linker warning for the TOCTOU-prone `tempnam` ABI.
+#[cfg(feature = "export-symbols")]
+#[used]
+#[unsafe(link_section = ".gnu.warning.tempnam")]
+static GNU_WARNING_TEMPNAM: [u8; 60] =
+    *b"the `tempnam' function is dangerous; use `mkstemp' instead.\0";
+
 /// Generates a unique temporary filename (`tmpnam(3)`).
+///
+/// Prefer [`crate::stdlib::mkstemp`]. Refused under secure execution.
 ///
 /// # Safety
 ///
 /// `s`, if non-null, must point to a writable buffer of at least `L_tmpnam` bytes.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn tmpnam(s: *mut c_char) -> *mut c_char {
+    if crate::secure::is_secure_execution() {
+        set_errno(crate::errno::EPERM);
+        return null_mut();
+    }
     let out = if s.is_null() {
         TMPNAM_BUF.as_ptr().cast::<c_char>()
     } else {
@@ -2256,10 +2291,25 @@ pub unsafe extern "C" fn tmpnam(s: *mut c_char) -> *mut c_char {
     let mut buf = [0u8; 20];
     for _ in 0..1024 {
         let len = format_tmp_name(b"/tmp", b"t", tmp_name_entropy(), &mut buf);
+        // Probe with exclusive create so a concurrent create loses the race here,
+        // then unlink so the returned name is free for the caller (POSIX TOCTOU
+        // after return remains inherent to this ABI).
         // SAFETY: `buf` is NUL-terminated.
-        if unsafe { crate::unistd::access(buf.as_ptr().cast(), crate::unistd::F_OK) } != 0 {
-            // SAFETY: `out` has `L_tmpnam` (20) writable bytes.
-            unsafe { memcpy(out.cast(), buf.as_ptr().cast(), len + 1) };
+        let fd = unsafe {
+            openat_raw(
+                AT_FDCWD,
+                buf.as_ptr().cast(),
+                O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: `fd` was just opened; `buf` is the path we created.
+            unsafe {
+                let _ = close(fd);
+                let _ = unlink(buf.as_ptr().cast());
+                memcpy(out.cast(), buf.as_ptr().cast(), len + 1);
+            }
             return out;
         }
     }
@@ -2268,18 +2318,19 @@ pub unsafe extern "C" fn tmpnam(s: *mut c_char) -> *mut c_char {
 
 /// Generates a dynamically allocated temporary filename (`tempnam(3)`).
 ///
+/// Prefer [`crate::stdlib::mkstemp`]. Refused under secure execution.
+///
 /// # Safety
 ///
 /// `dir` and `pfx`, if non-null, must point to NUL-terminated C strings.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn tempnam(dir: *const c_char, pfx: *const c_char) -> *mut c_char {
-    // Ignore attacker-controlled `TMPDIR` under secure execution (setuid/AT_SECURE).
-    let env_dir = if crate::secure::is_secure_execution() {
-        core::ptr::null()
-    } else {
-        // SAFETY: static `"TMPDIR"` literal.
-        unsafe { crate::stdlib::getenv(c"TMPDIR".as_ptr()) }
-    };
+    if crate::secure::is_secure_execution() {
+        set_errno(crate::errno::EPERM);
+        return null_mut();
+    }
+    // SAFETY: static `"TMPDIR"` literal.
+    let env_dir = unsafe { crate::stdlib::getenv(c"TMPDIR".as_ptr()) };
     // SAFETY: `env_dir` and `dir` are null or NUL-terminated per contract.
     let chosen_dir = if let Some(ed) = unsafe { cstr(env_dir) }
         && !ed.is_empty()
@@ -2306,8 +2357,22 @@ pub unsafe extern "C" fn tempnam(dir: *const c_char, pfx: *const c_char) -> *mut
     let slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
     for _ in 0..1024 {
         let _ = format_tmp_name(chosen_dir, prefix, tmp_name_entropy(), slice);
+        // Exclusive create narrows the existence race; unlink restores a free name.
         // SAFETY: `out` is NUL-terminated.
-        if unsafe { crate::unistd::access(out.cast(), crate::unistd::F_OK) } != 0 {
+        let fd = unsafe {
+            openat_raw(
+                AT_FDCWD,
+                out.cast(),
+                O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: exclusive create succeeded for this path.
+            unsafe {
+                let _ = close(fd);
+                let _ = unlink(out.cast());
+            }
             return out.cast();
         }
     }
@@ -2437,11 +2502,18 @@ static POPEN_PROCS: SpinLock<PopenRegistry> = SpinLock::new(PopenRegistry::new()
 
 /// Opens a pipe to a shell process executing `command` (`popen(3)`).
 ///
+/// Refused under secure execution (`AT_SECURE` / setuid): spawning a shell from a
+/// privileged process is an anti-pattern even after environ scrubbing.
+///
 /// # Safety
 ///
 /// `command` and `type_mode` must point to NUL-terminated C strings.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn popen(command: *const c_char, type_mode: *const c_char) -> *mut FILE {
+    if crate::secure::is_secure_execution() {
+        set_errno(crate::errno::EPERM);
+        return null_mut();
+    }
     // SAFETY: `command` and `type_mode` are NUL-terminated per caller contract.
     let (Some(_cmd), Some(mode)) = (unsafe { cstr(command) }, unsafe { cstr(type_mode) }) else {
         set_errno(EINVAL);

@@ -1162,11 +1162,13 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
 /// Holding them across `fork` ensures the child never inherits a lock owned by a
 /// thread that does not exist in the child address space.
 fn acquire_library_locks_for_fork() {
-    // Order is load-bearing: keep identical reverse unlock below.
+    // Order is load-bearing and must match runtime nesting:
+    // `dlopen` holds `DL_LOCK` then calls `malloc` (HEAP). Taking HEAP before
+    // `DL_LOCK` here would ABBA-deadlock against concurrent `dlopen`.
+    crate::dlfcn::lock_for_fork();
     purelibc_alloc::lock_heap_for_fork();
     crate::stdio::lock_for_fork();
     crate::stdlib::lock_for_fork();
-    crate::dlfcn::lock_for_fork();
     crate::netdb::lock_for_fork();
     crate::pwd::lock_for_fork();
     crate::grp::lock_for_fork();
@@ -1195,10 +1197,10 @@ unsafe fn release_library_locks_for_fork() {
         crate::grp::unlock_for_fork();
         crate::pwd::unlock_for_fork();
         crate::netdb::unlock_for_fork();
-        crate::dlfcn::unlock_for_fork();
         crate::stdlib::unlock_for_fork();
         crate::stdio::unlock_for_fork();
         purelibc_alloc::unlock_heap_for_fork();
+        crate::dlfcn::unlock_for_fork();
     }
 }
 
