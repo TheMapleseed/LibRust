@@ -20,7 +20,7 @@ pub use purelibc_core::signal::{
 };
 use purelibc_core::signal::{
     mask_for_procmask, sigaddset_safe, sigdelset_safe, sigemptyset_safe, sigfillset_safe,
-    sigismember_safe, signal_description, valid_user_signal,
+    format_signal_text, sigismember_safe, valid_user_signal,
 };
 pub use purelibc_core::types::{SigevThread, SigevUn, sigevent, sigval};
 
@@ -261,16 +261,19 @@ pub unsafe extern "C" fn sigaction(
 
 /// Installs a BSD-style simple signal handler `handler` for `signum`.
 ///
+/// Matches Linux glibc/musl `signal(2)`: the handler stays installed (not
+/// one-shot) and interrupted syscalls restart (`SA_RESTART`). Use
+/// [`siginterrupt`] or [`sigaction`] when `EINTR` visibility is required.
+///
 /// # Safety
 ///
 /// `handler` must be `SIG_DFL`, `SIG_IGN`, or an async-signal-safe `extern "C" fn(c_int)`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn signal(signum: c_int, handler: usize) -> usize {
-    // SysV / POSIX.1-2008: do not force `SA_RESTART` so callers can rely on `EINTR`.
     let act = c_sigaction {
         sa_handler: handler,
         sa_mask: sigset_t::default(),
-        sa_flags: 0,
+        sa_flags: SA_RESTART,
         sa_restorer: None,
     };
     let mut old = c_sigaction {
@@ -492,9 +495,10 @@ pub unsafe extern "C" fn psignal(sig: c_int, s: *const core::ffi::c_char) {
         // SAFETY: static byte literal.
         let _ = unsafe { crate::unistd::write(2, b": ".as_ptr().cast(), 2) };
     }
-    let desc = signal_description(sig);
-    // SAFETY: `desc` is a valid byte slice.
-    let _ = unsafe { crate::unistd::write(2, desc.as_ptr().cast(), desc.len()) };
+    let mut desc = [0u8; 64];
+    let desc_len = format_signal_text(sig, &mut desc);
+    // SAFETY: `desc[..desc_len]` is initialised text inside the local buffer.
+    let _ = unsafe { crate::unistd::write(2, desc.as_ptr().cast(), desc_len) };
     // SAFETY: static newline literal.
     let _ = unsafe { crate::unistd::write(2, b"\n".as_ptr().cast(), 1) };
 }

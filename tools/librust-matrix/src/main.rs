@@ -49,12 +49,12 @@ impl Status {
 
 fn usage() -> ! {
     eprintln!(
-        "librust-matrix — parallel LibRust check / libc-test matrix\n\
+        "librust-matrix — parallel LibRust check / glibc-tests matrix\n\
          \n\
          Environment:\n\
            PLATFORMS   space-separated Docker platforms (default: linux/arm64 linux/amd64)\n\
            COMPILERS   space-separated C compilers (default: gcc clang)\n\
-           SUITES      space-separated suites: check libc-test (default: both)\n\
+           SUITES      space-separated: check glibc-tests libc-test (default: check glibc-tests)\n\
            JOBS        max concurrent Docker cells (default: 2)\n\
            ROOT        repository root (default: parent of tools/librust-matrix)\n\
          \n\
@@ -143,6 +143,8 @@ fn extract_fail_detail(log: &str) -> String {
             l.starts_with("FAIL:")
                 || l.starts_with("error:")
                 || l.starts_with("ok: libc-test")
+                || l.starts_with("ok: glibc testsuite")
+                || l.starts_with("===== GLIBC TESTSUITE REPORT")
         })
         .collect();
     let take = lines.len().saturating_sub(3);
@@ -158,6 +160,7 @@ fn extract_fail_detail(log: &str) -> String {
 fn suite_command(suite: &str) -> Option<&'static [&'static str]> {
     match suite {
         "check" => Some(&["sh", "scripts/check.sh"]),
+        "glibc-tests" => Some(&["sh", "scripts/run-glibc-tests.sh"]),
         "libc-test" => Some(&["sh", "scripts/run-libc-test.sh"]),
         _ => None,
     }
@@ -331,7 +334,7 @@ async fn main() {
 
     let platforms_s = env::var("PLATFORMS").unwrap_or_else(|_| "linux/arm64 linux/amd64".into());
     let compilers_s = env::var("COMPILERS").unwrap_or_else(|_| "gcc clang".into());
-    let suites_s = env::var("SUITES").unwrap_or_else(|_| "check libc-test".into());
+    let suites_s = env::var("SUITES").unwrap_or_else(|_| "check glibc-tests".into());
     let jobs: usize = env::var("JOBS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -347,7 +350,9 @@ async fn main() {
     }
     for s in &suites {
         if suite_command(s).is_none() {
-            eprintln!("librust-matrix: unknown suite '{s}' (expected check or libc-test)");
+            eprintln!(
+                "librust-matrix: unknown suite '{s}' (expected check, glibc-tests, or libc-test)"
+            );
             std::process::exit(2);
         }
     }

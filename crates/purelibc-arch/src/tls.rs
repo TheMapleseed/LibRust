@@ -21,6 +21,8 @@ const AT_PHDR: usize = 3;
 const AT_PHENT: usize = 4;
 #[cfg(feature = "crt")]
 const AT_PHNUM: usize = 5;
+#[cfg(feature = "crt")]
+const AT_RANDOM: usize = 25;
 
 #[cfg(feature = "crt")]
 const PT_PHDR: u32 = 6;
@@ -103,6 +105,10 @@ static TLS_ALIGN: AtomicUsize = AtomicUsize::new(1);
 static TLS_MISALIGN: AtomicUsize = AtomicUsize::new(0);
 static TLS_MAIN_DATA: AtomicUsize = AtomicUsize::new(0);
 static STACK_GUARD: AtomicUsize = AtomicUsize::new(0x0000_0aff_0a0d_5a00);
+/// Independent PTR_MANGLE secret (`%fs:0x30` / process-wide for aarch64 asm).
+/// Never derived from the stack canary. `no_mangle` so setjmp asm can load it.
+#[unsafe(no_mangle)]
+static POINTER_GUARD: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
@@ -162,6 +168,57 @@ pub unsafe fn free_thread_tls(base: *mut c_void, len: usize) {
         if !(-4095..0).contains(&raw) {
             purelibc_core::mman::anon_mmap_release(len);
         }
+    }
+}
+
+/// Stores the calling thread's `pthread` control block pointer in the TCB
+/// (signal-safe self lookup without taking process locks).
+pub fn set_pthread_self(ptr: usize) {
+    let tp = current_thread_pointer();
+    if tp == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // `X86TcbHead.sysinfo` at offset 0x20 — unused by purelibc otherwise.
+        // SAFETY: `tp` points at a live TCB for this thread.
+        unsafe {
+            core::ptr::write((tp + 0x20) as *mut usize, ptr);
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Second word of the 16-byte TCB (`tp+8`); first word holds the DTV pointer.
+        // SAFETY: `tp` points at a live TCB for this thread.
+        unsafe {
+            core::ptr::write((tp + 8) as *mut usize, ptr);
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = ptr;
+    }
+}
+
+/// Reads the TCB-cached `pthread` control block pointer (0 if unset / no TP).
+pub fn get_pthread_self() -> usize {
+    let tp = current_thread_pointer();
+    if tp == 0 {
+        return 0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `tp` points at a live TCB for this thread.
+        unsafe { core::ptr::read((tp + 0x20) as *const usize) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: `tp` points at a live TCB for this thread.
+        unsafe { core::ptr::read((tp + 8) as *const usize) }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        0
     }
 }
 
@@ -249,9 +306,64 @@ fn current_thread_pointer() -> usize {
 ///
 /// `auxv` must point to the valid kernel-supplied auxiliary vector during single-threaded
 /// process startup before `.init_array` or `main` run.
+/// Seeds [`POINTER_GUARD`] from independent entropy (never a transform of the canary).
+///
+/// # Safety
+///
+/// `auxv` must be the kernel-supplied auxiliary vector (or null).
+#[cfg(feature = "crt")]
+unsafe fn seed_pointer_guard(auxv: *const core::ffi::c_ulong, stack_guard: usize) -> usize {
+    if !auxv.is_null() {
+        for idx in 0..256 {
+            // SAFETY: kernel-supplied auxiliary vector terminates with `AT_NULL`.
+            let (kind, val) =
+                unsafe { (*auxv.add(2 * idx) as usize, *auxv.add(2 * idx + 1) as usize) };
+            if kind == AT_NULL {
+                break;
+            }
+            if kind == AT_RANDOM && val != 0 {
+                // `AT_RANDOM` is 16 bytes; canary uses the first word, pointer
+                // guard uses the second so the two secrets stay independent.
+                // SAFETY: kernel guarantees 16 readable random bytes at `AT_RANDOM`.
+                let pg = unsafe { *(val as *const usize).add(1) };
+                if pg != 0 && pg != stack_guard {
+                    return pg;
+                }
+            }
+        }
+    }
+    for _ in 0..8 {
+        let mut buf = 0usize;
+        // SAFETY: stack buffer for `getrandom`.
+        let n = unsafe {
+            pure_syscall::syscall3(
+                nr::GETRANDOM,
+                (&raw mut buf) as usize,
+                core::mem::size_of::<usize>(),
+                0,
+            )
+        };
+        if n == core::mem::size_of::<usize>() as isize && buf != 0 && buf != stack_guard {
+            return buf;
+        }
+    }
+    // Fail closed: a known pointer guard is worse than aborting at startup.
+    let msg = b"*** purelibc: cannot obtain pointer guard entropy ***\n";
+    // SAFETY: write diagnostic then terminate.
+    unsafe {
+        let _ = pure_syscall::syscall3(nr::WRITE, 2, msg.as_ptr() as usize, msg.len());
+        loop {
+            let _ = pure_syscall::syscall1(nr::EXIT_GROUP, 127);
+        }
+    }
+}
+
 #[cfg(feature = "crt")]
 pub(crate) unsafe fn init_main_tls(auxv: *const core::ffi::c_ulong, stack_guard: usize) {
     STACK_GUARD.store(stack_guard, Ordering::Release);
+    // SAFETY: `auxv` is the kernel-supplied vector at process startup.
+    let pointer_guard = unsafe { seed_pointer_guard(auxv, stack_guard) };
+    POINTER_GUARD.store(pointer_guard, Ordering::Release);
 
     let mut phdr_addr = 0usize;
     let mut phent = 0usize;
@@ -392,7 +504,7 @@ fn alloc_thread_tls_inner(stack_guard: usize, is_main: bool) -> Option<ThreadTls
                 FALLBACK_TCB.tcb = tcb_ptr;
                 FALLBACK_TCB.self_ptr = tcb_ptr;
                 FALLBACK_TCB.stack_guard = stack_guard;
-                FALLBACK_TCB.pointer_guard = stack_guard.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
+                FALLBACK_TCB.pointer_guard = POINTER_GUARD.load(Ordering::Acquire);
             }
             return Some(ThreadTls {
                 tp: tcb_ptr,
@@ -445,7 +557,7 @@ fn alloc_thread_tls_inner(stack_guard: usize, is_main: bool) -> Option<ThreadTls
             head.gscope_flag = 0;
             head.sysinfo = 0;
             head.stack_guard = stack_guard;
-            head.pointer_guard = stack_guard.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
+            head.pointer_guard = POINTER_GUARD.load(Ordering::Acquire);
         }
         Some(ThreadTls {
             tp,

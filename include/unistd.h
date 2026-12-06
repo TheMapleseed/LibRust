@@ -5,6 +5,7 @@
 #include <bits/types.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/cdefs.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -290,9 +291,15 @@ int issetugid(void);
 int setuid(uid_t uid);
 int seteuid(uid_t uid);
 int setreuid(uid_t ruid, uid_t euid);
+int setresuid(uid_t ruid, uid_t euid, uid_t suid);
+int getresuid(uid_t *ruid, uid_t *euid, uid_t *suid);
 int setgid(gid_t gid);
 int setegid(gid_t gid);
 int setregid(gid_t rgid, gid_t egid);
+int setresgid(gid_t rgid, gid_t egid, gid_t sgid);
+int getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid);
+int unshare(int flags);
+int setns(int fd, int nstype);
 pid_t getpgid(pid_t pid);
 int setpgid(pid_t pid, pid_t pgid);
 pid_t getpgrp(void);
@@ -349,6 +356,10 @@ int fsync(int fd);
 int fdatasync(int fd);
 void sync(void);
 int syncfs(int fd);
+#define LINUX_REBOOT_MAGIC1 0xfee1dead
+#define LINUX_REBOOT_MAGIC2 672274793
+int reboot(int cmd);
+int klogctl(int type, char *bufp, int len);
 int lockf(int fd, int cmd, off_t len);
 
 pid_t fork(void);
@@ -384,6 +395,8 @@ size_t confstr(int name, char *buf, size_t len);
 long gethostid(void);
 int gethostname(char *name, size_t len);
 int sethostname(const char *name, size_t len);
+int getdomainname(char *name, size_t len);
+int setdomainname(const char *name, size_t len);
 char *getlogin(void);
 int getlogin_r(char *buf, size_t bufsize);
 int getgroups(int size, gid_t list[]);
@@ -394,6 +407,18 @@ void swab(const void *from, void *to, ssize_t n);
 char *crypt(const char *key, const char *salt);
 void encrypt(char block[64], int edflag);
 long syscall(long number, ...);
+
+#if defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE)
+/* Retries EXPRESSION while it fails with EINTR (glibc <unistd.h>). */
+#define TEMP_FAILURE_RETRY(expression)                                   \
+    (__extension__({                                                     \
+        long int __retry_result;                                         \
+        do {                                                             \
+            __retry_result = (long int)(expression);                     \
+        } while (__retry_result == -1L && errno == EINTR);               \
+        __retry_result;                                                  \
+    }))
+#endif
 
 #ifdef __cplusplus
 }

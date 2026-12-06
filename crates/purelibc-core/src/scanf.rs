@@ -2,8 +2,10 @@
 
 use core::ffi::c_int;
 
-use crate::strtod::parse_f64_slice;
-use crate::strtol::parse_u64_slice;
+use crate::errno::EINVAL;
+use crate::ldbl::LongDouble;
+use crate::strtod::{parse_f64_slice, parse_ldbl_slice};
+use crate::strtol::parse_u64_slice_ex;
 
 #[inline]
 const fn is_c_space(b: u8) -> bool {
@@ -51,14 +53,22 @@ pub trait ScanOut {
     fn assign_int(&mut self, len: ScanLen, val: u64);
     /// Stores a `%p` address into the next `*mut usize` argument.
     fn assign_ptr(&mut self, val: usize);
-    /// Stores an `f32` or `f64` into the next argument matching `len`.
+    /// Stores an `f32` or `f64` into the next argument matching `len` (not `L`).
     fn assign_float(&mut self, len: ScanLen, val: f64);
+    /// Stores ABI `long double` for `%Lf` / `ScanLen::CapL`.
+    fn assign_ldbl(&mut self, val: LongDouble);
     /// Consumes the next string/character destination pointer when `!suppress`.
     fn begin_bytes(&mut self, suppress: bool);
     /// Writes byte `b` at index `idx` of the active byte buffer (no-op if suppressed/null).
     fn write_byte(&mut self, idx: usize, b: u8);
     /// Optionally writes trailing NUL at `nul_idx` and clears active buffer.
     fn finish_bytes(&mut self, nul_at: Option<usize>);
+    /// Called when a format-string error (e.g. invalid `%wN` width) is detected.
+    /// The scan stops at this point; `errno` is the error code (EINVAL).
+    /// Default no-op; overriders should record it and check with `format_errno`.
+    fn signal_format_error(&mut self, _errno: c_int) {}
+    /// Returns the errno code from a previous `signal_format_error` call, or 0.
+    fn format_errno(&self) -> c_int { 0 }
 }
 
 /// Pure safe C11 `scanf` core. Returns `None` for `EOF`, `Some(assigned)` otherwise.
@@ -75,6 +85,22 @@ pub fn scanf_core_limited(
     fmt: &[u8],
     out: &mut dyn ScanOut,
     default_str_width: usize,
+) -> Option<c_int> {
+    scanf_core_c23(src, fmt, out, default_str_width, false)
+}
+
+/// Core scanf with C23 mode control.
+///
+/// When `c23` is `true` (the `__isoc23_*` entry points, i.e. `_ISOC23_SOURCE`),
+/// `%i` / `%x`-style integer conversions accept the `0b` / `0B` binary prefix.
+/// `%b` / `%B` always accept it. When `c23` is `false`, `0b` is not a prefix and
+/// scanning stops after the leading `0`, matching pre-C23 glibc behavior.
+pub fn scanf_core_c23(
+    src: &mut dyn ScanSource,
+    fmt: &[u8],
+    out: &mut dyn ScanOut,
+    default_str_width: usize,
+    c23: bool,
 ) -> Option<c_int> {
     let mut fi = 0usize;
     let mut assigned: c_int = 0;
@@ -140,7 +166,14 @@ pub fn scanf_core_limited(
             fi += 1;
         }
         if has_w {
-            width = Some(wval);
+            // Skip POSIX positional-argument selector `N$` (we don't reorder
+            // args, but still need to validate the rest of the specifier).
+            if fi < fmt.len() && fmt[fi] == b'$' {
+                fi += 1;
+                // Discard the positional index; treat as if no width was given.
+            } else {
+                width = Some(wval);
+            }
         }
 
         let len_mod = if fi < fmt.len() {
@@ -178,6 +211,34 @@ pub fn scanf_core_limited(
                 b'L' => {
                     fi += 1;
                     ScanLen::CapL
+                }
+                // C23 width-exact (`%w8`, `%w16`, `%w32`, `%w64`) and
+                // fast-width (`%wf8`, `%wf16`, `%wf32`, `%wf64`) length modifiers.
+                // On LP64 (aarch64/x86_64 Linux):
+                //   exact widths map to standard length modifiers;
+                //   fast widths ≥ 16 are `long` (64 bit) per glibc LP64 definition.
+                b'w' => {
+                    fi += 1;
+                    let fast = fi < fmt.len() && fmt[fi] == b'f';
+                    if fast { fi += 1; }
+                    let mut n_bits = 0u32;
+                    while fi < fmt.len() && fmt[fi].is_ascii_digit() {
+                        n_bits = n_bits.saturating_mul(10)
+                            .saturating_add(u32::from(fmt[fi] - b'0'));
+                        fi += 1;
+                    }
+                    match (fast, n_bits) {
+                        (false, 8)  | (true, 8)  => ScanLen::Hh,
+                        (false, 16)              => ScanLen::H,
+                        (false, 32)              => ScanLen::None,
+                        (false, 64) | (true, 64) => ScanLen::Ll,
+                        (true, 16)  | (true, 32) => ScanLen::Ll, // int_fast16/32_t = long (LP64)
+                        _ => {
+                            // Invalid %wN or %wfN width — C23 requires EINVAL.
+                            out.signal_format_error(EINVAL);
+                            return Some(assigned);
+                        }
+                    }
                 }
                 _ => ScanLen::None,
             }
@@ -330,11 +391,12 @@ pub fn scanf_core_limited(
                     assigned += 1;
                 }
             }
-            b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'p' => {
+            b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'p' | b'b' | b'B' => {
                 let base: c_int = match spec {
                     b'd' | b'u' => 10,
                     b'o' => 8,
                     b'x' | b'X' | b'p' => 16,
+                    b'b' | b'B' => 2,
                     _ => 0,
                 };
                 let signed = matches!(spec, b'd' | b'i');
@@ -351,7 +413,7 @@ pub fn scanf_core_limited(
                 }
                 let mut cur_base = if base == 0 { 10 } else { base };
                 let mut saw_digit = false;
-                if (base == 0 || base == 16) && len < max_w && src.peek() == Some(b'0') {
+                if (base == 0 || base == 16 || base == 2) && len < max_w && src.peek() == Some(b'0') {
                     let z = src.next().unwrap();
                     buf[len] = z;
                     len += 1;
@@ -359,13 +421,24 @@ pub fn scanf_core_limited(
                     if len < max_w
                         && let Some(x) = src.peek()
                         && (x == b'x' || x == b'X')
+                        && (base == 0 || base == 16)
                     {
                         let xch = src.next().unwrap();
                         buf[len] = xch;
                         len += 1;
                         cur_base = 16;
-                        // `"0x"` requires at least one following hex digit within `max_w`;
-                        // per C99/C11 fscanf, `"0x"` itself stays consumed on matching failure.
+                        // `"0x"` requires at least one following hex digit within `max_w`.
+                        saw_digit = false;
+                    } else if len < max_w
+                        && let Some(x) = src.peek()
+                        && (x == b'b' || x == b'B')
+                        && ((base == 0 && c23) || base == 2)
+                    {
+                        // C23: `0b`/`0B` prefix for binary (C23 `%i`, or `%b`).
+                        let bch = src.next().unwrap();
+                        buf[len] = bch;
+                        len += 1;
+                        cur_base = 2;
                         saw_digit = false;
                     } else if base == 0 {
                         cur_base = 8;
@@ -376,7 +449,8 @@ pub fn scanf_core_limited(
                         break;
                     };
                     let ok = match cur_base {
-                        8 => (b'0'..=b'7').contains(&b),
+                        2  => b == b'0' || b == b'1',
+                        8  => (b'0'..=b'7').contains(&b),
                         10 => b.is_ascii_digit(),
                         16 => b.is_ascii_hexdigit(),
                         _ => false,
@@ -391,7 +465,8 @@ pub fn scanf_core_limited(
                 if !saw_digit {
                     return Some(assigned);
                 }
-                let parsed = parse_u64_slice(&buf[..len], base, signed);
+                // Allow the `0b`/`0B` prefix only when we consumed it above.
+                let parsed = parse_u64_slice_ex(&buf[..len], base, signed, cur_base == 2);
                 if parsed.consumed != len {
                     return Some(assigned);
                 }
@@ -499,22 +574,42 @@ pub fn scanf_core_limited(
                         // whereas POSIX `strtod` accepts `0x1` without `p`. Both `parse_f64_slice` handle it!
                     }
                 }
-                let parsed = parse_f64_slice(&buf[..len]);
-                let used = parsed.consumed;
-                if used != len || used == 0 {
-                    if used > 0 && used < len {
-                        let mut j = len;
-                        while j > used {
-                            j -= 1;
-                            src.push_back(buf[j]);
+                if len_mod == ScanLen::CapL {
+                    let parsed = parse_ldbl_slice(&buf[..len]);
+                    let used = parsed.consumed;
+                    if used != len || used == 0 {
+                        if used > 0 && used < len {
+                            let mut j = len;
+                            while j > used {
+                                j -= 1;
+                                src.push_back(buf[j]);
+                            }
+                        } else {
+                            return Some(assigned);
                         }
-                    } else {
-                        return Some(assigned);
                     }
-                }
-                if !suppress {
-                    out.assign_float(len_mod, parsed.value);
-                    assigned += 1;
+                    if !suppress {
+                        out.assign_ldbl(parsed.value);
+                        assigned += 1;
+                    }
+                } else {
+                    let parsed = parse_f64_slice(&buf[..len]);
+                    let used = parsed.consumed;
+                    if used != len || used == 0 {
+                        if used > 0 && used < len {
+                            let mut j = len;
+                            while j > used {
+                                j -= 1;
+                                src.push_back(buf[j]);
+                            }
+                        } else {
+                            return Some(assigned);
+                        }
+                    }
+                    if !suppress {
+                        out.assign_float(len_mod, parsed.value);
+                        assigned += 1;
+                    }
                 }
             }
             _ => return Some(assigned),

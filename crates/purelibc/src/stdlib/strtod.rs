@@ -2,7 +2,7 @@
 //! core parsing to [`purelibc_core::strtod`] and `long double` ABI shims to
 //! [`purelibc_arch::ldbl`].
 
-use core::ffi::c_char;
+use core::ffi::{c_char, c_int};
 
 #[cfg(target_arch = "x86_64")]
 pub use purelibc_arch::ldbl::purelibc_strtold_bytes;
@@ -36,6 +36,73 @@ unsafe fn parse_f64_core(nptr: *const c_char, endptr: *mut *mut c_char) -> f64 {
 pub unsafe extern "C" fn strtod(nptr: *const c_char, endptr: *mut *mut c_char) -> f64 {
     // SAFETY: forwarded with caller's invariants.
     unsafe { parse_f64_core(nptr, endptr) }
+}
+
+/// `strtof32` (TS 18661-3 / C23): same as [`strtof`] for binary32.
+///
+/// # Safety
+///
+/// See [`strtod`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strtof32(nptr: *const c_char, endptr: *mut *mut c_char) -> f32 {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { strtof(nptr, endptr) }
+}
+
+/// `strtof64` / `strtof32x` (TS 18661-3 / C23): same as [`strtod`] for binary64.
+///
+/// # Safety
+///
+/// See [`strtod`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strtof64(nptr: *const c_char, endptr: *mut *mut c_char) -> f64 {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { strtod(nptr, endptr) }
+}
+
+/// `strtof32x` (TS 18661-3 / C23): same as [`strtod`].
+///
+/// # Safety
+///
+/// See [`strtod`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strtof32x(nptr: *const c_char, endptr: *mut *mut c_char) -> f64 {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { strtod(nptr, endptr) }
+}
+
+/// glibc-internal `__strtof_internal`: `strtof` with a locale-grouping flag.
+///
+/// The flag only enables thousands-separator grouping in non-C locales. The
+/// locale model here has no grouping rules, so the flag does not change parsing.
+///
+/// # Safety
+///
+/// See [`strtod`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strtof_internal(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    _group: c_int,
+) -> f32 {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { strtof(nptr, endptr) }
+}
+
+/// glibc-internal `__strtod_internal`: `strtod` with a locale-grouping flag (see
+/// [`__strtof_internal`]).
+///
+/// # Safety
+///
+/// See [`strtod`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strtod_internal(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    _group: c_int,
+) -> f64 {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { strtod(nptr, endptr) }
 }
 
 /// Converts string `nptr` to `float` (`strtof(3)`).

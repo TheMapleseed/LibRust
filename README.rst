@@ -3,23 +3,36 @@ LibRust
 ==========
 
 **LibRust** (crate family **purelibc**) is a Linux C standard library written in
-Rust on raw system calls. It is intended as a **drop-in static libc** for
-freestanding and fully static Linux programs: no glibc, no musl, and no
-``libc`` crate in the final link.
+Rust on raw system calls. It is a **drop-in replacement for the system libc**
+for freestanding Linux programs: ISO C, POSIX, and the common Linux userspace
+ABI, delivered as a **static archive** — no glibc, no musl, and no ``libc``
+crate in the final link.
 
 Status
 ======
 
 - **Target OS:** Linux only (``x86_64`` and ``aarch64``).
+- **Completeness goal:** public Linux libc drop-in (ISO C + POSIX + common
+  Linux userspace; not glibc-private ``_IO_*`` / RPC / loadable NSS ``.so``).
+  Headers under ``include/``; required-symbol contract in
+  ``abi/drop-in-required.kdl``. That KDL is a growing checklist, not proof that
+  every historical libc API already exists or has been behaviorally verified.
 - **Host OS for development:** any machine with Docker (including macOS). Purelibc
   has no macOS/Windows syscall ABI; all builds and tests run in Linux containers
   or on Linux CI runners.
-- **Compliance gate:** upstream `libc-test`_ plus the in-repo ``scripts/check.sh``
-  suite. Latest local matrix results are recorded in ``TEST_RESULTS.kdl``.
+- **Formal compliance driver:** the **GNU C Library testsuite**
+  (``scripts/run-glibc-tests.sh``) — upstream glibc ``tst-*.c`` / ``test-*.c``
+  sources compiled and run against purelibc. This is the suite that validates
+  glibc itself; it is the bar for glibc/libc behavioral compliance here.
+- **Engineering checks (not the compliance claim):** ``scripts/check.sh``
+  (format/clippy/unit tests, link purity, symbol checklist). Optional
+  portable `libc-test`_ remains available but is **not** the glibc formal suite.
+  Latest local matrix results are recorded in ``TEST_RESULTS.kdl``.
 - **Compilers exercised:** GCC and Clang, on both ``linux/arm64`` and
   ``linux/amd64``.
 
 .. _libc-test: https://repo.or.cz/libc-test.git
+.. _glibc: https://sourceware.org/glibc/
 
 What you get
 ============
@@ -45,9 +58,12 @@ Non-goals
 
 - Native macOS, iOS, Windows, or WASI libc.
 - Shipping a dynamic ``libc.so`` / ELF interpreter as the primary product.
-- Bit-identical glibc internals (we aim for **ABI/behavior** compatibility for
-  the surfaces libc-test and the headers cover).
-- Replacing every GNU extension under the sun on day one.
+- glibc-private surfaces: ``_IO_*``, RPC/NIS, loadable NSS plugin ``.so``
+  modules (``nsswitch.conf`` ``files``/``dns``/``compat`` are honored), versioned
+  ``GLIBC_*`` binary drop-in of ``libc.so.6``.
+- Bit-identical glibc/musl internals. The product is a **Linux libc drop-in**
+  for C programs (headers + archive + libc-test), not a Rust ``libc`` crate
+  substitute and not a musl fork.
 
 Repository layout
 =================
@@ -155,17 +171,30 @@ ELF audits, multi-file C11 integration via ``purelibc-cc``, and related gates::
    ./scripts/in-docker.sh sh scripts/check.sh
    PLATFORM=linux/amd64 ./scripts/in-docker.sh sh scripts/check.sh
 
-Upstream libc-test
-------------------
+GNU C Library testsuite (formal compliance)
+-------------------------------------------
+
+::
+
+   PURELIBC_CC_HOST=gcc   ./scripts/in-docker.sh sh scripts/run-glibc-tests.sh
+   PURELIBC_CC_HOST=clang ./scripts/in-docker.sh sh scripts/run-glibc-tests.sh
+
+Clones upstream `glibc`_ into ``$CARGO_TARGET_DIR/glibc`` (first run), compiles
+its ``tst-*.c`` / ``test-*.c`` sources with ``purelibc-cc`` plus the support
+shim under ``scripts/glibc-test/``, and writes ``PASS`` / ``FAIL`` /
+``BUILD-FAIL`` / ``UNSUPPORTED`` lines to
+``$CARGO_TARGET_DIR/glibc-test-run/REPORT``.
+
+Optional: portable libc-test
+----------------------------
 
 ::
 
    PURELIBC_CC_HOST=gcc   ./scripts/in-docker.sh sh scripts/run-libc-test.sh
    PURELIBC_CC_HOST=clang ./scripts/in-docker.sh sh scripts/run-libc-test.sh
 
-The harness builds a tmpfs root, drops privileges, and runs the suite under
-``unshare`` / ``pivot_root`` so ``statvfs("/")`` and ``RLIMIT_NPROC`` behave as
-the tests expect.
+Portable ISO/POSIX suite (historically maintained alongside musl). Useful, but
+**not** a substitute for the glibc testsuite above.
 
 Full matrix (what ``TEST_RESULTS.kdl`` records)
 -----------------------------------------------
@@ -186,11 +215,11 @@ Default matrix:
 
 - platforms: ``linux/arm64``, ``linux/amd64``
 - compilers: ``gcc``, ``clang``
-- suites: ``check``, ``libc-test``
+- suites: ``check``, ``glibc-tests`` (add ``libc-test`` optionally)
 
 Override with environment variables::
 
-   PLATFORMS="linux/amd64" COMPILERS="clang" SUITES="libc-test" JOBS=4 \
+   PLATFORMS="linux/amd64" COMPILERS="clang" SUITES="glibc-tests" JOBS=4 \
      ./scripts/run-test-matrix.sh
 
 Results are written to **``TEST_RESULTS.kdl``** at the repository root.

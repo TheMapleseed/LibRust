@@ -26,6 +26,8 @@ pub const TIOCSPGRP: c_ulong = 0x5410;
 pub const TIOCGWINSZ: c_ulong = 0x5413;
 /// Window size set (`TIOCSWINSZ`).
 pub const TIOCSWINSZ: c_ulong = 0x5414;
+/// Make this the controlling terminal (`TIOCSCTTY`).
+pub const TIOCSCTTY: c_ulong = 0x540e;
 /// Readable bytes query (`FIONREAD`).
 pub const FIONREAD: c_ulong = 0x541b;
 /// Non-blocking I/O mode toggle (`FIONBIO`).

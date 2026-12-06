@@ -341,6 +341,11 @@ impl Expander {
                 }
             }
         }
+        // Under AT_SECURE / setuid, never expand attacker-controlled environ
+        // (overlay assignments from the expansion itself remain allowed).
+        if crate::secure::is_secure_execution() {
+            return None;
+        }
         let mut key = ByteBuf::new();
         if key.extend(name).is_err() {
             return None;

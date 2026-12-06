@@ -32,7 +32,20 @@ pub struct ParsedInt {
 }
 
 /// Parses an integer according to POSIX `strtol`/`strtoul` rules.
+///
+/// When `allow_binary` is `true` (C23 / `__isoc23_strtol`), accepts the `0b`/`0B`
+/// prefix in bases 0 and 2. Pre-C23 `strtol` passes `false`.
 pub fn parse_u64_slice(bytes: &[u8], base: c_int, signed: bool) -> ParsedInt {
+    parse_u64_slice_ex(bytes, base, signed, false)
+}
+
+/// Like [`parse_u64_slice`], with explicit C23 binary-prefix control.
+pub fn parse_u64_slice_ex(
+    bytes: &[u8],
+    base: c_int,
+    signed: bool,
+    allow_binary: bool,
+) -> ParsedInt {
     if base != 0 && !(2..=36).contains(&base) {
         return ParsedInt {
             value: 0,
@@ -60,6 +73,16 @@ pub fn parse_u64_slice(bytes: &[u8], base: c_int, signed: bool) -> ParsedInt {
         && digit_val(bytes[i + 2], 16).is_some()
     {
         rbase = 16;
+        i += 2;
+    } else if allow_binary
+        && (rbase == 0 || rbase == 2)
+        && i + 2 < bytes.len()
+        && bytes[i] == b'0'
+        && (bytes[i + 1] == b'b' || bytes[i + 1] == b'B')
+        && digit_val(bytes[i + 2], 2).is_some()
+    {
+        // C23 binary integer constant prefix (`0b` / `0B`).
+        rbase = 2;
         i += 2;
     } else if rbase == 0 {
         rbase = if i < bytes.len() && bytes[i] == b'0' {
@@ -145,5 +168,25 @@ mod tests {
         let ov = parse_u64_slice(b"9999999999999999999999", 10, true);
         assert_eq!(ov.value as i64, i64::MAX);
         assert_eq!(ov.errno, Some(ERANGE));
+    }
+
+    #[test]
+    fn parse_c23_binary_prefix() {
+        // Pre-C23: `0b` is not a prefix.
+        let pre = parse_u64_slice(b"0b101", 0, true);
+        assert_eq!(pre.value, 0);
+        assert_eq!(pre.consumed, 1);
+
+        let bare = parse_u64_slice_ex(b"0b", 0, true, true);
+        assert_eq!(bare.value, 0);
+        assert_eq!(bare.consumed, 1); // only the `0`; `b` is not a digit
+
+        let p = parse_u64_slice_ex(b"0b101", 0, true, true);
+        assert_eq!(p.value, 5);
+        assert_eq!(p.consumed, 5);
+
+        let p2 = parse_u64_slice_ex(b"-0B11111", 2, true, true);
+        assert_eq!(p2.value as i64, -31);
+        assert_eq!(p2.consumed, 8);
     }
 }

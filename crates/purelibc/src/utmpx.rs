@@ -1,6 +1,6 @@
 //! User accounting database (`<utmpx.h>`).
 
-use core::ffi::{CStr, c_char, c_int, c_short};
+use core::ffi::{CStr, c_char, c_int, c_short, c_uint};
 use core::ptr::null_mut;
 
 use purelibc_alloc::sync::Mutex;
@@ -59,18 +59,28 @@ pub struct utmpx {
     pub ut_host: [c_char; 256],
     /// Exit status.
     pub ut_exit: __exit_status,
-    /// Session ID.
+    /// Session ID (`int` + pad so `ut_tv` is 8-byte aligned on Linux).
+    #[cfg(target_endian = "little")]
+    pub ut_session: c_int,
+    /// Explicit pad for little-endian Linux `utmpx` layout.
+    #[cfg(target_endian = "little")]
+    pub __ut_pad2: c_int,
+    /// Explicit pad for big-endian Linux `utmpx` layout.
+    #[cfg(target_endian = "big")]
+    pub __ut_pad2: c_int,
+    /// Session ID (big-endian layout).
+    #[cfg(target_endian = "big")]
     pub ut_session: c_int,
     /// Timestamp (`struct timeval`).
     pub ut_tv: timeval,
-    /// IPv6 address.
-    pub ut_addr_v6: [c_int; 4],
+    /// IPv6 address words.
+    pub ut_addr_v6: [c_uint; 4],
     /// Reserved.
     pub __unused: [c_char; 20],
 }
 
 impl utmpx {
-    const fn zeroed() -> Self {
+    pub(crate) const fn zeroed() -> Self {
         Self {
             ut_type: 0,
             __ut_pad1: 0,
@@ -83,6 +93,13 @@ impl utmpx {
                 __e_termination: 0,
                 __e_exit: 0,
             },
+            #[cfg(target_endian = "little")]
+            ut_session: 0,
+            #[cfg(target_endian = "little")]
+            __ut_pad2: 0,
+            #[cfg(target_endian = "big")]
+            __ut_pad2: 0,
+            #[cfg(target_endian = "big")]
             ut_session: 0,
             ut_tv: timeval {
                 tv_sec: 0,
@@ -93,6 +110,15 @@ impl utmpx {
         }
     }
 }
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    // Trailing alignment to 8 makes the on-disk Linux record 400 bytes.
+    assert!(size_of::<utmpx>() == 400);
+    assert!(align_of::<utmpx>() >= 8);
+    assert!(offset_of!(utmpx, ut_tv) % 8 == 0);
+    assert!(offset_of!(utmpx, ut_session) == 336);
+};
 
 struct UtmpxState {
     fd: c_int,

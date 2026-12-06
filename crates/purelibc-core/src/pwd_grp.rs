@@ -176,6 +176,124 @@ pub fn group_has_member(members_raw: &[u8], user: &[u8]) -> bool {
     members_raw.split(|&b| b == b',').any(|m| m == user)
 }
 
+/// Shadow password database entry (`struct spwd`, `<shadow.h>`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct spwd {
+    /// Login name.
+    pub sp_namp: *mut c_char,
+    /// Encrypted password.
+    pub sp_pwdp: *mut c_char,
+    /// Days since 1970-01-01 of last password change.
+    pub sp_lstchg: crate::types::c_long,
+    /// Days before password may be changed.
+    pub sp_min: crate::types::c_long,
+    /// Days after which password must be changed.
+    pub sp_max: crate::types::c_long,
+    /// Days before password expiry to warn.
+    pub sp_warn: crate::types::c_long,
+    /// Days after expiry until account is disabled.
+    pub sp_inact: crate::types::c_long,
+    /// Days since 1970-01-01 when account expires.
+    pub sp_expire: crate::types::c_long,
+    /// Reserved flags.
+    pub sp_flag: crate::types::c_ulong,
+}
+
+/// Borrowed slices parsed from a single `/etc/shadow` line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowEntry<'a> {
+    /// Login name.
+    pub name: &'a [u8],
+    /// Encrypted password.
+    pub passwd: &'a [u8],
+    /// Last change day.
+    pub lstchg: crate::types::c_long,
+    /// Minimum days.
+    pub min: crate::types::c_long,
+    /// Maximum days.
+    pub max: crate::types::c_long,
+    /// Warn days.
+    pub warn: crate::types::c_long,
+    /// Inactive days.
+    pub inact: crate::types::c_long,
+    /// Expire day.
+    pub expire: crate::types::c_long,
+    /// Flags.
+    pub flag: crate::types::c_ulong,
+}
+
+fn parse_long_field(bytes: &[u8]) -> Option<crate::types::c_long> {
+    if bytes.is_empty() {
+        return Some(-1);
+    }
+    let mut val: crate::types::c_long = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val
+            .checked_mul(10)?
+            .checked_add(crate::types::c_long::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+fn parse_ulong_field(bytes: &[u8]) -> Option<crate::types::c_ulong> {
+    if bytes.is_empty() {
+        return Some(crate::types::c_ulong::MAX);
+    }
+    let mut val: crate::types::c_ulong = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val
+            .checked_mul(10)?
+            .checked_add(crate::types::c_ulong::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+/// Parses one colon-delimited `/etc/shadow` line.
+#[must_use]
+pub fn parse_shadow_line(raw: &[u8]) -> Option<ShadowEntry<'_>> {
+    let line = strip_cr(raw);
+    if line.is_empty() || line[0] == b'#' {
+        return None;
+    }
+    let mut fields = [b"".as_slice(); 9];
+    let mut idx = 0usize;
+    for part in line.split(|&b| b == b':') {
+        if idx >= fields.len() {
+            return None;
+        }
+        fields[idx] = part;
+        idx += 1;
+    }
+    if idx < 9 {
+        // Trailing empty fields may be omitted; pad.
+        while idx < 9 {
+            fields[idx] = b"";
+            idx += 1;
+        }
+    }
+    if fields[0].is_empty() {
+        return None;
+    }
+    Some(ShadowEntry {
+        name: fields[0],
+        passwd: fields[1],
+        lstchg: parse_long_field(fields[2])?,
+        min: parse_long_field(fields[3])?,
+        max: parse_long_field(fields[4])?,
+        warn: parse_long_field(fields[5])?,
+        inact: parse_long_field(fields[6])?,
+        expire: parse_long_field(fields[7])?,
+        flag: parse_ulong_field(fields[8])?,
+    })
+}
+
 /// Copies up to `out.len() - 1` bytes and NUL-terminates; returns `Err(())` if insufficient.
 pub fn pack_cstr_into(buf: &mut [u8], offset: &mut usize, src: &[u8]) -> Result<usize, c_int> {
     let start = *offset;
@@ -198,6 +316,9 @@ const _: () = {
     assert!(size_of::<group>() == 32);
     assert!(offset_of!(group, gr_gid) == 16);
     assert!(offset_of!(group, gr_mem) == 24);
+    assert!(size_of::<spwd>() == 72);
+    assert!(offset_of!(spwd, sp_lstchg) == 16);
+    assert!(offset_of!(spwd, sp_flag) == 64);
 };
 
 #[cfg(test)]
@@ -219,5 +340,15 @@ mod tests {
         assert_eq!(g.gid, 10);
         assert!(group_has_member(g.members_raw, b"alice"));
         assert!(!group_has_member(g.members_raw, b"eve"));
+
+        let s = parse_shadow_line(b"root:$6$hash:19000:0:99999:7:::").expect("root");
+        assert_eq!(s.name, b"root");
+        assert_eq!(s.passwd, b"$6$hash");
+        assert_eq!(s.lstchg, 19000);
+        assert_eq!(s.min, 0);
+        assert_eq!(s.max, 99999);
+        assert_eq!(s.warn, 7);
+        assert_eq!(s.inact, -1);
+        assert_eq!(s.expire, -1);
     }
 }

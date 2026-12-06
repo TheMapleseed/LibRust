@@ -2,6 +2,7 @@
 #ifndef _INTTYPES_H
 #define _INTTYPES_H
 
+#include <features.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -9,10 +10,13 @@
 extern "C" {
 #endif
 
+#ifndef __imaxdiv_t_defined
+# define __imaxdiv_t_defined 1
 typedef struct {
     intmax_t quot;
     intmax_t rem;
 } imaxdiv_t;
+#endif
 
 intmax_t imaxabs(intmax_t j);
 imaxdiv_t imaxdiv(intmax_t numer, intmax_t denom);
@@ -20,6 +24,16 @@ intmax_t strtoimax(const char *nptr, char **endptr, int base);
 uintmax_t strtoumax(const char *nptr, char **endptr, int base);
 intmax_t wcstoimax(const wchar_t *nptr, wchar_t **endptr, int base);
 uintmax_t wcstoumax(const wchar_t *nptr, wchar_t **endptr, int base);
+intmax_t __isoc23_strtoimax(const char *nptr, char **endptr, int base);
+uintmax_t __isoc23_strtoumax(const char *nptr, char **endptr, int base);
+intmax_t __isoc23_wcstoimax(const wchar_t *nptr, wchar_t **endptr, int base);
+uintmax_t __isoc23_wcstoumax(const wchar_t *nptr, wchar_t **endptr, int base);
+#if __GLIBC_USE_C23_STRTOL
+#define strtoimax __isoc23_strtoimax
+#define strtoumax __isoc23_strtoumax
+#define wcstoimax __isoc23_wcstoimax
+#define wcstoumax __isoc23_wcstoumax
+#endif
 
 #define PRId8 "d"
 #define PRId16 "d"

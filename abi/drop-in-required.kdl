@@ -1,9 +1,11 @@
-// Drop-in libc contract: symbols that must exist in libpurelibc_c.a.
-// This is the public ISO C / POSIX / Linux userspace surface apps link against.
-// It deliberately excludes glibc-private `_IO_*`, RPC/NIS, and NSS internals.
+// Drop-in Linux libc contract: symbols that must exist in libpurelibc_c.a.
+// Full public ISO C + POSIX + Linux userspace ABI for C programs.
+// Not a Rust `libc` crate shim. Not a musl subset.
+// Excludes glibc-private `_IO_*`, RPC/NIS, loadable NSS plugin `.so` modules
+// (nsswitch `files`/`dns`/`compat` are honored in-process), and versioned
+// GLIBC_* binary drop-in of libc.so.6.
 //
-// Goal: compile+link against purelibc headers/archive as a glibc substitute
-// (via scripts/purelibc-cc). Not a binary swap of libc.so.6.
+// Goal: compile+link C against purelibc headers/archive via scripts/purelibc-cc.
 
 required {
     // CRT / process
@@ -28,6 +30,10 @@ required {
     symbol "aligned_alloc"
     symbol "posix_memalign"
     symbol "memalign"
+    symbol "mallopt"
+    symbol "malloc_usable_size"
+    symbol "valloc"
+    symbol "pvalloc"
 
     // String / memory
     symbol "memcpy"
@@ -39,6 +45,14 @@ required {
     symbol "strcpy"
     symbol "strncpy"
     symbol "strerror"
+    symbol "__memcpy_chk"
+    symbol "__memmove_chk"
+    symbol "__memset_chk"
+    symbol "__strcpy_chk"
+    symbol "__stpcpy_chk"
+    symbol "__strncpy_chk"
+    symbol "__strcat_chk"
+    symbol "__strncat_chk"
 
     // Stdio core
     symbol "printf"
@@ -152,6 +166,127 @@ required {
     symbol "dlsym"
     symbol "dlclose"
     symbol "dlerror"
+
+    // Linux admin / container surface
+    symbol "mount"
+    symbol "umount"
+    symbol "umount2"
+    symbol "pivot_root"
+    symbol "unshare"
+    symbol "setns"
+    symbol "sysinfo"
+    symbol "getresuid"
+    symbol "setresuid"
+    symbol "getresgid"
+    symbol "setresgid"
+
+    // xattr + capabilities
+    symbol "setxattr"
+    symbol "lsetxattr"
+    symbol "fsetxattr"
+    symbol "getxattr"
+    symbol "lgetxattr"
+    symbol "fgetxattr"
+    symbol "listxattr"
+    symbol "llistxattr"
+    symbol "flistxattr"
+    symbol "removexattr"
+    symbol "lremovexattr"
+    symbol "fremovexattr"
+    symbol "capget"
+    symbol "capset"
+
+    // PTY + Linux IO polish
+    symbol "openpty"
+    symbol "forkpty"
+    symbol "login_tty"
+    symbol "fallocate"
+    symbol "tee"
+    symbol "vmsplice"
+    symbol "readahead"
+    symbol "sync_file_range"
+
+    // err.h helpers
+    symbol "warn"
+    symbol "warnx"
+    symbol "err"
+    symbol "errx"
+    symbol "vwarn"
+    symbol "vwarnx"
+    symbol "verr"
+    symbol "verrx"
+
+    // Legacy host lookup + admin
+    symbol "gethostbyname"
+    symbol "gethostbyaddr"
+    symbol "gethostbyname_r"
+    symbol "gethostbyaddr_r"
+    symbol "getservbyname_r"
+    symbol "getservbyport_r"
+    symbol "getprotoent_r"
+    symbol "getprotobyname_r"
+    symbol "getprotobynumber_r"
+    symbol "hstrerror"
+    symbol "herror"
+    symbol "__h_errno_location"
+    symbol "fgetpwent"
+    symbol "fgetpwent_r"
+    symbol "getpwent_r"
+    symbol "putpwent"
+    symbol "fgetgrent"
+    symbol "fgetgrent_r"
+    symbol "getgrent_r"
+    symbol "putgrent"
+    symbol "login"
+    symbol "logout"
+    symbol "logwtmp"
+    symbol "updwtmp"
+    symbol "utmpname"
+    symbol "getutent"
+    symbol "setutent"
+    symbol "endutent"
+    symbol "getutid"
+    symbol "getutline"
+    symbol "pututline"
+    symbol "getutent_r"
+    symbol "getutid_r"
+    symbol "getutline_r"
+    symbol "getspnam"
+    symbol "getspnam_r"
+    symbol "getspent"
+    symbol "setspent"
+    symbol "endspent"
+    symbol "fgetspent"
+    symbol "fgetspent_r"
+    symbol "putspent"
+    symbol "lckpwdf"
+    symbol "ulckpwdf"
+    symbol "getopt_long"
+    symbol "getopt_long_only"
+    symbol "getloadavg"
+    symbol "getdomainname"
+    symbol "setdomainname"
+    symbol "ptsname_r"
+    symbol "adjtimex"
+    symbol "swapon"
+    symbol "swapoff"
+    symbol "reboot"
+    symbol "klogctl"
+
+    // Message catalogs / iconv / aio
+    symbol "catopen"
+    symbol "catgets"
+    symbol "catclose"
+    symbol "iconv_open"
+    symbol "iconv"
+    symbol "iconv_close"
+    symbol "aio_read"
+    symbol "aio_write"
+    symbol "aio_error"
+    symbol "aio_return"
+    symbol "aio_cancel"
+    symbol "aio_suspend"
+    symbol "lio_listio"
 
     // LFS64 aliases (LP64: same as non-64)
     symbol "open64"

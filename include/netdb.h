@@ -3,6 +3,7 @@
 #define _NETDB_H
 
 #include <bits/types.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <sys/socket.h>
 
@@ -101,9 +102,40 @@ int getnameinfo(
     int flags
 );
 
+#define HOST_NOT_FOUND 1
+#define TRY_AGAIN 2
+#define NO_RECOVERY 3
+#define NO_DATA 4
+#define NO_ADDRESS NO_DATA
+
+extern int *__h_errno_location(void);
+#define h_errno (*__h_errno_location())
+
 void sethostent(int stayopen);
 void endhostent(void);
 struct hostent *gethostent(void);
+struct hostent *gethostbyname(const char *name);
+struct hostent *gethostbyaddr(const void *addr, socklen_t len, int type);
+int gethostbyname_r(
+    const char *name,
+    struct hostent *ret,
+    char *buf,
+    size_t buflen,
+    struct hostent **result,
+    int *h_errnop
+);
+int gethostbyaddr_r(
+    const void *addr,
+    socklen_t len,
+    int type,
+    struct hostent *ret,
+    char *buf,
+    size_t buflen,
+    struct hostent **result,
+    int *h_errnop
+);
+const char *hstrerror(int err);
+void herror(const char *s);
 void setnetent(int stayopen);
 void endnetent(void);
 struct netent *getnetent(void);
@@ -114,11 +146,47 @@ void endprotoent(void);
 struct protoent *getprotoent(void);
 struct protoent *getprotobyname(const char *name);
 struct protoent *getprotobynumber(int proto);
+int getprotoent_r(
+    struct protoent *result_buf,
+    char *buf,
+    size_t buflen,
+    struct protoent **result
+);
+int getprotobyname_r(
+    const char *name,
+    struct protoent *result_buf,
+    char *buf,
+    size_t buflen,
+    struct protoent **result
+);
+int getprotobynumber_r(
+    int proto,
+    struct protoent *result_buf,
+    char *buf,
+    size_t buflen,
+    struct protoent **result
+);
 void setservent(int stayopen);
 void endservent(void);
 struct servent *getservent(void);
 struct servent *getservbyname(const char *name, const char *proto);
 struct servent *getservbyport(int port, const char *proto);
+int getservbyname_r(
+    const char *name,
+    const char *proto,
+    struct servent *ret,
+    char *buf,
+    size_t buflen,
+    struct servent **result
+);
+int getservbyport_r(
+    int port,
+    const char *proto,
+    struct servent *ret,
+    char *buf,
+    size_t buflen,
+    struct servent **result
+);
 
 #ifdef __cplusplus
 }

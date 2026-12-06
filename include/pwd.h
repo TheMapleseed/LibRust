@@ -3,6 +3,7 @@
 #define _PWD_H
 
 #include <bits/types.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -37,6 +38,16 @@ int getpwuid_r(
 struct passwd *getpwent(void);
 void setpwent(void);
 void endpwent(void);
+int getpwent_r(struct passwd *pwd, char *buf, size_t buflen, struct passwd **result);
+struct passwd *fgetpwent(FILE *stream);
+int fgetpwent_r(
+    FILE *stream,
+    struct passwd *pwd,
+    char *buf,
+    size_t buflen,
+    struct passwd **result
+);
+int putpwent(const struct passwd *p, FILE *stream);
 
 #ifdef __cplusplus
 }

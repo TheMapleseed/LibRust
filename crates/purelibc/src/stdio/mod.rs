@@ -1,5 +1,6 @@
 //! Standard buffered I/O (`<stdio.h>`).
 
+pub mod ext;
 pub mod printf;
 pub mod scanf;
 
@@ -42,7 +43,8 @@ const F_MEM: u32 = 0x0100;
 const F_MEM_GROW: u32 = 0x0200;
 const F_WMEM: u32 = 0x0400;
 
-const UNGET_CAP: usize = 8;
+/// Must cover `FileScan` multi-byte unget (float/`inf`/`nan` rewind).
+const UNGET_CAP: usize = 64;
 const MAX_OPEN_FILES: usize = 256;
 
 /// Buffered I/O stream (`FILE`).
@@ -68,6 +70,8 @@ pub struct FILE {
     mem_user_sizep: *mut size_t,
     lock_owner: AtomicI32,
     lock_depth: AtomicU32,
+    /// Saved `pthread` cancel state while this thread owns the lock (depth 1).
+    lock_cancel_prev: AtomicI32,
 }
 
 // SAFETY: `FILE` fields are synchronized via `flockfile`/`funlockfile` reentrant locks.
@@ -96,7 +100,18 @@ impl FILE {
             mem_user_sizep: null_mut(),
             lock_owner: AtomicI32::new(0),
             lock_depth: AtomicU32::new(0),
+            lock_cancel_prev: AtomicI32::new(0),
         }
+    }
+
+    fn disable_cancel_for_lock(&self) {
+        let prev = crate::pthread::cancel_disable_swap();
+        self.lock_cancel_prev.store(prev, Ordering::Relaxed);
+    }
+
+    fn restore_cancel_after_lock(&self) {
+        let prev = self.lock_cancel_prev.load(Ordering::Relaxed);
+        crate::pthread::cancel_restore(prev);
     }
 
     pub(crate) fn lock(&self) {
@@ -105,6 +120,8 @@ impl FILE {
             self.lock_depth.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // Disable cancel before acquiring so a cancel cannot orphan the lock.
+        self.disable_cancel_for_lock();
         while self
             .lock_owner
             .compare_exchange_weak(0, tid, Ordering::Acquire, Ordering::Relaxed)
@@ -121,6 +138,7 @@ impl FILE {
             self.lock_depth.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        self.disable_cancel_for_lock();
         if self
             .lock_owner
             .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
@@ -129,6 +147,7 @@ impl FILE {
             self.lock_depth.store(1, Ordering::Relaxed);
             true
         } else {
+            self.restore_cancel_after_lock();
             false
         }
     }
@@ -141,6 +160,7 @@ impl FILE {
         }
         self.lock_depth.store(0, Ordering::Release);
         self.lock_owner.store(0, Ordering::Release);
+        self.restore_cancel_after_lock();
     }
 
     pub(crate) fn push_unget_byte(&mut self, b: u8) {
@@ -294,7 +314,41 @@ pub(crate) unsafe fn unlock_for_fork() {
     }
 }
 
+fn reset_file_lock(f: &FILE) {
+    f.lock_depth.store(0, Ordering::Release);
+    f.lock_owner.store(0, Ordering::Release);
+}
+
+/// Clears inherited per-`FILE` lock ownership in the fork child (sole thread).
+///
+/// A stream locked by another thread at `fork` time would otherwise stay locked
+/// by a tid that does not exist in the child (glibc resets these similarly).
+pub(crate) fn reset_file_locks_after_fork() {
+    // SAFETY: standard streams are never freed.
+    unsafe {
+        reset_file_lock(&*STDIN_FILE.as_ptr());
+        reset_file_lock(&*STDOUT_FILE.as_ptr());
+        reset_file_lock(&*STDERR_FILE.as_ptr());
+    }
+    let reg = STREAMS.lock();
+    for &addr in reg.slots.iter().take(reg.len) {
+        if addr == 0 {
+            continue;
+        }
+        let f = core::ptr::with_exposed_provenance_mut::<FILE>(addr);
+        // SAFETY: entry remains registered while `STREAMS` is held; child is sole thread.
+        unsafe { reset_file_lock(&*f) };
+    }
+}
+
 /// Flushes all open writable streams. Called by `fflush(NULL)` and `exit`.
+///
+/// Snapshots registered streams under `STREAMS`, then flushes **outside** that
+/// spinlock so a blocking `write` on a pipe/socket cannot pin other threads in
+/// a busy-spin on `fopen`/`fclose`. Each candidate is re-validated under
+/// `STREAMS` and `try_lock`ed on the `FILE` before the registry lock is dropped
+/// (so `fclose`, which takes the `FILE` lock first, cannot free under us).
+/// Multiple passes let mid-`fclose` / mid-I/O holders finish.
 pub(crate) fn flush_all_streams() -> c_int {
     let mut rc = 0;
     // SAFETY: standard streams are always valid `FILE` objects (never freed).
@@ -306,24 +360,55 @@ pub(crate) fn flush_all_streams() -> c_int {
             rc = EOF;
         }
     }
-    // Hold `STREAMS` for the whole walk so `fclose` cannot unregister+free a
-    // stream while we still have its pointer. `fclose` takes the `FILE` lock
-    // before `STREAMS`, so `try_lock` skips streams mid-close without deadlock.
-    let reg = STREAMS.lock();
-    for &addr in reg.slots.iter().take(reg.len) {
-        let f = core::ptr::with_exposed_provenance_mut::<FILE>(addr);
-        // SAFETY: entry remains registered while `STREAMS` is held.
-        unsafe {
-            if ((*f).flags & F_WRITE) == 0 {
-                continue;
+    const MAX_PASSES: usize = 8;
+    for pass in 0..MAX_PASSES {
+        let mut snap = [0usize; MAX_OPEN_FILES];
+        let mut snap_len = 0usize;
+        {
+            let reg = STREAMS.lock();
+            for &addr in reg.slots.iter().take(reg.len) {
+                if addr == 0 || snap_len >= MAX_OPEN_FILES {
+                    continue;
+                }
+                let f = core::ptr::with_exposed_provenance_mut::<FILE>(addr);
+                // SAFETY: entry remains registered while `STREAMS` is held.
+                if unsafe { ((*f).flags & F_WRITE) == 0 } {
+                    continue;
+                }
+                snap[snap_len] = addr;
+                snap_len += 1;
             }
-            if !(*f).try_lock() {
-                continue;
+        }
+        let mut missed = false;
+        for &addr in snap[..snap_len].iter() {
+            let f = {
+                let reg = STREAMS.lock();
+                let still = reg.slots.iter().take(reg.len).any(|&a| a == addr);
+                if !still {
+                    continue;
+                }
+                let f = core::ptr::with_exposed_provenance_mut::<FILE>(addr);
+                // SAFETY: still registered; `try_lock` avoids ABBA with `fclose`.
+                if unsafe { !(*f).try_lock() } {
+                    missed = true;
+                    continue;
+                }
+                f
+            };
+            // `STREAMS` released; we hold the per-`FILE` lock so `fclose` waits.
+            // SAFETY: `f` locked above and still alive until we unlock.
+            unsafe {
+                if flush_unlocked(&mut *f) != 0 {
+                    rc = EOF;
+                }
+                (*f).unlock();
             }
-            if flush_unlocked(&mut *f) != 0 {
-                rc = EOF;
-            }
-            (*f).unlock();
+        }
+        if !missed {
+            break;
+        }
+        if pass + 1 < MAX_PASSES {
+            let _ = crate::sched::sched_yield();
         }
     }
     rc
@@ -2242,17 +2327,17 @@ fn format_tmp_name(dir: &[u8], pfx: &[u8], entropy: u64, dst: &mut [u8]) -> usiz
 }
 
 /// Mixes kernel entropy with a local sequence for unpredictable temp names.
-fn tmp_name_entropy() -> u64 {
+fn tmp_name_entropy() -> Option<u64> {
     let mut rnd = [0u8; 8];
     // SAFETY: `rnd` is a writable stack buffer.
     let n = unsafe { crate::sys::random::getrandom(rnd.as_mut_ptr().cast(), rnd.len(), 0) };
     let seq = u64::from(TMPNAM_SEQ.fetch_add(1, Ordering::Relaxed));
-    if n as usize >= rnd.len() {
-        u64::from_ne_bytes(rnd) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    // Signed: `-1` must not cast to `usize::MAX` and look like success.
+    if n >= rnd.len() as isize {
+        Some(u64::from_ne_bytes(rnd) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15))
     } else {
-        // Fallback if getrandom is unavailable: still mix pid so names differ.
-        let pid = crate::unistd::getpid() as u64;
-        pid.wrapping_mul(1_000_003) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        // Fail closed: predictable names worsen the inherent `tmpnam` TOCTOU race.
+        None
     }
 }
 
@@ -2290,7 +2375,11 @@ pub unsafe extern "C" fn tmpnam(s: *mut c_char) -> *mut c_char {
     };
     let mut buf = [0u8; 20];
     for _ in 0..1024 {
-        let len = format_tmp_name(b"/tmp", b"t", tmp_name_entropy(), &mut buf);
+        let Some(ent) = tmp_name_entropy() else {
+            set_errno(crate::errno::EAGAIN);
+            return null_mut();
+        };
+        let len = format_tmp_name(b"/tmp", b"t", ent, &mut buf);
         // Probe with exclusive create so a concurrent create loses the race here,
         // then unlink so the returned name is free for the caller (POSIX TOCTOU
         // after return remains inherent to this ABI).
@@ -2356,7 +2445,13 @@ pub unsafe extern "C" fn tempnam(dir: *const c_char, pfx: *const c_char) -> *mut
     // SAFETY: `out` is writable for `cap` bytes.
     let slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
     for _ in 0..1024 {
-        let _ = format_tmp_name(chosen_dir, prefix, tmp_name_entropy(), slice);
+        let Some(ent) = tmp_name_entropy() else {
+            // SAFETY: `out` came from `malloc`.
+            unsafe { free(out.cast()) };
+            set_errno(crate::errno::EAGAIN);
+            return null_mut();
+        };
+        let _ = format_tmp_name(chosen_dir, prefix, ent, slice);
         // Exclusive create narrows the existence race; unlink restores a free name.
         // SAFETY: `out` is NUL-terminated.
         let fd = unsafe {

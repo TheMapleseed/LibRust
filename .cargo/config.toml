@@ -1,0 +1,7 @@
+# Frame pointers are required for reliable `dlsym(RTLD_NEXT)` caller capture on
+# x86_64 (`[rbp+8]`). Keeping them on aarch64 as well for consistent unwinding.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "force-frame-pointers=yes"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "force-frame-pointers=yes"]

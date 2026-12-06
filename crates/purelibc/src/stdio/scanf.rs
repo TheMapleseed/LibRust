@@ -3,9 +3,13 @@
 
 use core::ffi::{VaList, c_char, c_int, c_long, c_longlong, c_short};
 
-use purelibc_core::scanf::{ScanLen, ScanOut, ScanSource, scanf_core, scanf_core_limited};
+use purelibc_arch::ldbl::store_long_double;
+use purelibc_core::ldbl::LongDouble;
+use purelibc_core::scanf::{ScanLen, ScanOut, ScanSource, scanf_core_c23, scanf_core_limited};
 
+use crate::errno::{EPERM, set_errno};
 use crate::ffi::cstr;
+use crate::stdio::printf::format_has_percent_n;
 use crate::stdio::{EOF, FILE, fgetc_unlocked_inner, stdin};
 
 pub(crate) struct StrScan<'a> {
@@ -38,26 +42,34 @@ impl ScanSource for StrScan<'_> {
 pub(crate) struct FileScan<'a> {
     pub(crate) file: &'a mut FILE,
     pub(crate) count: usize,
-    pub(crate) lookahead: Option<u8>,
+    /// Push-back queue (index 0 = next byte to read); sized for float/`inf`/`nan` rewind.
+    pub(crate) look_buf: [u8; 64],
+    pub(crate) look_len: usize,
 }
 
 impl ScanSource for FileScan<'_> {
     fn peek(&mut self) -> Option<u8> {
-        if let Some(b) = self.lookahead {
-            return Some(b);
+        if self.look_len > 0 {
+            return Some(self.look_buf[0]);
         }
         // SAFETY: `self.file` is locked by caller.
         let c = unsafe { fgetc_unlocked_inner(self.file) };
         if c == EOF {
             None
         } else {
-            self.lookahead = Some(c as u8);
-            self.lookahead
+            self.look_buf[0] = c as u8;
+            self.look_len = 1;
+            Some(self.look_buf[0])
         }
     }
 
     fn next(&mut self) -> Option<u8> {
-        let b = if let Some(b) = self.lookahead.take() {
+        let b = if self.look_len > 0 {
+            let b = self.look_buf[0];
+            self.look_len -= 1;
+            if self.look_len > 0 {
+                self.look_buf.copy_within(1..self.look_len + 1, 0);
+            }
             b
         } else {
             // SAFETY: `self.file` is locked by caller.
@@ -72,8 +84,13 @@ impl ScanSource for FileScan<'_> {
     }
 
     fn push_back(&mut self, b: u8) {
-        if self.lookahead.is_none() {
-            self.lookahead = Some(b);
+        // Multi-byte unget: insert at front (next to read).
+        if self.look_len < self.look_buf.len() {
+            if self.look_len > 0 {
+                self.look_buf.copy_within(0..self.look_len, 1);
+            }
+            self.look_buf[0] = b;
+            self.look_len += 1;
             self.count = self.count.saturating_sub(1);
         }
     }
@@ -86,6 +103,8 @@ impl ScanSource for FileScan<'_> {
 pub(crate) struct VaScanOut<'v> {
     pub(crate) ap: VaList<'v>,
     pub(crate) cur_buf: *mut u8,
+    /// Non-zero if a format error (EINVAL) was signaled during scanning.
+    pub(crate) einval_code: c_int,
 }
 
 impl ScanOut for VaScanOut<'_> {
@@ -147,7 +166,7 @@ impl ScanOut for VaScanOut<'_> {
         // SAFETY: caller supplies `*mut f64` (`%lf`) or `*mut f32` (`%f`).
         unsafe {
             match len {
-                ScanLen::L | ScanLen::Ll | ScanLen::CapL => {
+                ScanLen::L | ScanLen::Ll => {
                     let p = self.ap.next_arg::<*mut f64>();
                     if !p.is_null() {
                         *p = val;
@@ -160,6 +179,15 @@ impl ScanOut for VaScanOut<'_> {
                     }
                 }
             }
+        }
+    }
+
+    fn assign_ldbl(&mut self, val: LongDouble) {
+        // SAFETY: next variadic arg is `*mut long double` for `%Lf`.
+        let p = unsafe { self.ap.next_arg::<*mut u8>() };
+        if !p.is_null() {
+            // SAFETY: destination is a writable ABI `long double` slot.
+            unsafe { store_long_double(p.cast(), val) };
         }
     }
 
@@ -188,9 +216,22 @@ impl ScanOut for VaScanOut<'_> {
         }
         self.cur_buf = core::ptr::null_mut();
     }
+
+    fn signal_format_error(&mut self, errno: c_int) {
+        self.einval_code = errno;
+    }
+
+    fn format_errno(&self) -> c_int {
+        self.einval_code
+    }
 }
 
-unsafe fn run_scanf(src: &mut dyn ScanSource, format: *const c_char, ap: VaList<'_>) -> c_int {
+unsafe fn run_scanf(
+    src: &mut dyn ScanSource,
+    format: *const c_char,
+    ap: VaList<'_>,
+    c23: bool,
+) -> c_int {
     // SAFETY: `format` is null or NUL-terminated per caller's contract.
     let Some(fmt) = (unsafe { cstr(format) }) else {
         return EOF;
@@ -198,8 +239,13 @@ unsafe fn run_scanf(src: &mut dyn ScanSource, format: *const c_char, ap: VaList<
     let mut out = VaScanOut {
         ap,
         cur_buf: core::ptr::null_mut(),
+        einval_code: 0,
     };
-    scanf_core(src, fmt, &mut out).unwrap_or(EOF)
+    let rc = scanf_core_c23(src, fmt, &mut out, usize::MAX, c23).unwrap_or(EOF);
+    if out.einval_code != 0 {
+        set_errno(out.einval_code);
+    }
+    rc
 }
 
 unsafe fn run_scanf_limited(
@@ -215,8 +261,13 @@ unsafe fn run_scanf_limited(
     let mut out = VaScanOut {
         ap,
         cur_buf: core::ptr::null_mut(),
+        einval_code: 0,
     };
-    scanf_core_limited(src, fmt, &mut out, default_str_width).unwrap_or(EOF)
+    let rc = scanf_core_limited(src, fmt, &mut out, default_str_width).unwrap_or(EOF);
+    if out.einval_code != 0 {
+        set_errno(out.einval_code);
+    }
+    rc
 }
 
 /// Fortify default: cap unbounded `%s`/`%[` at 4095 bytes (+NUL room).
@@ -229,13 +280,28 @@ const FORTIFY_SCANF_STR_MAX: usize = 4095;
 /// `s` and `format` must be NUL-terminated; variadic pointer arguments in `ap` must be writable.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn vsscanf(s: *const c_char, format: *const c_char, ap: VaList<'_>) -> c_int {
+    // SAFETY: forwarded with pre-C23 mode.
+    unsafe { vsscanf_mode(s, format, ap, false) }
+}
+
+/// `vsscanf` with explicit C23 mode (`c23` enables `0b` in `%i`).
+///
+/// # Safety
+///
+/// Same as [`vsscanf`].
+unsafe fn vsscanf_mode(
+    s: *const c_char,
+    format: *const c_char,
+    ap: VaList<'_>,
+    c23: bool,
+) -> c_int {
     // SAFETY: `s` is null or NUL-terminated per caller's contract.
     let Some(bytes) = (unsafe { cstr(s) }) else {
         return EOF;
     };
     let mut src = StrScan { bytes, pos: 0 };
     // SAFETY: `format` is NUL-terminated.
-    unsafe { run_scanf(&mut src, format, ap) }
+    unsafe { run_scanf(&mut src, format, ap, c23) }
 }
 
 /// Reads formatted input from string `s` (`sscanf`).
@@ -260,6 +326,21 @@ pub unsafe extern "C" fn vfscanf(
     format: *const c_char,
     ap: VaList<'_>,
 ) -> c_int {
+    // SAFETY: forwarded with pre-C23 mode.
+    unsafe { vfscanf_mode(stream, format, ap, false) }
+}
+
+/// `vfscanf` with explicit C23 mode.
+///
+/// # Safety
+///
+/// Same as [`vfscanf`].
+unsafe fn vfscanf_mode(
+    stream: *mut FILE,
+    format: *const c_char,
+    ap: VaList<'_>,
+    c23: bool,
+) -> c_int {
     if stream.is_null() || format.is_null() {
         return EOF;
     }
@@ -270,16 +351,14 @@ pub unsafe extern "C" fn vfscanf(
         let mut src = FileScan {
             file: &mut *stream,
             count: 0,
-            lookahead: None,
+            look_buf: [0; 64],
+            look_len: 0,
         };
-        let rc = run_scanf(&mut src, format, ap);
-        if let Some(b) = src.lookahead {
-            let f = &mut *stream;
-            if usize::from(f.unget_len) < 8 {
-                f.unget[usize::from(f.unget_len)] = b;
-                f.unget_len += 1;
-                f.last_op = 1;
-            }
+        let rc = run_scanf(&mut src, format, ap, c23);
+        // Push remaining lookahead back so subsequent I/O sees the same bytes.
+        let f = &mut *stream;
+        for i in (0..src.look_len).rev() {
+            f.push_unget_byte(src.look_buf[i]);
         }
         (*stream).unlock();
         rc
@@ -305,7 +384,7 @@ pub unsafe extern "C" fn fscanf(stream: *mut FILE, format: *const c_char, ap: ..
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn vscanf(format: *const c_char, ap: VaList<'_>) -> c_int {
     // SAFETY: `stdin` is static live stream.
-    unsafe { vfscanf(stdin, format, ap) }
+    unsafe { vfscanf_mode(stdin, format, ap, false) }
 }
 
 /// Reads formatted input from `stdin` (`scanf`).
@@ -319,12 +398,17 @@ pub unsafe extern "C" fn scanf(format: *const c_char, ap: ...) -> c_int {
     unsafe { vfscanf(stdin, format, ap) }
 }
 
-/// Fortify-aware `sscanf` (`__sscanf_chk`): bounds the source to `slen` and caps
-/// unbounded `%s`/`%[` conversions (glibc FORTIFY-style).
+/// Fortify-aware `sscanf` (`__sscanf_chk`).
+///
+/// Purelibc convention (wired from `include/stdio.h`): the second argument is
+/// the object size of `s` (`__builtin_object_size(s, 0)`), not a fortify flag
+/// (unlike `__scanf_chk` / `__fscanf_chk`). `slen == usize::MAX` means unknown
+/// size (treat like plain `sscanf` for the source bound, still reject `%n`).
 ///
 /// # Safety
 ///
-/// `s` must be readable for `slen` bytes (or NUL-terminated within that); `format` NUL-terminated.
+/// `s` must be readable for `slen` bytes when `slen != usize::MAX` (or
+/// NUL-terminated within that); `format` NUL-terminated.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn __sscanf_chk(
     s: *const c_char,
@@ -332,19 +416,37 @@ pub unsafe extern "C" fn __sscanf_chk(
     format: *const c_char,
     ap: ...
 ) -> c_int {
-    if s.is_null() || format.is_null() || slen == 0 {
+    if s.is_null() || format.is_null() {
         return EOF;
     }
-    // SAFETY: read at most `slen` bytes from `s`.
+    // Empty known object: nothing to scan.
+    if slen == 0 {
+        return EOF;
+    }
+    // Fortify `_chk` entry points reject `%n` (matches `__printf_chk` policy).
+    if format_has_percent_n(format) {
+        set_errno(EPERM);
+        return -1;
+    }
+    let unknown = slen == usize::MAX;
+    // SAFETY: read at most `slen` bytes from `s` (or until NUL when unknown).
     let bytes = unsafe {
         let mut n = 0usize;
-        while n < slen && *s.add(n) != 0 {
+        let max = if unknown { usize::MAX } else { slen };
+        while n < max && *s.add(n) != 0 {
             n += 1;
+            if unknown && n >= 1 << 30 {
+                break;
+            }
         }
         core::slice::from_raw_parts(s.cast::<u8>(), n)
     };
     let mut src = StrScan { bytes, pos: 0 };
-    let width = FORTIFY_SCANF_STR_MAX.min(slen.saturating_sub(1).max(1));
+    let width = if unknown {
+        FORTIFY_SCANF_STR_MAX
+    } else {
+        FORTIFY_SCANF_STR_MAX.min(slen.saturating_sub(1).max(1))
+    };
     // SAFETY: `format` NUL-terminated; `ap` destinations must be writable.
     unsafe { run_scanf_limited(&mut src, format, ap, width) }
 }
@@ -356,6 +458,13 @@ pub unsafe extern "C" fn __sscanf_chk(
 /// Same as [`scanf`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn __scanf_chk(flag: c_int, format: *const c_char, ap: ...) -> c_int {
+    if format.is_null() {
+        return EOF;
+    }
+    if flag >= 1 && format_has_percent_n(format) {
+        set_errno(EPERM);
+        return -1;
+    }
     let width = if flag >= 1 {
         FORTIFY_SCANF_STR_MAX
     } else {
@@ -363,7 +472,7 @@ pub unsafe extern "C" fn __scanf_chk(flag: c_int, format: *const c_char, ap: ...
     };
     // SAFETY: `stdin` is the live standard input stream.
     let stdin_ptr = unsafe { stdin };
-    if stdin_ptr.is_null() || format.is_null() {
+    if stdin_ptr.is_null() {
         return EOF;
     }
     // SAFETY: `stdin_ptr` is non-null; `format`/`ap` contracts match `scanf`.
@@ -373,16 +482,13 @@ pub unsafe extern "C" fn __scanf_chk(flag: c_int, format: *const c_char, ap: ...
         let mut src = FileScan {
             file: &mut *stdin_ptr,
             count: 0,
-            lookahead: None,
+            look_buf: [0; 64],
+            look_len: 0,
         };
         let rc = run_scanf_limited(&mut src, format, ap, width);
-        if let Some(b) = src.lookahead {
-            let f = &mut *stdin_ptr;
-            if usize::from(f.unget_len) < 8 {
-                f.unget[usize::from(f.unget_len)] = b;
-                f.unget_len += 1;
-                f.last_op = 1;
-            }
+        let f = &mut *stdin_ptr;
+        for i in (0..src.look_len).rev() {
+            f.push_unget_byte(src.look_buf[i]);
         }
         (*stdin_ptr).unlock();
         rc
@@ -401,14 +507,18 @@ pub unsafe extern "C" fn __fscanf_chk(
     format: *const c_char,
     ap: ...
 ) -> c_int {
+    if stream.is_null() || format.is_null() {
+        return EOF;
+    }
+    if flag >= 1 && format_has_percent_n(format) {
+        set_errno(EPERM);
+        return -1;
+    }
     let width = if flag >= 1 {
         FORTIFY_SCANF_STR_MAX
     } else {
         usize::MAX
     };
-    if stream.is_null() || format.is_null() {
-        return EOF;
-    }
     // SAFETY: `stream` is a valid open `FILE`.
     unsafe {
         (*stream).lock();
@@ -416,20 +526,182 @@ pub unsafe extern "C" fn __fscanf_chk(
         let mut src = FileScan {
             file: &mut *stream,
             count: 0,
-            lookahead: None,
+            look_buf: [0; 64],
+            look_len: 0,
         };
         let rc = run_scanf_limited(&mut src, format, ap, width);
-        if let Some(b) = src.lookahead {
-            let f = &mut *stream;
-            if usize::from(f.unget_len) < 8 {
-                f.unget[usize::from(f.unget_len)] = b;
-                f.unget_len += 1;
-                f.last_op = 1;
-            }
+        let f = &mut *stream;
+        for i in (0..src.look_len).rev() {
+            f.push_unget_byte(src.look_buf[i]);
         }
         (*stream).unlock();
         rc
     }
+}
+
+/// glibc C99 scanf redirect (`__isoc99_scanf`) — same semantics as [`scanf`].
+///
+/// # Safety
+///
+/// Same as [`scanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc99_scanf(format: *const c_char, ap: ...) -> c_int {
+    // Forward `...` once into the `VaList` entry (not through another `...` shim).
+    // SAFETY: same contract as `vscanf`.
+    unsafe { vscanf(format, ap) }
+}
+
+/// glibc C99 `sscanf` redirect.
+///
+/// # Safety
+///
+/// Same as [`sscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc99_sscanf(
+    s: *const c_char,
+    format: *const c_char,
+    ap: ...
+) -> c_int {
+    // SAFETY: same contract as `vsscanf`.
+    unsafe { vsscanf(s, format, ap) }
+}
+
+/// glibc C99 `fscanf` redirect.
+///
+/// # Safety
+///
+/// Same as [`fscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc99_fscanf(
+    stream: *mut FILE,
+    format: *const c_char,
+    ap: ...
+) -> c_int {
+    // SAFETY: same contract as `vfscanf`.
+    unsafe { vfscanf(stream, format, ap) }
+}
+
+/// glibc C99 `vscanf` redirect.
+///
+/// # Safety
+///
+/// Same as [`vscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc99_vscanf(format: *const c_char, ap: VaList<'_>) -> c_int {
+    // SAFETY: forwarded to `vscanf`.
+    unsafe { vscanf(format, ap) }
+}
+
+/// glibc C99 `vsscanf` redirect.
+///
+/// # Safety
+///
+/// Same as [`vsscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc99_vsscanf(
+    s: *const c_char,
+    format: *const c_char,
+    ap: VaList<'_>,
+) -> c_int {
+    // SAFETY: forwarded to `vsscanf`.
+    unsafe { vsscanf(s, format, ap) }
+}
+
+/// glibc C99 `vfscanf` redirect.
+///
+/// # Safety
+///
+/// Same as [`vfscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc99_vfscanf(
+    stream: *mut FILE,
+    format: *const c_char,
+    ap: VaList<'_>,
+) -> c_int {
+    // SAFETY: forwarded to `vfscanf`.
+    unsafe { vfscanf(stream, format, ap) }
+}
+
+/// glibc C23 `scanf` (`__isoc23_scanf`): `%i` also accepts the `0b` binary prefix.
+///
+/// # Safety
+///
+/// Same as [`scanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_scanf(format: *const c_char, ap: ...) -> c_int {
+    // SAFETY: `stdin` is the live standard input stream; C23 mode.
+    unsafe { vfscanf_mode(stdin, format, ap, true) }
+}
+
+/// glibc C23 `sscanf` (`__isoc23_sscanf`).
+///
+/// # Safety
+///
+/// Same as [`sscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_sscanf(
+    s: *const c_char,
+    format: *const c_char,
+    ap: ...
+) -> c_int {
+    // SAFETY: same contract as `vsscanf`; C23 mode.
+    unsafe { vsscanf_mode(s, format, ap, true) }
+}
+
+/// glibc C23 `fscanf` (`__isoc23_fscanf`).
+///
+/// # Safety
+///
+/// Same as [`fscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_fscanf(
+    stream: *mut FILE,
+    format: *const c_char,
+    ap: ...
+) -> c_int {
+    // SAFETY: same contract as `vfscanf`; C23 mode.
+    unsafe { vfscanf_mode(stream, format, ap, true) }
+}
+
+/// glibc C23 `vscanf` (`__isoc23_vscanf`).
+///
+/// # Safety
+///
+/// Same as [`vscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_vscanf(format: *const c_char, ap: VaList<'_>) -> c_int {
+    // SAFETY: `stdin` is static live stream; C23 mode.
+    unsafe { vfscanf_mode(stdin, format, ap, true) }
+}
+
+/// glibc C23 `vsscanf` (`__isoc23_vsscanf`).
+///
+/// # Safety
+///
+/// Same as [`vsscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_vsscanf(
+    s: *const c_char,
+    format: *const c_char,
+    ap: VaList<'_>,
+) -> c_int {
+    // SAFETY: same contract as `vsscanf`; C23 mode.
+    unsafe { vsscanf_mode(s, format, ap, true) }
+}
+
+/// glibc C23 `vfscanf` (`__isoc23_vfscanf`).
+///
+/// # Safety
+///
+/// Same as [`vfscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_vfscanf(
+    stream: *mut FILE,
+    format: *const c_char,
+    ap: VaList<'_>,
+) -> c_int {
+    // SAFETY: same contract as `vfscanf`; C23 mode.
+    unsafe { vfscanf_mode(stream, format, ap, true) }
 }
 
 #[cfg(test)]

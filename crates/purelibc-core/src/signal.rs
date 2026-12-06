@@ -254,9 +254,11 @@ pub const fn mask_for_procmask(_how: c_int, raw_mask: u64) -> u64 {
     raw_mask & !INTERNAL_SIG_MASK
 }
 
-/// Returns a short description for `sig` (without trailing NUL).
-pub fn signal_description(sig: c_int) -> &'static [u8] {
-    match sig {
+/// Returns the fixed description for `sig` (without trailing NUL), or `None` when
+/// `sig` has no fixed text (real-time and unknown signals are formatted by
+/// [`format_signal_text`]).
+pub fn signal_description(sig: c_int) -> Option<&'static [u8]> {
+    let text: &'static [u8] = match sig {
         SIGHUP => b"Hangup",
         SIGINT => b"Interrupt",
         SIGQUIT => b"Quit",
@@ -287,8 +289,30 @@ pub fn signal_description(sig: c_int) -> &'static [u8] {
         SIGIO => b"I/O possible",
         SIGPWR => b"Power failure",
         SIGSYS => b"Bad system call",
-        _ => b"Unknown signal",
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// Formats the `strsignal(3)` text for `sig` into `buf`, NUL-terminated.
+///
+/// Returns the length before the NUL. Known signals use their fixed text;
+/// realtime signals `SIGRTMIN..=SIGRTMAX` read `Real-time signal N` where `N`
+/// counts from `SIGRTMIN`; anything else reads `Unknown signal N`.
+pub fn format_signal_text(sig: c_int, buf: &mut [u8]) -> usize {
+    if buf.is_empty() {
+        return 0;
     }
+    if let Some(text) = signal_description(sig) {
+        let n = text.len().min(buf.len() - 1);
+        buf[..n].copy_from_slice(&text[..n]);
+        buf[n] = 0;
+        return n;
+    }
+    if (SIGRTMIN..=SIGRTMAX).contains(&sig) {
+        return crate::string::write_unknown(buf, b"Real-time signal ", sig - SIGRTMIN);
+    }
+    crate::string::write_unknown(buf, b"Unknown signal ", sig)
 }
 
 /// 16-byte-aligned AArch64 FPSIMD extension buffer inside `mcontext_t`.

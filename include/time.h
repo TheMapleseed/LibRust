@@ -23,6 +23,13 @@ extern "C" {
 #define CLOCK_BOOTTIME 7
 #define TIMER_ABSTIME 1
 
+/* C11 §7.27.1 — timebase constants for timespec_get/timespec_getres. */
+#define TIME_UTC       1
+/* C23 §7.27.1 — additional timebase constants. */
+#define TIME_MONOTONIC 2
+#define TIME_ACTIVE    3
+#define TIME_THREAD    4
+
 struct tm {
     int tm_sec;
     int tm_min;
@@ -73,6 +80,9 @@ struct tm *localtime_r(const time_t *timep, struct tm *result);
 struct tm *localtime(const time_t *timep);
 time_t timegm(struct tm *tm);
 time_t mktime(struct tm *tm);
+time_t timelocal(struct tm *tm);
+int timespec_get(struct timespec *ts, int base);
+int timespec_getres(struct timespec *res, int base);
 char *asctime_r(const struct tm *tm, char *buf);
 char *asctime(const struct tm *tm);
 char *ctime_r(const time_t *timep, char *buf);

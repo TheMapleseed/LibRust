@@ -114,6 +114,7 @@ fn parse_encoding_name(raw: &[u8]) -> Option<(Encoding, bool, bool)> {
         b"UTF32" | b"UCS4" | b"WCHART" => Encoding::Utf32,
         b"UTF32BE" | b"UCS4BE" => Encoding::Utf32Be,
         b"UTF32LE" | b"UCS4LE" => Encoding::Utf32Le,
+        // CJK encodings omitted until real mapping tables exist (no fabricated bridges).
         _ => return None,
     };
     Some((enc, ignore, translit))
@@ -252,6 +253,28 @@ fn table_for(enc: Encoding) -> Option<&'static [u16; 96]> {
         Encoding::Iso8859_15 => Some(&ISO8859_15),
         Encoding::Iso8859_16 => Some(&ISO8859_16),
         _ => None,
+    }
+}
+
+/// Decodes a single byte `b` with the ISO-8859-2 (Latin-2) table.
+/// Returns the Unicode code point.
+#[inline]
+pub fn iso8859_2_lookup(b: u8) -> u32 {
+    if b < 0xA0 {
+        u32::from(b)
+    } else {
+        u32::from(ISO8859_2[(b - 0xA0) as usize])
+    }
+}
+
+/// Decodes a single byte `b` with the ISO-8859-9 (Latin-5 / Turkish) table.
+/// Returns the Unicode code point.
+#[inline]
+pub fn iso8859_9_lookup(b: u8) -> u32 {
+    if b < 0xA0 {
+        u32::from(b)
+    } else {
+        u32::from(ISO8859_9[(b - 0xA0) as usize])
     }
 }
 

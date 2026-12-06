@@ -10,7 +10,7 @@ use core::ptr::{self, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use purelibc_core::errno::error_message;
-use purelibc_core::signal::signal_description;
+use purelibc_core::signal::format_signal_text;
 use purelibc_core::string::{
     PathSlice, basename_plan, casecmp_bytes, casecmp_bytes_n, cmp_bytes, cmp_bytes_n, dirname_plan,
     memmem_offset, strcasestr_offset, strcspn_bytes, strspn_bytes, strverscmp_bytes, write_unknown,
@@ -175,6 +175,22 @@ pub unsafe extern "C" fn explicit_bzero(s: *mut c_void, n: size_t) {
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
+/// Sets `n` bytes at `s` to `c` with stores that the compiler may not elide,
+/// even if `s` is never read afterwards (`memset_explicit`, C23 / glibc).
+///
+/// # Safety
+///
+/// `s` must be valid for writes of `n` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn memset_explicit(s: *mut c_void, c: c_int, n: size_t) -> *mut c_void {
+    // SAFETY: caller guarantees `s` is valid for `n` bytes.
+    unsafe {
+        let _ = memset(s, c, n);
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    s
+}
+
 /// Compares the first `n` bytes of `a` and `b` as unsigned characters.
 ///
 /// # Safety
@@ -196,6 +212,19 @@ pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: size_t) -
     0
 }
 
+/// Equality-only comparison of the first `n` bytes (glibc internal `__memcmpeq`).
+///
+/// Returns zero when the ranges are equal and a non-zero value otherwise.
+///
+/// # Safety
+///
+/// See [`memcmp`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __memcmpeq(a: *const c_void, b: *const c_void, n: size_t) -> c_int {
+    // SAFETY: forwarded to `memcmp`; the caller guarantees both ranges are valid.
+    unsafe { memcmp(a, b, n) }
+}
+
 /// Compares the first `n` bytes of `a` and `b`, returning zero if equal.
 ///
 /// # Safety
@@ -205,6 +234,28 @@ pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: size_t) -
 pub unsafe extern "C" fn bcmp(a: *const c_void, b: *const c_void, n: size_t) -> c_int {
     // SAFETY: forwarded to `memcmp`.
     unsafe { memcmp(a, b, n) }
+}
+
+/// Finds the first occurrence of byte `c` in `s` without a length bound (`rawmemchr`).
+///
+/// # Safety
+///
+/// `s` must contain the byte `c` at or before some readable address; the caller
+/// guarantees the search terminates within readable memory.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn rawmemchr(s: *const c_void, c: c_int) -> *mut c_void {
+    let p = s.cast::<u8>();
+    let target = c as u8;
+    let mut i: usize = 0;
+    loop {
+        // SAFETY: caller guarantees the byte `target` occurs at or before the end of
+        // readable memory, so this read stays within the valid region.
+        if unsafe { ptr::read_volatile(p.add(i)) } == target {
+            // SAFETY: `i` indexes the byte just read, so the result is inside `s`.
+            return unsafe { p.add(i) }.cast_mut().cast();
+        }
+        i += 1;
+    }
 }
 
 /// Finds the first occurrence of byte `c` in the first `n` bytes of `s`.
@@ -635,6 +686,25 @@ pub unsafe extern "C" fn strlcpy(dest: *mut c_char, src: *const c_char, size: si
     len
 }
 
+/// Fortify `strlcpy` (`__strlcpy_chk`): aborts if `size > destlen`.
+///
+/// # Safety
+///
+/// Same as [`strlcpy`], plus `dest` must be writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strlcpy_chk(
+    dest: *mut c_char,
+    src: *const c_char,
+    size: size_t,
+    destlen: size_t,
+) -> size_t {
+    if size > destlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: size check passed; caller contracts match `strlcpy`.
+    unsafe { strlcpy(dest, src, size) }
+}
+
 /// Appends `src` to `dest` of total buffer size `size`, always NUL-terminating if room.
 ///
 /// # Safety
@@ -1023,12 +1093,13 @@ pub extern "C" fn strerror_l(errnum: c_int, _loc: crate::locale::locale_t) -> *m
 /// Returns a human-readable string describing signal `sig`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn strsignal(sig: c_int) -> *mut c_char {
-    let msg = signal_description(sig);
-    let len = msg.len().min(63);
-    // SAFETY: single-threaded static buffer per POSIX `strsignal` specification.
+    let mut tmp = [0u8; 64];
+    let len = format_signal_text(sig, &mut tmp);
+    // SAFETY: single-threaded static buffer per POSIX `strsignal` specification;
+    // `len < tmp.len()`, and `STRSIGNAL_BUF` is at least as large as `tmp`.
     unsafe {
         let dst = STRSIGNAL_BUF.as_ptr().cast::<u8>();
-        memcpy(dst.cast(), msg.as_ptr().cast(), len);
+        memcpy(dst.cast(), tmp.as_ptr().cast(), len);
         *dst.add(len) = 0;
         dst.cast()
     }
@@ -1097,6 +1168,248 @@ pub unsafe extern "C" fn dirname(path: *mut c_char) -> *mut c_char {
     let plan = dirname_plan(bytes);
     // SAFETY: `plan` indices are within `path`.
     unsafe { apply_path_plan(path, plan) }
+}
+
+/// XPG / POSIX `libgen.h` variant of `basename` (`__xpg_basename`).
+///
+/// Unlike the GNU `basename`, this version:
+/// * treats `""` as `"."` (not `""`),
+/// * removes trailing `'/'` characters before computing the base component,
+/// * returns `"/"` when the input is `"/"`.
+///
+/// This matches POSIX 2017 / The Single UNIX Specification.
+///
+/// # Safety
+///
+/// `path`, if non-null, must point to a mutable NUL-terminated string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __xpg_basename(path: *mut c_char) -> *mut c_char {
+    // SAFETY: `path` is null or NUL-terminated per caller's contract.
+    let Some(bytes) = (unsafe { cstr_mut(path) }) else {
+        return c".".as_ptr().cast_mut();
+    };
+    if bytes.is_empty() {
+        return c".".as_ptr().cast_mut();
+    }
+    // Strip trailing slashes (XPG behaviour).
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    if end == 1 && bytes[0] == b'/' {
+        return path; // "/"
+    }
+    // Find start of last component.
+    let mut start = end;
+    while start > 0 && bytes[start - 1] != b'/' {
+        start -= 1;
+    }
+    // Null-terminate after the last component.
+    // SAFETY: `end <= bytes.len()` and `path` is a mutable NUL-terminated buffer.
+    unsafe { *path.add(end) = 0 };
+    // SAFETY: `start` is a valid byte offset within `path`.
+    unsafe { path.add(start) }
+}
+
+/// Pseudo-randomly shuffles the bytes in `s` in place and returns `s` (`strfry(3)`).
+///
+/// Uses Fisher-Yates with `random()` as the random source, matching glibc behaviour.
+///
+/// # Safety
+///
+/// `s` must point to a mutable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strfry(s: *mut c_char) -> *mut c_char {
+    if s.is_null() {
+        return s;
+    }
+    // SAFETY: `s` is non-null and NUL-terminated per caller contract.
+    let len = unsafe { strlen(s) };
+    if len <= 1 {
+        return s;
+    }
+    // Fisher-Yates shuffle (Knuth shuffle): for i from len-1 down to 1,
+    // pick j in [0, i] and swap s[i] with s[j].
+    let mut i = len;
+    while i > 1 {
+        i -= 1;
+        // `random()` has no unsafe preconditions.
+        let j = (crate::stdlib::rand::random() as usize) % (i + 1);
+        // SAFETY: `i < len` and `j <= i < len`; both indices are within the string.
+        unsafe {
+            let tmp = *s.add(i);
+            *s.add(i) = *s.add(j);
+            *s.add(j) = tmp;
+        }
+    }
+    s
+}
+
+/// Aborts on a fortify bounds violation (shared with `wchar.rs`).
+pub(crate) fn fortify_chk_fail() -> ! {
+    crate::stdlib::abort()
+}
+
+/// Fortify `memcpy` (`__memcpy_chk`): aborts if `n > destlen`.
+///
+/// # Safety
+///
+/// Same as [`memcpy`], plus `dest` must be writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __memcpy_chk(
+    dest: *mut c_void,
+    src: *const c_void,
+    n: size_t,
+    destlen: size_t,
+) -> *mut c_void {
+    if n > destlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: size check passed; caller contracts match `memcpy`.
+    unsafe { memcpy(dest, src, n) }
+}
+
+/// Fortify `memmove` (`__memmove_chk`).
+///
+/// # Safety
+///
+/// Same as [`memmove`], plus `dest` writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __memmove_chk(
+    dest: *mut c_void,
+    src: *const c_void,
+    n: size_t,
+    destlen: size_t,
+) -> *mut c_void {
+    if n > destlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: size check passed.
+    unsafe { memmove(dest, src, n) }
+}
+
+/// Fortify `memset` (`__memset_chk`).
+///
+/// # Safety
+///
+/// Same as [`memset`], plus `s` writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __memset_chk(
+    s: *mut c_void,
+    c: c_int,
+    n: size_t,
+    destlen: size_t,
+) -> *mut c_void {
+    if n > destlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: size check passed.
+    unsafe { memset(s, c, n) }
+}
+
+/// Fortify `strcpy` (`__strcpy_chk`).
+///
+/// # Safety
+///
+/// Same as [`strcpy`]; `dest` must be writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strcpy_chk(
+    dest: *mut c_char,
+    src: *const c_char,
+    destlen: size_t,
+) -> *mut c_char {
+    // SAFETY: `src` NUL-terminated.
+    let n = unsafe { strlen(src) };
+    if n.saturating_add(1) > destlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: fits in `destlen`.
+    unsafe { strcpy(dest, src) }
+}
+
+/// Fortify `stpcpy` (`__stpcpy_chk`).
+///
+/// # Safety
+///
+/// Same as [`stpcpy`]; `dest` writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __stpcpy_chk(
+    dest: *mut c_char,
+    src: *const c_char,
+    destlen: size_t,
+) -> *mut c_char {
+    // SAFETY: `src` NUL-terminated.
+    let n = unsafe { strlen(src) };
+    if n.saturating_add(1) > destlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: fits in `destlen`.
+    unsafe { stpcpy(dest, src) }
+}
+
+/// Fortify `strncpy` (`__strncpy_chk`).
+///
+/// # Safety
+///
+/// Same as [`strncpy`]; `dest` writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strncpy_chk(
+    dest: *mut c_char,
+    src: *const c_char,
+    n: size_t,
+    destlen: size_t,
+) -> *mut c_char {
+    if n > destlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: size check passed.
+    unsafe { strncpy(dest, src, n) }
+}
+
+/// Fortify `strcat` (`__strcat_chk`).
+///
+/// # Safety
+///
+/// Same as [`strcat`]; `dest` writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strcat_chk(
+    dest: *mut c_char,
+    src: *const c_char,
+    destlen: size_t,
+) -> *mut c_char {
+    // SAFETY: `dest` is NUL-terminated.
+    let dlen = unsafe { strlen(dest) };
+    // SAFETY: `src` is NUL-terminated.
+    let slen = unsafe { strlen(src) };
+    if dlen >= destlen || slen.saturating_add(1) > destlen - dlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: fits in remaining capacity.
+    unsafe { strcat(dest, src) }
+}
+
+/// Fortify `strncat` (`__strncat_chk`).
+///
+/// # Safety
+///
+/// Same as [`strncat`]; `dest` writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strncat_chk(
+    dest: *mut c_char,
+    src: *const c_char,
+    n: size_t,
+    destlen: size_t,
+) -> *mut c_char {
+    // SAFETY: `dest` is NUL-terminated within `destlen`.
+    let dlen = unsafe { strlen(dest) };
+    // Match glibc: only the bytes actually appended (`strnlen(src, n)`) count.
+    // SAFETY: `src` is readable for at most `n` bytes (or until NUL).
+    let slen = unsafe { strnlen(src, n) };
+    if dlen >= destlen || slen.saturating_add(1) > destlen - dlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: fits in remaining capacity.
+    unsafe { strncat(dest, src, n) }
 }
 
 #[cfg(test)]

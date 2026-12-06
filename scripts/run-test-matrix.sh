@@ -7,7 +7,7 @@
 # Matrix:
 #   platforms: linux/arm64, linux/amd64
 #   C compilers: gcc, clang
-#   suites: scripts/check.sh, scripts/run-libc-test.sh
+#   suites: scripts/check.sh, scripts/run-glibc-tests.sh, scripts/run-libc-test.sh
 #
 # Usage:
 #   scripts/run-test-matrix.sh
@@ -19,7 +19,7 @@ cd "$ROOT"
 
 export PLATFORMS="${PLATFORMS:-linux/arm64 linux/amd64}"
 export COMPILERS="${COMPILERS:-gcc clang}"
-export SUITES="${SUITES:-check libc-test}"
+export SUITES="${SUITES:-check glibc-tests}"
 export JOBS="${JOBS:-2}"
 export ROOT
 
@@ -86,6 +86,11 @@ run_one() {
         check)
             PLATFORM="$platform" PURELIBC_CC_HOST="$compiler" \
                 ./scripts/in-docker.sh sh scripts/check.sh >"$log" 2>&1
+            rc=$?
+            ;;
+        glibc-tests)
+            PLATFORM="$platform" PURELIBC_CC_HOST="$compiler" \
+                ./scripts/in-docker.sh sh scripts/run-glibc-tests.sh >"$log" 2>&1
             rc=$?
             ;;
         libc-test)

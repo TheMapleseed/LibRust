@@ -509,6 +509,64 @@ pub extern "C" fn setegid(gid: gid_t) -> c_int {
     })
 }
 
+/// Sets real, effective, and saved user IDs (`setresuid(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn setresuid(ruid: uid_t, euid: uid_t, suid: uid_t) -> c_int {
+    // SAFETY: no pointer arguments.
+    crate::ret_c_int(unsafe {
+        syscall3(nr::SETRESUID, ruid as usize, euid as usize, suid as usize)
+    })
+}
+
+/// Sets real, effective, and saved group IDs (`setresgid(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn setresgid(rgid: gid_t, egid: gid_t, sgid: gid_t) -> c_int {
+    // SAFETY: no pointer arguments.
+    crate::ret_c_int(unsafe {
+        syscall3(nr::SETRESGID, rgid as usize, egid as usize, sgid as usize)
+    })
+}
+
+/// Gets real, effective, and saved user IDs (`getresuid(2)`).
+///
+/// # Safety
+///
+/// Non-null pointers must be writable `uid_t` locations.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getresuid(ruid: *mut uid_t, euid: *mut uid_t, suid: *mut uid_t) -> c_int {
+    // SAFETY: kernel writes through the three optional out-pointers.
+    crate::ret_c_int(unsafe {
+        syscall3(nr::GETRESUID, ruid as usize, euid as usize, suid as usize)
+    })
+}
+
+/// Gets real, effective, and saved group IDs (`getresgid(2)`).
+///
+/// # Safety
+///
+/// Non-null pointers must be writable `gid_t` locations.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getresgid(rgid: *mut gid_t, egid: *mut gid_t, sgid: *mut gid_t) -> c_int {
+    // SAFETY: kernel writes through the three optional out-pointers.
+    crate::ret_c_int(unsafe {
+        syscall3(nr::GETRESGID, rgid as usize, egid as usize, sgid as usize)
+    })
+}
+
+/// Disassociates parts of the process execution context (`unshare(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn unshare(flags: c_int) -> c_int {
+    // SAFETY: kernel validates `flags`.
+    crate::ret_c_int(unsafe { syscall1(nr::UNSHARE, flags as usize) })
+}
+
+/// Reassociates the calling thread with a namespace (`setns(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn setns(fd: c_int, nstype: c_int) -> c_int {
+    // SAFETY: kernel validates `fd` and `nstype`.
+    crate::ret_c_int(unsafe { syscall2(nr::SETNS, fd as usize, nstype as usize) })
+}
+
 /// Sets real and effective user IDs (`setreuid(2)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setreuid(ruid: uid_t, euid: uid_t) -> c_int {
@@ -1157,50 +1215,72 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
     })
 }
 
-/// Acquires every process-wide libc `SpinLock` in a fixed order before `clone`.
+/// Acquires process-wide libc locks **except** pthread `REGISTRY` (and `DL_LOCK`,
+/// which the caller already holds).
 ///
-/// Holding them across `fork` ensures the child never inherits a lock owned by a
-/// thread that does not exist in the child address space.
-fn acquire_library_locks_for_fork() {
-    // Order is load-bearing and must match runtime nesting:
-    // `dlopen` holds `DL_LOCK` then calls `malloc` (HEAP). Taking HEAP before
-    // `DL_LOCK` here would ABBA-deadlock against concurrent `dlopen`.
-    crate::dlfcn::lock_for_fork();
-    purelibc_alloc::lock_heap_for_fork();
+/// Full fork order (load-bearing):
+/// 1. block signals
+/// 2. `DL_LOCK`
+/// 3. `REGISTRY` (before HEAP: `drain_retired` / pthread paths nest REGISTRY→HEAP)
+/// 4. module locks that nest `module → HEAP` (`ENV_LOCK`, `TZ_STATE`, netdb, …)
+/// 5. `HEAP` last — it is a leaf lock; acquiring it earlier ABBA-deadlocks against
+///    `setenv`/`tzset`/`getpwent`/… that allocate while holding their module lock
+fn acquire_library_locks_after_registry() {
     crate::stdio::lock_for_fork();
     crate::stdlib::lock_for_fork();
     crate::netdb::lock_for_fork();
     crate::pwd::lock_for_fork();
     crate::grp::lock_for_fork();
+    crate::shadow::lock_for_fork();
+    crate::nss::lock_for_fork();
     crate::search::lock_for_fork();
     crate::semaphore::lock_for_fork();
     crate::syslog::lock_for_fork();
     crate::mntent::lock_for_fork();
     crate::utmpx::lock_for_fork();
     crate::time::lock_for_fork();
+    // Innermost: every path that nests `module → HEAP` must precede this.
+    purelibc_alloc::lock_heap_for_fork();
 }
 
-/// Releases locks acquired by [`acquire_library_locks_for_fork`].
+/// Releases locks acquired by [`acquire_library_locks_after_registry`] (not REGISTRY/DL).
 ///
 /// # Safety
 ///
-/// Caller must hold every lock acquired by [`acquire_library_locks_for_fork`].
-unsafe fn release_library_locks_for_fork() {
-    // SAFETY: reverse of `acquire_library_locks_for_fork`.
+/// Caller must hold those locks.
+unsafe fn release_library_locks_before_registry() {
+    // SAFETY: reverse of `acquire_library_locks_after_registry` (HEAP first).
     unsafe {
+        purelibc_alloc::unlock_heap_for_fork();
         crate::time::unlock_for_fork();
         crate::utmpx::unlock_for_fork();
         crate::mntent::unlock_for_fork();
         crate::syslog::unlock_for_fork();
         crate::semaphore::unlock_for_fork();
         crate::search::unlock_for_fork();
+        crate::nss::unlock_for_fork();
+        crate::shadow::unlock_for_fork();
         crate::grp::unlock_for_fork();
         crate::pwd::unlock_for_fork();
         crate::netdb::unlock_for_fork();
         crate::stdlib::unlock_for_fork();
         crate::stdio::unlock_for_fork();
-        purelibc_alloc::unlock_heap_for_fork();
-        crate::dlfcn::unlock_for_fork();
+    }
+}
+
+fn block_all_signals_for_fork(old: &mut crate::types::sigset_t) {
+    let mut full = crate::types::sigset_t::default();
+    // SAFETY: `full` / `old` are valid stack `sigset_t`s.
+    unsafe {
+        let _ = crate::signal::sigfillset(&mut full);
+        let _ = crate::signal::sigprocmask(crate::signal::SIG_BLOCK, &full, old);
+    }
+}
+
+fn restore_signals_after_fork(old: &crate::types::sigset_t) {
+    // SAFETY: `old` was filled by `block_all_signals_for_fork`.
+    unsafe {
+        let _ = crate::signal::sigprocmask(crate::signal::SIG_SETMASK, old, core::ptr::null_mut());
     }
 }
 
@@ -1218,59 +1298,73 @@ fn fork_with_atfork() -> pid_t {
             unsafe { prepare() };
         }
     }
-    acquire_library_locks_for_fork();
+    let mut old_mask = crate::types::sigset_t::default();
+    block_all_signals_for_fork(&mut old_mask);
+    // Hold `ATFORK_HANDLERS` across `clone` so the child never inherits it locked
+    // from a concurrent `pthread_atfork` (same bundling rule as every other libc lock).
+    crate::pthread::lock_atfork_for_fork();
+    // Order: DL_LOCK → REGISTRY → module locks → HEAP (HEAP last / leaf).
+    crate::dlfcn::lock_for_fork();
     let mut reg_guard = crate::pthread::lock_registry_for_fork();
+    acquire_library_locks_after_registry();
     // SAFETY: creating a child process via `clone(SIGCHLD)` shares no user pointers.
     let raw = unsafe { pure_syscall::syscall5(nr::CLONE, SIGCHLD as usize, 0, 0, 0, 0) };
     if raw == 0 {
         reg_guard.reset_child();
+        // Unlock reverse of acquire: HEAP → modules → REGISTRY → DL_LOCK → ATFORK.
+        // SAFETY: locks acquired above.
+        unsafe { release_library_locks_before_registry() };
         drop(reg_guard);
-        // SAFETY: this thread acquired the library locks above.
-        unsafe { release_library_locks_for_fork() };
+        // SAFETY: `DL_LOCK` still held.
+        unsafe { crate::dlfcn::unlock_for_fork() };
+        // SAFETY: `ATFORK_HANDLERS` still held.
+        unsafe { crate::pthread::unlock_atfork_for_fork() };
+        // Sole thread in the child: clear inherited per-FILE lock owners and any
+        // stuck `MAIN_MODULE_GATE` mid-init from a vanished parent thread.
+        crate::stdio::reset_file_locks_after_fork();
+        crate::dlfcn::reset_after_fork_child();
+        // Run child handlers under the fork-blocked mask (glibc/musl), then restore.
         for entry in &handlers[..n] {
             if let Some(child) = entry.child {
                 // SAFETY: registered `pthread_atfork` child callback is a valid C function pointer.
                 unsafe { child() };
             }
         }
+        restore_signals_after_fork(&old_mask);
         return 0;
     }
+    // SAFETY: locks acquired above.
+    unsafe { release_library_locks_before_registry() };
     drop(reg_guard);
-    // SAFETY: this thread acquired the library locks above.
-    unsafe { release_library_locks_for_fork() };
-    if raw < 0 {
-        return crate::ret_c_int(raw);
-    }
+    // SAFETY: `DL_LOCK` still held.
+    unsafe { crate::dlfcn::unlock_for_fork() };
+    // SAFETY: `ATFORK_HANDLERS` still held.
+    unsafe { crate::pthread::unlock_atfork_for_fork() };
+    // Parent handlers run on success *and* on `clone` failure so user locks
+    // taken in prepare are always released (glibc/musl behavior). Keep the
+    // fork-blocked mask until after these handlers complete.
     for entry in &handlers[..n] {
         if let Some(parent) = entry.parent {
             // SAFETY: registered `pthread_atfork` parent callback is a valid C function pointer.
             unsafe { parent() };
         }
     }
+    restore_signals_after_fork(&old_mask);
+    if raw < 0 {
+        return crate::ret_c_int(raw);
+    }
     raw as pid_t
 }
 
 /// Forks the calling process (`fork(2)`), running registered `pthread_atfork` handlers.
+///
+/// Always snapshots the atfork table under its lock (even when empty) so a
+/// `pthread_atfork` that races with a stale `ATFORK_LEN == 0` check cannot be
+/// skipped entirely. Handlers registered after the snapshot remain a POSIX-
+/// acknowledged race.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fork() -> pid_t {
-    if crate::pthread::has_atfork_handlers() {
-        return fork_with_atfork();
-    }
-    acquire_library_locks_for_fork();
-    let mut reg_guard = crate::pthread::lock_registry_for_fork();
-    // SAFETY: creating a child process via `clone(SIGCHLD)` shares no user pointers.
-    let raw = unsafe { pure_syscall::syscall5(nr::CLONE, SIGCHLD as usize, 0, 0, 0, 0) };
-    if raw == 0 {
-        reg_guard.reset_child();
-        drop(reg_guard);
-        // SAFETY: this thread acquired the library locks above.
-        unsafe { release_library_locks_for_fork() };
-        return 0;
-    }
-    drop(reg_guard);
-    // SAFETY: this thread acquired the library locks above.
-    unsafe { release_library_locks_for_fork() };
-    crate::ret_c_int(raw)
+    fork_with_atfork()
 }
 
 /// Replaces the current process image (`execve(2)`).
@@ -1976,6 +2070,40 @@ pub extern "C" fn syncfs(fd: c_int) -> c_int {
     crate::ret_c_int(unsafe { syscall1(nr::SYNCFS, fd as usize) })
 }
 
+/// Linux `reboot(2)` magic1 (`LINUX_REBOOT_MAGIC1`).
+pub const LINUX_REBOOT_MAGIC1: c_int = 0xfee1_dead_u32 as c_int;
+/// Linux `reboot(2)` magic2 (`LINUX_REBOOT_MAGIC2`).
+pub const LINUX_REBOOT_MAGIC2: c_int = 672_274_793;
+
+/// Reboots the system or enables/disables Ctrl-Alt-Del (`reboot(2)` / musl/glibc ABI).
+///
+/// Matches the libc wrapper `int reboot(int cmd)` (not the raw 4-argument syscall).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn reboot(cmd: c_int) -> c_int {
+    // SAFETY: fixed magics; `cmd` is an integer command; arg unused for standard cmds.
+    crate::ret_c_int(unsafe {
+        syscall4(
+            nr::REBOOT,
+            LINUX_REBOOT_MAGIC1 as usize,
+            LINUX_REBOOT_MAGIC2 as usize,
+            cmd as usize,
+            0,
+        )
+    })
+}
+
+/// Controls the kernel ring buffer (`klogctl(3)` / `syslog(2)`).
+///
+/// # Safety
+///
+/// `bufp` must be null or point to a writable buffer of at least `len` bytes when
+/// required by `typ`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn klogctl(typ: c_int, bufp: *mut c_char, len: c_int) -> c_int {
+    // SAFETY: kernel validates `bufp`/`len` for the given `typ`.
+    crate::ret_c_int(unsafe { syscall3(nr::SYSLOG, typ as usize, bufp as usize, len as usize) })
+}
+
 /// Changes the root directory of the calling process (`chroot(2)`).
 ///
 /// # Safety
@@ -2145,6 +2273,49 @@ pub unsafe extern "C" fn gethostname(name: *mut c_char, len: size_t) -> c_int {
     // SAFETY: `name` is writable for `len >= node.len()` bytes.
     unsafe { core::ptr::copy_nonoverlapping(node.as_ptr().cast::<c_char>(), name, node.len()) };
     0
+}
+
+/// Copies the NIS domain name into `name` (`getdomainname(2)`).
+///
+/// # Safety
+///
+/// `name` must be writable for `len` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getdomainname(name: *mut c_char, len: size_t) -> c_int {
+    if name.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+    // SAFETY: zeroed `utsname` is valid.
+    let mut uts: crate::sys::utsname::utsname = unsafe { core::mem::zeroed() };
+    // SAFETY: `uts` is live and writable.
+    if unsafe { crate::sys::utsname::uname(&mut uts) } < 0 {
+        return -1;
+    }
+    // SAFETY: `uname` NUL-terminates `domainname`.
+    let dom = unsafe { CStr::from_ptr(uts.domainname.as_ptr()) }.to_bytes_with_nul();
+    if dom.len() > len {
+        set_errno(ENAMETOOLONG);
+        return -1;
+    }
+    // SAFETY: `name` writable for `dom.len()` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(dom.as_ptr().cast::<c_char>(), name, dom.len()) };
+    0
+}
+
+/// Sets the NIS domain name (`setdomainname(2)`).
+///
+/// # Safety
+///
+/// `name` must point to `len` readable bytes (need not be NUL-terminated).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn setdomainname(name: *const c_char, len: size_t) -> c_int {
+    if name.is_null() && len != 0 {
+        set_errno(EFAULT);
+        return -1;
+    }
+    // SAFETY: kernel reads `len` bytes from `name`.
+    crate::ret_c_int(unsafe { syscall2(nr::SETDOMAINNAME, name as usize, len) })
 }
 
 /// Returns a unique 32-bit identifier for the current host (`gethostid(3)`).
@@ -2448,6 +2619,182 @@ pub unsafe extern "C" fn getopt(
         }
         c_int::from(ch)
     }
+}
+
+/// GNU `struct option` for [`getopt_long`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct option {
+    /// Long option name (NUL-terminated), or null sentinel.
+    pub name: *const c_char,
+    /// `no_argument` / `required_argument` / `optional_argument`.
+    pub has_arg: c_int,
+    /// If non-null, store `val` here and return 0.
+    pub flag: *mut c_int,
+    /// Value returned (or stored in `flag`).
+    pub val: c_int,
+}
+
+/// `getopt_long`: option takes no argument.
+#[allow(non_upper_case_globals)]
+pub const no_argument: c_int = 0;
+/// `getopt_long`: option requires an argument.
+#[allow(non_upper_case_globals)]
+pub const required_argument: c_int = 1;
+/// `getopt_long`: option may take an argument.
+#[allow(non_upper_case_globals)]
+pub const optional_argument: c_int = 2;
+
+unsafe fn getopt_long_inner(
+    argc: c_int,
+    argv: *const *mut c_char,
+    optstring: *const c_char,
+    longopts: *const option,
+    longindex: *mut c_int,
+    long_only: bool,
+) -> c_int {
+    use purelibc_core::getopt::{LongArgKind, LongMatch, LongOpt, match_long_argv};
+
+    // SAFETY: POSIX/GNU getopt globals + caller argv/longopts contracts.
+    unsafe {
+        optarg = null_mut();
+        if optind == 0 {
+            optind = 1;
+            OPTPOS.store(1, Ordering::Relaxed);
+        }
+        if optind >= argc || argv.is_null() {
+            return -1;
+        }
+        let arg = *argv.add(optind as usize);
+        if arg.is_null() {
+            return -1;
+        }
+        let arg_bytes = CStr::from_ptr(arg).to_bytes();
+        if arg_bytes == b"--" {
+            optind += 1;
+            OPTPOS.store(1, Ordering::Relaxed);
+            return -1;
+        }
+
+        if !longopts.is_null()
+            && purelibc_core::getopt::split_long_argv(arg_bytes, long_only).is_some()
+        {
+            // Materialize longopts into safe descriptors (cap 64 — typical CLI tables).
+            let mut table: [LongOpt<'_>; 64] = [LongOpt {
+                name: b"",
+                arg: LongArgKind::None,
+                val: 0,
+                has_flag: false,
+            }; 64];
+            let mut n = 0usize;
+            let mut flags: [*mut c_int; 64] = [null_mut(); 64];
+            let mut vals = [0i32; 64];
+            while n < 64 {
+                let opt = *longopts.add(n);
+                if opt.name.is_null() {
+                    break;
+                }
+                table[n] = LongOpt {
+                    name: CStr::from_ptr(opt.name).to_bytes(),
+                    arg: if opt.has_arg == required_argument {
+                        LongArgKind::Required
+                    } else if opt.has_arg == optional_argument {
+                        LongArgKind::Optional
+                    } else {
+                        LongArgKind::None
+                    },
+                    val: opt.val,
+                    has_flag: !opt.flag.is_null(),
+                };
+                flags[n] = opt.flag;
+                vals[n] = opt.val;
+                n += 1;
+            }
+            match match_long_argv(arg_bytes, &table[..n], long_only) {
+                LongMatch::Ambiguous | LongMatch::None => {
+                    optopt = 0;
+                    optind += 1;
+                    OPTPOS.store(1, Ordering::Relaxed);
+                    return c_int::from(b'?');
+                }
+                LongMatch::Hit {
+                    index,
+                    has_eq,
+                    eq_off,
+                } => {
+                    if !longindex.is_null() {
+                        *longindex = index as c_int;
+                    }
+                    optind += 1;
+                    OPTPOS.store(1, Ordering::Relaxed);
+                    let kind = table[index].arg;
+                    if kind == LongArgKind::Required {
+                        if has_eq {
+                            optarg = arg.add(eq_off + 1);
+                        } else if optind < argc {
+                            optarg = *argv.add(optind as usize);
+                            optind += 1;
+                        } else {
+                            return if !optstring.is_null()
+                                && CStr::from_ptr(optstring).to_bytes().first() == Some(&b':')
+                            {
+                                c_int::from(b':')
+                            } else {
+                                c_int::from(b'?')
+                            };
+                        }
+                    } else if kind == LongArgKind::Optional && has_eq {
+                        optarg = arg.add(eq_off + 1);
+                    }
+                    if table[index].has_flag {
+                        *flags[index] = vals[index];
+                        return 0;
+                    }
+                    return vals[index];
+                }
+            }
+        }
+
+        if optstring.is_null() {
+            return -1;
+        }
+        getopt(argc, argv, optstring)
+    }
+}
+
+/// Parses short and long command-line options (`getopt_long(3)`).
+///
+/// # Safety
+///
+/// `argv` holds `argc` NUL-terminated strings; `optstring` and each `longopts[].name`
+/// must be NUL-terminated; `longopts` is terminated by a null `name`; `longindex` may be null.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getopt_long(
+    argc: c_int,
+    argv: *const *mut c_char,
+    optstring: *const c_char,
+    longopts: *const option,
+    longindex: *mut c_int,
+) -> c_int {
+    // SAFETY: forwarded with caller contracts.
+    unsafe { getopt_long_inner(argc, argv, optstring, longopts, longindex, false) }
+}
+
+/// Like [`getopt_long`] but a single `-` may introduce a long option (`getopt_long_only(3)`).
+///
+/// # Safety
+///
+/// See [`getopt_long`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getopt_long_only(
+    argc: c_int,
+    argv: *const *mut c_char,
+    optstring: *const c_char,
+    longopts: *const option,
+    longindex: *mut c_int,
+) -> c_int {
+    // SAFETY: forwarded with caller contracts.
+    unsafe { getopt_long_inner(argc, argv, optstring, longopts, longindex, true) }
 }
 
 /// Detaches the calling process into the background (`daemon(3)`).

@@ -12,10 +12,10 @@ pub use purelibc_core::io_events::{
 };
 use purelibc_core::pthread::sched_param;
 
-use crate::errno::{EBADF, EINVAL, ENOMEM, get_errno};
+use crate::errno::{EBADF, EINTR, EINVAL, ENOMEM, get_errno};
 use crate::fcntl::{F_DUPFD_CLOEXEC, O_CLOEXEC, fcntl, openat_raw};
 use crate::malloc::{free, malloc, realloc};
-use crate::sched::sched_setscheduler;
+use crate::sched::{sched_setparam, sched_setscheduler};
 use crate::signal::{SIG_DFL, SIG_SETMASK, sigaction as c_sigaction, sigismember, sigprocmask};
 use crate::string::{memcpy, strlen};
 use crate::sys::wait::waitpid;
@@ -571,6 +571,11 @@ unsafe fn apply_attributes(attr: &posix_spawnattr_t) -> c_int {
         if unsafe { sched_setscheduler(0, attr.__policy, &attr.__sp) } < 0 {
             return get_errno();
         }
+    } else if (flags & POSIX_SPAWN_SETSCHEDPARAM) != 0 {
+        // SAFETY: `attr.__sp` is a valid `sched_param`.
+        if unsafe { sched_setparam(0, &attr.__sp) } < 0 {
+            return get_errno();
+        }
     }
     0
 }
@@ -746,13 +751,30 @@ unsafe fn spawn_common(
     unsafe {
         let _ = close(err_w);
         let mut child_err: c_int = 0;
-        let n = read(
-            err_r,
-            (&raw mut child_err).cast(),
-            core::mem::size_of::<c_int>(),
-        );
+        let need = core::mem::size_of::<c_int>();
+        let mut got = 0usize;
+        loop {
+            let n = read(
+                err_r,
+                (&raw mut child_err).cast::<u8>().add(got).cast(),
+                need - got,
+            );
+            if n < 0 {
+                if get_errno() == EINTR {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            got += n as usize;
+            if got >= need {
+                break;
+            }
+        }
         let _ = close(err_r);
-        if n == core::mem::size_of::<c_int>() as isize {
+        if got == need {
             let mut status: c_int = 0;
             let _ = waitpid(child, &mut status, 0);
             return child_err;

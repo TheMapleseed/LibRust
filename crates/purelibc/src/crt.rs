@@ -86,30 +86,29 @@ pub unsafe extern "C" fn purelibc_crt_init(
                 return c;
             }
         }
-        // `AT_RANDOM` absent/zero: reseed via `getrandom(2)` so we never keep the
-        // known compile-time `__stack_chk_guard` sentinel.
-        let mut buf = 0usize;
-        let n = pure_syscall::syscall3(
-            pure_syscall::nr::GETRANDOM,
-            (&raw mut buf) as usize,
-            core::mem::size_of::<usize>(),
-            0,
-        );
-        if n == core::mem::size_of::<usize>() as isize {
-            let c = buf & !0xffusize;
-            if c != 0 {
-                return c;
+        // `AT_RANDOM` absent/zero: reseed via `getrandom(2)`. Retry a few times;
+        // if entropy is unavailable, fail closed — a known canary is worse than abort.
+        for _ in 0..8 {
+            let mut buf = 0usize;
+            let n = pure_syscall::syscall3(
+                pure_syscall::nr::GETRANDOM,
+                (&raw mut buf) as usize,
+                core::mem::size_of::<usize>(),
+                0,
+            );
+            if n == core::mem::size_of::<usize>() as isize {
+                let c = buf & !0xffusize;
+                if c != 0 {
+                    return c;
+                }
             }
         }
-        // Last-resort mix; still clears the low byte and forces non-zero.
-        let pid = pure_syscall::syscall0(pure_syscall::nr::GETPID) as usize;
-        let tid = pure_syscall::syscall0(pure_syscall::nr::GETTID) as usize;
-        let mut c = (pid.wrapping_mul(0x9E37_79B9)) ^ tid.wrapping_shl(16) ^ 0xA5A5_5A5A;
-        c &= !0xffusize;
-        if c == 0 {
-            c = 0x0100;
+        let msg = b"*** purelibc: cannot obtain stack canary entropy ***\n";
+        let _ =
+            pure_syscall::syscall3(pure_syscall::nr::WRITE, 2, msg.as_ptr() as usize, msg.len());
+        loop {
+            let _ = pure_syscall::syscall1(pure_syscall::nr::EXIT_GROUP, 127);
         }
-        c
     }
 }
 

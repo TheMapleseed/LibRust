@@ -68,6 +68,66 @@ impl LongDouble {
     }
 }
 
+/// Converts a `LongDouble` to `f64`, rounding to the nearest representable value.
+///
+/// For NaN, infinity, and zero, the standard IEEE 754 special values are returned.
+/// For finite values, the conversion truncates the mantissa to 52 bits (double precision),
+/// which is sufficient for monetary values up to ~10^15.
+pub fn ldbl_to_f64(ld: &LongDouble) -> f64 {
+    if ld.is_nan {
+        return f64::NAN;
+    }
+    if ld.is_inf {
+        return if ld.neg { f64::NEG_INFINITY } else { f64::INFINITY };
+    }
+    if ld.is_zero || ld.sig == 0 {
+        return if ld.neg { -0.0_f64 } else { 0.0_f64 };
+    }
+    // `value = (-1)^neg * sig * 2^exp2`, sig has MSB at bit `MANT_BITS - 1` (normalized).
+    // Find position of MSB in sig (0-indexed within u128).
+    let msb_pos = 127 - ld.sig.leading_zeros() as i32; // position of leading 1 bit
+    // Unbiased exponent of the implicit leading bit in f64 format
+    let f64_exp_unbiased = ld.exp2 as i64 + msb_pos as i64;
+    // f64 biased exponent (bias = 1023, normal range 1–2046)
+    let biased = f64_exp_unbiased + 1023;
+    if biased <= 0 {
+        // Underflow to zero (subnormals not needed for monetary formatting).
+        return if ld.neg { -0.0_f64 } else { 0.0_f64 };
+    }
+    if biased >= 2047 {
+        return if ld.neg { f64::NEG_INFINITY } else { f64::INFINITY };
+    }
+    // Extract the top 52 mantissa bits (excluding the implicit leading 1).
+    // sig has its implicit-1 at bit msb_pos within the u128.
+    let mantissa: u64 = if msb_pos >= 52 {
+        // Shift right so that bit msb_pos becomes the implicit bit at position 52.
+        let shift = msb_pos - 52;
+        // Round-to-nearest: check the guard bit and sticky bits.
+        let guard = (ld.sig >> (shift - 1) as u32) & 1;
+        let sticky = (ld.sig & ((1u128 << (shift - 1)) - 1)) != 0;
+        let m = (ld.sig >> shift as u32) as u64 & 0x000F_FFFF_FFFF_FFFF;
+        // Add rounding increment.
+        let round = if guard == 1 && (sticky || (m & 1) == 1) { 1u64 } else { 0 };
+        m.wrapping_add(round)
+    } else {
+        // sig smaller than f64 mantissa; shift left to fill.
+        let shift = 52 - msb_pos;
+        (ld.sig << shift as u32) as u64 & 0x000F_FFFF_FFFF_FFFF
+    };
+    // Check for mantissa overflow (carry into exponent after rounding).
+    let (biased_final, mantissa_final) = if mantissa >> 52 != 0 {
+        (biased + 1, mantissa & 0x000F_FFFF_FFFF_FFFF)
+    } else {
+        (biased, mantissa)
+    };
+    if biased_final >= 2047 {
+        return if ld.neg { f64::NEG_INFINITY } else { f64::INFINITY };
+    }
+    let bits: u64 =
+        ((ld.neg as u64) << 63) | ((biased_final as u64) << 52) | mantissa_final;
+    f64::from_bits(bits)
+}
+
 /// Packs `(neg, sig, exp2, sticky)` into an exact `LongDouble` rounded to `MANT_BITS`
 /// using round-to-nearest-ties-to-even, returning `(value, range_error)`.
 pub fn pack_ldbl(neg: bool, sig: u128, exp2: i32, sticky: bool) -> (LongDouble, bool) {

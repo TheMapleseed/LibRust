@@ -184,6 +184,17 @@ mod arch {
         vr_offs: i32,
     }
 
+    /// Stores ABI `long double` (IEEE binary128) at `dst`.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be writable for 16 bytes with suitable alignment for `long double`.
+    pub unsafe fn store_long_double(dst: *mut u8, val: LongDouble) {
+        let bits = to_raw_u128(val);
+        // SAFETY: caller guarantees a writable 16-byte `long double` slot.
+        unsafe { dst.cast::<u128>().write_unaligned(bits) };
+    }
+
     /// Extracts next `long double` argument from `VaList` on `aarch64` AAPCS64.
     ///
     /// # Safety
@@ -703,6 +714,16 @@ mod arch {
         fp_offset: u32,
         overflow_arg_area: *mut u8,
         reg_save_area: *mut u8,
+    }
+
+    /// Stores ABI `long double` (80-bit x87 in a 16-byte slot) at `dst`.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be writable for at least 10 bytes (typically a 16-byte `long double`).
+    pub unsafe fn store_long_double(dst: *mut u8, val: LongDouble) {
+        // SAFETY: caller guarantees a writable x87 `long double` destination.
+        unsafe { write_x87(dst.cast::<[u8; 10]>(), val) };
     }
 
     /// Extracts next `long double` argument from `VaList` on SysV `x86_64`.

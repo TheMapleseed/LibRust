@@ -5,7 +5,7 @@ use core::ffi::{c_char, c_int, c_long, c_uint, c_ushort};
 
 pub use purelibc_core::rand::RAND_MAX;
 use purelibc_core::rand::{
-    RandomMeta, new_default_random_buf, rand_r_step, rand64_step, seed48_from_long, step48_custom,
+    RandomMeta, new_default_random_buf, rand_r_step, seed48_from_long, step48_custom,
     step48_words_custom, to_drand48, to_lrand48, to_mrand48,
 };
 
@@ -14,11 +14,8 @@ use crate::ffi::SyncCell;
 use crate::sync::SpinLock;
 use crate::types::size_t;
 
-static RAND_SEED: SpinLock<u64> = SpinLock::new(1);
-
 /// Acquires RNG locks for `fork` lock bundling.
 pub(crate) fn lock_for_fork() {
-    RAND_SEED.lock_raw();
     RANDOM_LOCK.lock_raw();
     SEED48.lock_raw();
 }
@@ -33,7 +30,6 @@ pub(crate) unsafe fn unlock_for_fork() {
     unsafe {
         SEED48.unlock_raw();
         RANDOM_LOCK.unlock_raw();
-        RAND_SEED.unlock_raw();
     }
 }
 
@@ -52,17 +48,17 @@ pub unsafe extern "C" fn rand_r(seedp: *mut c_uint) -> c_int {
 }
 
 /// Returns a pseudo-random integer in `0..=RAND_MAX`.
+///
+/// On Linux/glibc, `rand` is the same generator as [`random`] (TYPE_3).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn rand() -> c_int {
-    let mut s = RAND_SEED.lock();
-    rand64_step(&mut s)
+    random() as c_int
 }
 
-/// Seeds [`rand`].
+/// Seeds [`rand`] (alias of [`srandom`], matching glibc).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn srand(seed: c_uint) {
-    let mut s = RAND_SEED.lock();
-    *s = u64::from(seed).wrapping_sub(1);
+    srandom(seed);
 }
 
 struct RandomState {

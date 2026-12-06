@@ -214,21 +214,473 @@ pub struct lconv {
     pub int_n_sign_posn: c_char,
 }
 
+/// Character encoding for a locale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codeset {
+    /// US-ASCII / ANSI_X3.4-1968 (7-bit only; bytes 0x80-0xFF are invalid).
+    Ascii,
+    /// UTF-8 (variable-width; `MB_CUR_MAX` = 4).
+    Utf8,
+    /// ISO-8859-1 / Latin-1 (8-bit; every byte maps directly to its Unicode code point).
+    Iso8859_1,
+    /// ISO-8859-2 / Latin-2 (Central European).
+    Iso8859_2,
+    /// ISO-8859-9 / Latin-5 (Turkish).
+    Iso8859_9,
+    /// EUC-JP (Japanese; `MB_CUR_MAX` = 3).
+    EucJp,
+    /// EUC-TW (Traditional Chinese; `MB_CUR_MAX` = 4).
+    EucTw,
+}
+
+impl Codeset {
+    /// Returns `true` when the codeset is UTF-8.
+    #[inline]
+    pub const fn is_utf8(self) -> bool {
+        matches!(self, Codeset::Utf8)
+    }
+
+    /// Returns the maximum multibyte sequence length for `MB_CUR_MAX`.
+    #[inline]
+    pub const fn mb_cur_max(self) -> usize {
+        match self {
+            Codeset::Utf8 => 4,
+            Codeset::EucJp => 3,
+            Codeset::EucTw => 4,
+            _ => 1,
+        }
+    }
+}
+
+/// Language identifier (ISO 639-1 two-letter code).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LangId {
+    /// C / POSIX pseudo-locale.
+    C,
+    /// English.
+    En,
+    /// German.
+    De,
+    /// French.
+    Fr,
+    /// Spanish.
+    Es,
+    /// Polish.
+    Pl,
+    /// Russian.
+    Ru,
+    /// Japanese.
+    Ja,
+    /// Chinese.
+    Zh,
+    /// Turkish.
+    Tr,
+    /// Croatian / Bosnian / Serbian (Latin).
+    Hr,
+    /// Hindi.
+    Hi,
+    /// Greek.
+    El,
+    /// Tajik.
+    Tg,
+    /// Unknown / other.
+    Unknown,
+}
+
+/// Parsed locale specification (codeset + language).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocaleSpec {
+    /// Character encoding for this locale.
+    pub codeset: Codeset,
+    /// Language identifier.
+    pub lang: LangId,
+}
+
+impl LocaleSpec {
+    /// C / POSIX locale with ASCII encoding.
+    pub const fn c() -> Self {
+        Self { codeset: Codeset::Ascii, lang: LangId::C }
+    }
+    /// C.UTF-8 locale.
+    pub const fn c_utf8() -> Self {
+        Self { codeset: Codeset::Utf8, lang: LangId::C }
+    }
+    /// Returns `true` when the codeset is UTF-8.
+    #[inline]
+    pub const fn is_utf8(self) -> bool {
+        self.codeset.is_utf8()
+    }
+}
+
+/// Locale-specific monetary formatting data (safe, no raw pointers).
+#[derive(Clone, Copy, Debug)]
+pub struct LocaleMonetary {
+    /// ISO 4217 currency code, e.g. `b"USD"`.
+    pub int_curr_symbol: &'static [u8],
+    /// Separator inserted between int_curr_symbol and value (e.g. `b' '` for `"USD "`).
+    pub int_curr_sep: u8,
+    /// National currency symbol (UTF-8), e.g. `b"$"`, `b"\xe2\x82\xac"` (€).
+    pub currency_symbol: &'static [u8],
+    /// Monetary decimal point bytes, e.g. `b"."` or `b","`.
+    pub mon_decimal_point: &'static [u8],
+    /// Monetary thousands separator bytes.
+    pub mon_thousands_sep: &'static [u8],
+    /// Grouping array: each byte is a group size from the right; `0` = repeat last;
+    /// `127` = no further grouping.
+    pub mon_grouping: &'static [u8],
+    /// String prepended for positive values (usually empty).
+    pub positive_sign: &'static [u8],
+    /// String prepended/appended for negative values, e.g. `b"-"`.
+    pub negative_sign: &'static [u8],
+    /// Fractional digits for `%n` (national).
+    pub frac_digits: u8,
+    /// Fractional digits for `%i` (international).
+    pub int_frac_digits: u8,
+    // ---- national currency (%n) ----
+    /// `true` if currency symbol precedes the value.
+    pub p_cs_precedes: bool,
+    /// Spacing for positive: 0=none, 1=space, 2=use `int_curr_sep`.
+    pub p_sep_by_space: u8,
+    /// `true` if currency symbol precedes negative value.
+    pub n_cs_precedes: bool,
+    /// Spacing for negative.
+    pub n_sep_by_space: u8,
+    /// Sign position for positive: 1=sign precedes value+symbol, 4=sign follows symbol.
+    pub p_sign_posn: u8,
+    /// Sign position for negative.
+    pub n_sign_posn: u8,
+    // ---- international currency (%i) ----
+    /// `true` if int_curr_symbol precedes positive value.
+    pub int_p_cs_precedes: bool,
+    /// Spacing for positive international.
+    pub int_p_sep_by_space: u8,
+    /// `true` if int_curr_symbol precedes negative value.
+    pub int_n_cs_precedes: bool,
+    /// Spacing for negative international.
+    pub int_n_sep_by_space: u8,
+    /// Sign position for positive international.
+    pub int_p_sign_posn: u8,
+    /// Sign position for negative international.
+    pub int_n_sign_posn: u8,
+}
+
+// ── Monetary locale data ─────────────────────────────────────────────────────
+
+/// en_US monetary conventions (ISO-8859-1 and UTF-8 share the same monetary data).
+pub static MONETARY_EN_US: LocaleMonetary = LocaleMonetary {
+    int_curr_symbol: b"USD",
+    int_curr_sep: b' ',
+    currency_symbol: b"$",
+    mon_decimal_point: b".",
+    mon_thousands_sep: b",",
+    mon_grouping: &[3, 0],
+    positive_sign: b"",
+    negative_sign: b"-",
+    frac_digits: 2,
+    int_frac_digits: 2,
+    p_cs_precedes: true,
+    p_sep_by_space: 0,
+    n_cs_precedes: true,
+    n_sep_by_space: 0,
+    p_sign_posn: 1,
+    n_sign_posn: 1,
+    int_p_cs_precedes: true,
+    int_p_sep_by_space: 2,
+    int_n_cs_precedes: true,
+    int_n_sep_by_space: 2,
+    int_p_sign_posn: 1,
+    int_n_sign_posn: 1,
+};
+
+/// de_DE monetary conventions (UTF-8; euro, German grouping).
+pub static MONETARY_DE_DE: LocaleMonetary = LocaleMonetary {
+    int_curr_symbol: b"EUR",
+    int_curr_sep: b' ',
+    currency_symbol: b"\xe2\x82\xac", // €
+    mon_decimal_point: b",",
+    mon_thousands_sep: b".",
+    mon_grouping: &[3, 0],
+    positive_sign: b"",
+    negative_sign: b"-",
+    frac_digits: 2,
+    int_frac_digits: 2,
+    p_cs_precedes: false,
+    p_sep_by_space: 1,
+    n_cs_precedes: false,
+    n_sep_by_space: 1,
+    p_sign_posn: 1,
+    n_sign_posn: 1,
+    int_p_cs_precedes: false,
+    int_p_sep_by_space: 2,
+    int_n_cs_precedes: false,
+    int_n_sep_by_space: 2,
+    int_p_sign_posn: 1,
+    int_n_sign_posn: 1,
+};
+
+/// tg_TJ monetary conventions (Tajik; narrow no-break space U+202F as thousands sep).
+pub static MONETARY_TG_TJ: LocaleMonetary = LocaleMonetary {
+    int_curr_symbol: b"TJS",
+    int_curr_sep: b' ',
+    currency_symbol: b"\xd1\x80\xd1\x83\xd0\xb1", // руб
+    mon_decimal_point: b".",
+    mon_thousands_sep: b"\xe2\x80\xaf", // U+202F narrow no-break space
+    mon_grouping: &[3, 0],
+    positive_sign: b"",
+    negative_sign: b"-",
+    frac_digits: 2,
+    int_frac_digits: 2,
+    p_cs_precedes: false,
+    p_sep_by_space: 1,
+    n_cs_precedes: false,
+    n_sep_by_space: 1,
+    p_sign_posn: 1,
+    n_sign_posn: 1,
+    int_p_cs_precedes: false,
+    int_p_sep_by_space: 2,
+    int_n_cs_precedes: false,
+    int_n_sep_by_space: 2,
+    int_p_sign_posn: 1,
+    int_n_sign_posn: 1,
+};
+
+/// hr_HR monetary conventions (Croatian; euro, German-style grouping).
+pub static MONETARY_HR_HR: LocaleMonetary = LocaleMonetary {
+    int_curr_symbol: b"EUR",
+    int_curr_sep: b' ',
+    currency_symbol: b"\xe2\x82\xac", // €
+    mon_decimal_point: b",",
+    mon_thousands_sep: b".",
+    mon_grouping: &[3, 0],
+    positive_sign: b"",
+    negative_sign: b"-",
+    frac_digits: 2,
+    int_frac_digits: 2,
+    p_cs_precedes: false,
+    p_sep_by_space: 1,
+    n_cs_precedes: false,
+    n_sep_by_space: 1,
+    p_sign_posn: 1,
+    n_sign_posn: 1,
+    int_p_cs_precedes: true,
+    int_p_sep_by_space: 2,
+    int_n_cs_precedes: true,
+    int_n_sep_by_space: 2,
+    int_p_sign_posn: 1,
+    int_n_sign_posn: 1,
+};
+
+/// hi_IN monetary conventions (Indian; Indian grouping 3,2,2,...).
+pub static MONETARY_HI_IN: LocaleMonetary = LocaleMonetary {
+    int_curr_symbol: b"INR",
+    int_curr_sep: b' ',
+    currency_symbol: b"\xe2\x82\xb9", // ₹ U+20B9
+    mon_decimal_point: b".",
+    mon_thousands_sep: b",",
+    mon_grouping: &[3, 2, 0],
+    positive_sign: b"",
+    negative_sign: b"-",
+    frac_digits: 2,
+    int_frac_digits: 2,
+    p_cs_precedes: true,
+    p_sep_by_space: 0,
+    n_cs_precedes: true,
+    n_sep_by_space: 0,
+    p_sign_posn: 1,
+    n_sign_posn: 1,
+    int_p_cs_precedes: true,
+    int_p_sep_by_space: 0,
+    int_n_cs_precedes: true,
+    int_n_sep_by_space: 0,
+    int_p_sign_posn: 1,
+    int_n_sign_posn: 1,
+};
+
+/// el_GR monetary conventions (Greek; euro, no space between value and symbol).
+pub static MONETARY_EL_GR: LocaleMonetary = LocaleMonetary {
+    int_curr_symbol: b"EUR",
+    int_curr_sep: b' ',
+    currency_symbol: b"\xe2\x82\xac", // €
+    mon_decimal_point: b",",
+    mon_thousands_sep: b".",
+    mon_grouping: &[3, 0],
+    positive_sign: b"",
+    negative_sign: b"-",
+    frac_digits: 2,
+    int_frac_digits: 2,
+    p_cs_precedes: false,
+    p_sep_by_space: 0,
+    n_cs_precedes: false,
+    n_sep_by_space: 0,
+    p_sign_posn: 1,
+    n_sign_posn: 1,
+    int_p_cs_precedes: false,
+    int_p_sep_by_space: 0,
+    int_n_cs_precedes: false,
+    int_n_sep_by_space: 0,
+    int_p_sign_posn: 1,
+    int_n_sign_posn: 1,
+};
+
+/// C/POSIX monetary conventions (all CHAR_MAX / empty).
+pub static MONETARY_C: LocaleMonetary = LocaleMonetary {
+    int_curr_symbol: b"",
+    int_curr_sep: b' ',
+    currency_symbol: b"",
+    mon_decimal_point: b".",
+    mon_thousands_sep: b"",
+    mon_grouping: &[127],
+    positive_sign: b"",
+    negative_sign: b"",
+    frac_digits: 127,
+    int_frac_digits: 127,
+    p_cs_precedes: true,
+    p_sep_by_space: 0,
+    n_cs_precedes: true,
+    n_sep_by_space: 0,
+    p_sign_posn: 1,
+    n_sign_posn: 1,
+    int_p_cs_precedes: true,
+    int_p_sep_by_space: 0,
+    int_n_cs_precedes: true,
+    int_n_sep_by_space: 0,
+    int_p_sign_posn: 1,
+    int_n_sign_posn: 1,
+};
+
+/// Returns the monetary conventions for a [`LocaleSpec`].
+pub fn locale_monetary(spec: LocaleSpec) -> &'static LocaleMonetary {
+    match spec.lang {
+        LangId::En => &MONETARY_EN_US,
+        LangId::De => &MONETARY_DE_DE,
+        LangId::Tg => &MONETARY_TG_TJ,
+        LangId::Hr => &MONETARY_HR_HR,
+        LangId::Hi => &MONETARY_HI_IN,
+        LangId::El => &MONETARY_EL_GR,
+        _ => &MONETARY_C,
+    }
+}
+
+// ── Locale name parsing ───────────────────────────────────────────────────────
+
+/// Normalizes a codeset name (strips `-`, `_`, `.`, spaces; uppercases).
+///
+/// Dots are stripped so `ANSI_X3.4-1968` normalizes to `ANSIX341968`.
+fn normalize_codeset(raw: &[u8], out: &mut [u8; 32]) -> usize {
+    let mut n = 0usize;
+    for &b in raw {
+        if matches!(b, b'-' | b'_' | b'.' | b' ') {
+            continue;
+        }
+        if n >= out.len() {
+            return n;
+        }
+        out[n] = b.to_ascii_uppercase();
+        n += 1;
+    }
+    n
+}
+
+/// Parses a codeset suffix (the part after `.` in a locale name).
+fn parse_codeset_part(raw: &[u8]) -> Option<Codeset> {
+    let mut norm = [0u8; 32];
+    let n = normalize_codeset(raw, &mut norm);
+    Some(match &norm[..n] {
+        b"UTF8" => Codeset::Utf8,
+        b"ANSIX341968" | b"ANSI" | b"ASCII" | b"USASCII" | b"ISO646US" | b"646" => Codeset::Ascii,
+        b"ISO88591" | b"LATIN1" | b"L1" => Codeset::Iso8859_1,
+        b"ISO88592" | b"LATIN2" | b"L2" => Codeset::Iso8859_2,
+        b"ISO88599" | b"LATIN5" | b"L5" => Codeset::Iso8859_9,
+        b"EUCJP" | b"UJIS" => Codeset::EucJp,
+        b"EUCTW" => Codeset::EucTw,
+        _ => return None,
+    })
+}
+
+/// Parses a locale language prefix (up to the first `.` or end of string).
+fn parse_lang_part(raw: &[u8]) -> LangId {
+    if raw.len() < 2 {
+        return LangId::Unknown;
+    }
+    let lo = [raw[0].to_ascii_lowercase(), raw[1].to_ascii_lowercase()];
+    match &lo {
+        b"en" => LangId::En,
+        b"de" => LangId::De,
+        b"fr" => LangId::Fr,
+        b"es" => LangId::Es,
+        b"pl" => LangId::Pl,
+        b"ru" => LangId::Ru,
+        b"ja" => LangId::Ja,
+        b"zh" => LangId::Zh,
+        b"tr" => LangId::Tr,
+        b"hr" | b"bs" | b"sr" => LangId::Hr,
+        b"hi" | b"mr" | b"ne" => LangId::Hi,
+        b"el" => LangId::El,
+        b"tg" => LangId::Tg,
+        _ => LangId::Unknown,
+    }
+}
+
+/// Parses an explicit locale name into a [`LocaleSpec`].
+///
+/// Returns `None` for unsupported encodings. An empty `bytes` slice should be
+/// handled by the caller (inspect `LC_ALL`/`LC_CTYPE`/`LANG` environment).
+pub fn parse_locale_spec(bytes: &[u8]) -> Option<LocaleSpec> {
+    // Fast path for exact matches.
+    match bytes {
+        b"C" | b"POSIX" => return Some(LocaleSpec::c()),
+        b"C.UTF-8" | b"POSIX.UTF-8" | b"UTF-8" => return Some(LocaleSpec::c_utf8()),
+        _ => {}
+    }
+    // Find the codeset part after the first '.'.
+    let Some(dot) = bytes.iter().position(|&b| b == b'.') else {
+        // No dot → try to interpret the whole string as a codeset (e.g. "UTF-8").
+        let codeset = parse_codeset_part(bytes)?;
+        return Some(LocaleSpec { codeset, lang: LangId::Unknown });
+    };
+    let lang_country = &bytes[..dot];
+    let codeset_part = &bytes[dot + 1..];
+    let codeset = parse_codeset_part(codeset_part)?;
+    let lang = parse_lang_part(lang_country);
+    // Reject locales whose language prefix we do not recognise.  Returning
+    // `None` causes `setlocale` to return NULL (locale not supported), which
+    // is the POSIX-specified behaviour for unsupported locales.  Without this
+    // guard, unknown-language locales would silently fall back to the C locale
+    // while still returning a non-NULL pointer, causing callers to believe the
+    // locale was successfully installed and then produce wrong output.
+    if lang == LangId::Unknown {
+        return None;
+    }
+    Some(LocaleSpec { codeset, lang })
+}
+
 /// Checks whether an environment locale value selects UTF-8.
 pub fn env_is_utf8(val: &[u8]) -> bool {
     val.ends_with(b"UTF-8") || val.ends_with(b"utf8") || val.ends_with(b"UTF8")
 }
 
-/// Maps an explicit non-empty locale name (`"C"`, `"POSIX"`, `"C.UTF-8"`, ...) to `Some(is_utf8)`,
-/// returning `None` if unsupported (empty string `""` means caller should inspect `LC_ALL`/`LC_CTYPE`/`LANG`).
+/// Maps an explicit non-empty locale name to `Some(is_utf8)`.
+///
+/// Returns `None` if unsupported (empty `""` means caller should inspect the environment).
+/// Calls [`parse_locale_spec`] internally.
 pub fn parse_explicit_locale_name(bytes: &[u8]) -> Option<bool> {
-    match bytes {
-        b"C" | b"POSIX" => Some(false),
-        b"C.UTF-8" | b"POSIX.UTF-8" | b"en_US.UTF-8" | b"en_GB.UTF-8" | b"en.UTF-8" | b"UTF-8" => {
-            Some(true)
-        }
-        _ => None,
+    parse_locale_spec(bytes).map(|s| s.codeset.is_utf8())
+}
+
+/// Returns the static C string literal for `nl_langinfo_l` given a full [`LocaleSpec`].
+pub fn langinfo_cstr_spec(item: nl_item, spec: LocaleSpec) -> &'static core::ffi::CStr {
+    if item == CODESET {
+        return match spec.codeset {
+            Codeset::Utf8 => c"UTF-8",
+            Codeset::Ascii => c"ANSI_X3.4-1968",
+            Codeset::Iso8859_1 => c"ISO-8859-1",
+            Codeset::Iso8859_2 => c"ISO-8859-2",
+            Codeset::Iso8859_9 => c"ISO-8859-9",
+            Codeset::EucJp => c"EUC-JP",
+            Codeset::EucTw => c"EUC-TW",
+        };
     }
+    langinfo_cstr(item, spec.codeset.is_utf8())
 }
 
 /// Returns the static C string literal for `nl_langinfo_l`.

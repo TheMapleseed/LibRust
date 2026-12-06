@@ -1,9 +1,9 @@
 //! Time functions (`<time.h>` and `<sys/time.h>`), delegating pure calendar,
 //! formatting, and parsing logic to [`purelibc_core::time`].
 
-use core::ffi::{c_char, c_int, c_long, c_void};
+use core::ffi::{CStr, c_char, c_int, c_long, c_void};
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use pure_syscall::{nr, syscall1, syscall2, syscall3, syscall4};
 use purelibc_core::pthread::{FUTEX_PRIVATE_FLAG, FUTEX_WAIT, FUTEX_WAKE};
@@ -12,7 +12,13 @@ pub use purelibc_core::time::{
     CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
     CLOCKS_PER_SEC, TIMER_ABSTIME,
 };
-use purelibc_core::time::{gmtime_from_epoch, strftime_slice, strptime_slice, tm_to_epoch_i64};
+
+/// Identifier for the UTC wall-clock time base (`timespec_get` / `timespec_getres`, C11/C23).
+pub const TIME_UTC: c_int = 1;
+use purelibc_core::time::{
+    get_locale_time_data, gmtime_from_epoch, strftime_slice_with_zone, strptime_slice_locale,
+    tm_to_epoch_i64,
+};
 use purelibc_core::zoneinfo::tzif_local_time;
 
 use crate::errno::{EFAULT, EINVAL, EOVERFLOW, get_errno, set_errno};
@@ -46,10 +52,20 @@ static STATIC_TM: SyncCell<tm> = SyncCell::new(tm {
 
 static STATIC_ASCTIME: SyncCell<[c_char; 32]> = SyncCell::new([0; 32]);
 
+/// Stable storage for `tzname[]` string bytes (not interior to `TZ_STATE`).
+static TZNAME_STD_BUF: SyncCell<[u8; 16]> = SyncCell::new(*b"UTC\0\0\0\0\0\0\0\0\0\0\0\0\0");
+static TZNAME_DST_BUF: SyncCell<[u8; 16]> = SyncCell::new(*b"UTC\0\0\0\0\0\0\0\0\0\0\0\0\0");
+
 /// Current timezone names (`tzname[0]`, `tzname[1]`).
+///
+/// Pointers always address [`TZNAME_STD_BUF`] / [`TZNAME_DST_BUF`]; `tzset` only
+/// rewrites those buffers under `TZ_STATE` so the published pointers stay valid.
 #[allow(non_upper_case_globals)]
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub static mut tzname: [*mut c_char; 2] = [c"UTC".as_ptr().cast_mut(), c"UTC".as_ptr().cast_mut()];
+pub static mut tzname: [*mut c_char; 2] = [
+    TZNAME_STD_BUF.as_ptr().cast::<c_char>(),
+    TZNAME_DST_BUF.as_ptr().cast::<c_char>(),
+];
 
 /// Seconds west of UTC (`timezone`).
 #[allow(non_upper_case_globals)]
@@ -65,6 +81,12 @@ pub static mut daylight: c_int = 0;
 #[allow(non_upper_case_globals)]
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub static mut getdate_err: c_int = 0;
+
+/// Generation counter bumped by `setenv`/`unsetenv`/`putenv`/`clearenv` whenever the
+/// TZ or TZDIR environment variable is modified.  `tzset` compares this against its own
+/// cached generation to decide whether to skip the (expensive) environment re-read.
+/// Starts at 1 so the initial `tz_gen = 0` in `TzState` forces one full initialization.
+pub(crate) static TZ_ENV_GEN: AtomicU64 = AtomicU64::new(1);
 
 static GETDATE_TM: SyncCell<tm> = SyncCell::new(tm {
     tm_sec: 0,
@@ -84,14 +106,41 @@ struct TzState {
     /// Cached zoneinfo file bytes (owned), or null when using POSIX/`UTC` only.
     file: *mut u8,
     file_len: usize,
-    /// Mode: 0 = UTC/POSIX fixed, 1 = TZif file.
+    /// `0` = fixed offset, `1` = TZif file, `2` = POSIX DST rules.
     mode: u8,
     std_abbr: [u8; 16],
     std_abbr_len: usize,
     dst_abbr: [u8; 16],
     dst_abbr_len: usize,
-    /// Fixed offset east of UTC when `mode == 0`.
+    /// STD (or fixed) offset east of UTC when `mode == 0` or `2`.
     fixed_east: i32,
+    /// DST offset east of UTC when `mode == 2`.
+    dst_east: i32,
+    /// POSIX `Mm.n.d` start rule (month 1–12, week 1–5, dow 0–6) and local TOD.
+    posix_start_month: u8,
+    posix_start_week: u8,
+    posix_start_dow: u8,
+    posix_start_tod: i32,
+    /// POSIX `Mm.n.d` end rule.
+    posix_end_month: u8,
+    posix_end_week: u8,
+    posix_end_dow: u8,
+    posix_end_tod: i32,
+    /// Cached TZ env value from the most recent `tzset` call, used to skip
+    /// redundant re-initialization when TZ hasn't changed.
+    /// Empty (`tz_cache_len == 0`) means TZ was unset (use /etc/localtime).
+    tz_cache: [u8; 512],
+    tz_cache_len: usize,
+    /// True once `tzset` has completed at least one full initialization pass.
+    tz_initialized: bool,
+    /// Cached TZDIR env value, included in the cache key so that a TZDIR
+    /// change also triggers re-initialization.
+    tzdir_cache: [u8; 400],
+    tzdir_cache_len: usize,
+    /// Snapshot of `TZ_ENV_GEN` from the last full initialization.  When the
+    /// current generation matches this, TZ/TZDIR cannot have changed and we
+    /// can skip the entire environment read.
+    tz_gen: u64,
 }
 
 // SAFETY: all access is under `TZ_STATE`.
@@ -106,6 +155,21 @@ static TZ_STATE: SpinLock<TzState> = SpinLock::new(TzState {
     dst_abbr: *b"UTC\0\0\0\0\0\0\0\0\0\0\0\0\0",
     dst_abbr_len: 3,
     fixed_east: 0,
+    dst_east: 0,
+    posix_start_month: 3,
+    posix_start_week: 2,
+    posix_start_dow: 0,
+    posix_start_tod: 2 * 3600,
+    posix_end_month: 11,
+    posix_end_week: 1,
+    posix_end_dow: 0,
+    posix_end_tod: 2 * 3600,
+    tz_cache: [0; 512],
+    tz_cache_len: 0,
+    tz_initialized: false,
+    tzdir_cache: [0; 400],
+    tzdir_cache_len: 0,
+    tz_gen: 0,
 });
 
 /// Acquires timezone state for `fork` lock bundling.
@@ -191,17 +255,47 @@ fn read_tz_file(path: &[u8]) -> Option<(*mut u8, usize)> {
     Some((buf.cast(), len))
 }
 
-fn zoneinfo_path_for_tz(tz: &[u8]) -> Option<[u8; 512]> {
+fn path_has_dotdot(path: &[u8]) -> bool {
+    path.split(|&b| b == b'/').any(|c| c == b"..")
+}
+
+/// Builds a zoneinfo path. `tzdir` is a snapshot taken **outside** `TZ_STATE`
+/// so this never calls `getenv` while holding the timezone lock (avoids
+/// `TZ_STATE → ENV_LOCK` vs fork's `ENV_LOCK → TZ_STATE` ABBA).
+fn zoneinfo_path_for_tz(tz: &[u8], tzdir: Option<&[u8]>) -> Option<[u8; 512]> {
     let mut out = [0u8; 512];
     if tz.first() == Some(&b':') {
         let rest = &tz[1..];
-        if rest.is_empty() || rest.len() >= 511 {
+        if rest.is_empty() || rest.contains(&0) || rest.len() >= 511 || path_has_dotdot(rest) {
+            return None;
+        }
+        // Under AT_SECURE, only absolute paths under the system zoneinfo tree
+        // (or relative zone names resolved below) are accepted — never arbitrary
+        // filesystem paths from an attacker-controlled `TZ`.
+        if crate::secure::is_secure_execution() {
+            const ZI: &[u8] = b"/usr/share/zoneinfo/";
+            if rest.starts_with(ZI) {
+                out[..rest.len()].copy_from_slice(rest);
+                return Some(out);
+            }
+            // Relative `Area/City` after `:` — fall through to the zoneinfo mapper.
+            if !rest.starts_with(b"/")
+                && rest.contains(&b'/')
+                && rest.iter().all(|&b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b'.')
+                })
+            {
+                return zoneinfo_path_for_tz(rest, tzdir);
+            }
             return None;
         }
         out[..rest.len()].copy_from_slice(rest);
         return Some(out);
     }
-    // `Area/City` style names map under zoneinfo (or `$TZDIR` when not secure).
+    // `Area/City` style names map under zoneinfo (or snapshotted `$TZDIR`).
+    if path_has_dotdot(tz) {
+        return None;
+    }
     if tz.contains(&b'/')
         && tz
             .iter()
@@ -210,10 +304,7 @@ fn zoneinfo_path_for_tz(tz: &[u8]) -> Option<[u8; 512]> {
         let prefix: &[u8] = if crate::secure::is_secure_execution() {
             b"/usr/share/zoneinfo/"
         } else {
-            // SAFETY: static key.
-            let p = unsafe { crate::stdlib::getenv(c"TZDIR".as_ptr()) };
-            // SAFETY: null or NUL-terminated.
-            match unsafe { cstr(p) } {
+            match tzdir {
                 Some(d) if !d.is_empty() && d.len() < 400 => d,
                 _ => b"/usr/share/zoneinfo",
             }
@@ -235,35 +326,97 @@ fn zoneinfo_path_for_tz(tz: &[u8]) -> Option<[u8; 512]> {
     None
 }
 
+fn snapshot_env_to(buf: &mut [u8], key: &CStr) -> Option<usize> {
+    // SAFETY: `key` is a static NUL-terminated env name.
+    let p = unsafe { crate::stdlib::getenv(key.as_ptr()) };
+    // SAFETY: null or NUL-terminated under `ENV_LOCK` inside `getenv`.
+    let bytes = unsafe { cstr(p) }?;
+    if bytes.is_empty() || bytes.len() >= buf.len() {
+        return None;
+    }
+    buf[..bytes.len()].copy_from_slice(bytes);
+    Some(bytes.len())
+}
+
 fn publish_tz_globals(st: &TzState, west: c_long, is_dst_rules: c_int) {
-    // SAFETY: process-global POSIX timezone objects.
+    // SAFETY: process-global POSIX timezone objects; abbr buffers are SyncCell statics.
     unsafe {
         timezone = west;
         daylight = is_dst_rules;
-        tzname[0] = st.std_abbr.as_ptr().cast_mut();
-        tzname[1] = st.dst_abbr.as_ptr().cast_mut();
+        let std = &mut *TZNAME_STD_BUF.as_ptr();
+        let dst = &mut *TZNAME_DST_BUF.as_ptr();
+        *std = [0; 16];
+        *dst = [0; 16];
+        let sl = st.std_abbr_len.min(15);
+        let dl = st.dst_abbr_len.min(15);
+        std[..sl].copy_from_slice(&st.std_abbr[..sl]);
+        dst[..dl].copy_from_slice(&st.dst_abbr[..dl]);
+        // Keep `tzname` pointers fixed on the stable buffers.
+        tzname[0] = std.as_mut_ptr().cast();
+        tzname[1] = dst.as_mut_ptr().cast();
     }
 }
 
 /// Updates timezone variables from `TZ`, `/etc/localtime`, or zoneinfo files.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tzset() {
+    // Ultra-fast path: if the TZ environment generation counter has not changed
+    // since our last initialization, the env vars TZ and TZDIR are guaranteed
+    // unchanged.  We can return without acquiring any locks or calling getenv.
+    // This avoids all syscall and lock overhead for the common case of repeated
+    // calls with an unchanging timezone.
+    let cur_gen = TZ_ENV_GEN.load(Ordering::Acquire);
+    {
+        // Speculatively read under lock so we see the most recent tz_gen.
+        let st = TZ_STATE.lock();
+        if st.tz_gen == cur_gen && st.tz_initialized {
+            return;
+        }
+    }
+
+    // TZ env may have changed: snapshot the current values *before* acquiring
+    // TZ_STATE to avoid nesting TZ_STATE → ENV_LOCK (fork acquires ENV_LOCK
+    // before TZ_STATE).
+    let mut tz_snap = [0u8; 512];
+    let mut tzdir_snap = [0u8; 400];
+    let (tz_bytes, tzdir_bytes) = if crate::secure::is_secure_execution() {
+        (None, None)
+    } else {
+        let tz = snapshot_env_to(&mut tz_snap, c"TZ").map(|n| &tz_snap[..n]);
+        let tzdir = snapshot_env_to(&mut tzdir_snap, c"TZDIR").map(|n| &tzdir_snap[..n]);
+        (tz, tzdir)
+    };
+
+    // TZ has changed: re-initialize.
+    // We represent "TZ not set" as the empty slice `b""` for comparison.
+    let cur_tz = tz_bytes.unwrap_or(b"");
+    let cur_tzdir = tzdir_bytes.unwrap_or(b"");
+
     let mut st = TZ_STATE.lock();
+    // Double-check under the lock: if another thread already updated to the
+    // current generation, the state is already fresh.
+    if st.tz_gen == cur_gen && st.tz_initialized {
+        return;
+    }
+
     clear_tz_file(&mut st);
 
-    // Under secure execution ignore attacker `TZ` / `TZDIR`.
-    let tz_ptr = if crate::secure::is_secure_execution() {
-        core::ptr::null()
-    } else {
-        // SAFETY: static `"TZ"` key.
-        unsafe { crate::stdlib::getenv(c"TZ".as_ptr()) }
-    };
-    // SAFETY: `tz_ptr` is null or NUL-terminated.
-    let bytes = unsafe { crate::ffi::cstr(tz_ptr) };
+    // Update the cache key before reinitializing so that recursive calls (if
+    // any) do not loop.
+    {
+        let tz_len = cur_tz.len().min(511);
+        st.tz_cache[..tz_len].copy_from_slice(&cur_tz[..tz_len]);
+        st.tz_cache_len = tz_len;
+        let tzdir_len = cur_tzdir.len().min(399);
+        st.tzdir_cache[..tzdir_len].copy_from_slice(&cur_tzdir[..tzdir_len]);
+        st.tzdir_cache_len = tzdir_len;
+        st.tz_initialized = true;
+        st.tz_gen = cur_gen;
+    }
 
     let mut path_buf = [0u8; 512];
     let mut path_len = 0usize;
-    let try_file = match bytes {
+    let try_file = match tz_bytes {
         None | Some(b"") => {
             let p = b"/etc/localtime";
             path_buf[..p.len()].copy_from_slice(p);
@@ -272,15 +425,37 @@ pub extern "C" fn tzset() {
         }
         Some(b"UTC" | b"GMT" | b"UTC0" | b"GMT0") => false,
         Some(tz) => {
-            if let Some(p) = zoneinfo_path_for_tz(tz) {
+            if let Some(p) = zoneinfo_path_for_tz(tz, tzdir_bytes) {
                 let len = p.iter().position(|&b| b == 0).unwrap_or(p.len());
                 path_buf[..len].copy_from_slice(&p[..len]);
                 path_len = len;
                 true
+            } else if let Some(posix) = parse_posix_tz(tz) {
+                st.mode = if posix.has_dst { 2 } else { 0 };
+                st.fixed_east = posix.std_east;
+                st.dst_east = posix.dst_east;
+                st.posix_start_month = posix.start_month;
+                st.posix_start_week = posix.start_week;
+                st.posix_start_dow = posix.start_dow;
+                st.posix_start_tod = posix.start_tod;
+                st.posix_end_month = posix.end_month;
+                st.posix_end_week = posix.end_week;
+                st.posix_end_dow = posix.end_dow;
+                st.posix_end_tod = posix.end_tod;
+                let std_b = posix.std_abbr.strip_suffix(&[0]).unwrap_or(posix.std_abbr);
+                let dst_b = posix.dst_abbr.strip_suffix(&[0]).unwrap_or(posix.dst_abbr);
+                set_abbr_pair(&mut st, std_b, dst_b);
+                publish_tz_globals(
+                    &st,
+                    -c_long::from(posix.std_east),
+                    c_int::from(posix.has_dst),
+                );
+                return;
             } else {
                 let (west, name) = parse_tz_spec(tz);
                 st.mode = 0;
                 st.fixed_east = (-west) as i32;
+                st.dst_east = st.fixed_east;
                 let name_bytes = name.strip_suffix(&[0]).unwrap_or(name);
                 set_abbr_pair(&mut st, name_bytes, name_bytes);
                 publish_tz_globals(&st, west, 0);
@@ -334,16 +509,339 @@ fn resolve_local_fields(t: time_t) -> (i64, bool, bool) {
             return (i64::from(loc.gmt_offset), loc.is_dst, true);
         }
     }
+    if st.mode == 2 {
+        let std = i64::from(st.fixed_east);
+        let dst = i64::from(st.dst_east);
+        // Evaluate the wall-clock under STD, then refine once with the chosen offset.
+        let mut east = std;
+        for _ in 0..2 {
+            let local = t.saturating_add(east);
+            let (year, yday, tod) = civil_yday_tod(local);
+            let start = posix_m_rule_secs(
+                year,
+                st.posix_start_month,
+                st.posix_start_week,
+                st.posix_start_dow,
+                st.posix_start_tod,
+            );
+            let end = posix_m_rule_secs(
+                year,
+                st.posix_end_month,
+                st.posix_end_week,
+                st.posix_end_dow,
+                st.posix_end_tod,
+            );
+            let cur = i64::from(yday) * 86400 + i64::from(tod);
+            let in_dst = if start <= end {
+                cur >= start && cur < end
+            } else {
+                cur >= start || cur < end
+            };
+            east = if in_dst { dst } else { std };
+            if !in_dst {
+                return (std, false, true);
+            }
+        }
+        return (dst, true, true);
+    }
     (i64::from(st.fixed_east), false, true)
 }
 
 fn zone_cstr(is_dst: bool) -> *const c_char {
-    let st = TZ_STATE.lock();
+    // Abbreviations live in process-static `TZNAME_*_BUF`, not in `TZ_STATE`
+    // (those buffers are rewritten under the lock but the published pointers stay valid).
     if is_dst {
-        st.dst_abbr.as_ptr().cast()
+        TZNAME_DST_BUF.as_ptr().cast()
     } else {
-        st.std_abbr.as_ptr().cast()
+        TZNAME_STD_BUF.as_ptr().cast()
     }
+}
+
+struct PosixTzParsed {
+    std_east: i32,
+    dst_east: i32,
+    std_abbr: &'static [u8],
+    dst_abbr: &'static [u8],
+    has_dst: bool,
+    start_month: u8,
+    start_week: u8,
+    start_dow: u8,
+    start_tod: i32,
+    end_month: u8,
+    end_week: u8,
+    end_dow: u8,
+    end_tod: i32,
+}
+
+fn parse_tz_offset_at(bytes: &[u8], mut i: usize) -> Option<(i64, usize)> {
+    if i >= bytes.len() {
+        return None;
+    }
+    let sign = match bytes[i] {
+        b'-' => {
+            i += 1;
+            -1i64
+        }
+        b'+' => {
+            i += 1;
+            1i64
+        }
+        b'0'..=b'9' => 1i64,
+        _ => return None,
+    };
+    let (hours, ni) = parse_tz_number(bytes, i, 2)?;
+    i = ni;
+    let mut mins = 0i64;
+    let mut secs = 0i64;
+    if i < bytes.len() && bytes[i] == b':' {
+        i += 1;
+        let (m, ni) = parse_tz_number(bytes, i, 2)?;
+        mins = m;
+        i = ni;
+        if i < bytes.len() && bytes[i] == b':' {
+            i += 1;
+            let (s, ni) = parse_tz_number(bytes, i, 2)?;
+            secs = s;
+            i = ni;
+        }
+    }
+    Some((sign * (hours * 3600 + mins * 60 + secs), i))
+}
+
+fn parse_tz_name_at(bytes: &[u8], mut i: usize) -> Option<(&[u8], usize)> {
+    if i >= bytes.len() {
+        return None;
+    }
+    if bytes[i] == b'<' {
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'>' {
+            i += 1;
+        }
+        if i >= bytes.len() || i == start {
+            return None;
+        }
+        let name = &bytes[start..i];
+        i += 1;
+        return Some((name, i));
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    Some((&bytes[start..i], i))
+}
+
+fn parse_m_rule(bytes: &[u8], mut i: usize) -> Option<(u8, u8, u8, i32, usize)> {
+    if i >= bytes.len() || bytes[i] != b'M' {
+        return None;
+    }
+    i += 1;
+    let (month, ni) = parse_tz_number(bytes, i, 2)?;
+    i = ni;
+    if i >= bytes.len() || bytes[i] != b'.' {
+        return None;
+    }
+    i += 1;
+    let (week, ni) = parse_tz_number(bytes, i, 1)?;
+    i = ni;
+    if i >= bytes.len() || bytes[i] != b'.' {
+        return None;
+    }
+    i += 1;
+    let (dow, ni) = parse_tz_number(bytes, i, 1)?;
+    i = ni;
+    if !(1..=12).contains(&month) || !(1..=5).contains(&week) || dow > 6 {
+        return None;
+    }
+    let mut tod = 2 * 3600i32;
+    if i < bytes.len() && bytes[i] == b'/' {
+        i += 1;
+        let (off, ni) = parse_tz_offset_at(bytes, i)?;
+        // `/time` is always positive wall time (hours may omit sign).
+        tod = off.unsigned_abs().min(86400) as i32;
+        i = ni;
+    }
+    Some((month as u8, week as u8, dow as u8, tod, i))
+}
+
+/// Parses POSIX `stdoffset[dst[offset][,start[/time],end[/time]]]` with `M` rules.
+fn parse_posix_tz(bytes: &[u8]) -> Option<PosixTzParsed> {
+    if bytes.is_empty()
+        || eq_ignore_ascii_case(bytes, b"UTC")
+        || eq_ignore_ascii_case(bytes, b"GMT")
+        || bytes == b"UTC0"
+        || bytes == b"GMT0"
+    {
+        return None;
+    }
+    let (std_name, mut i) = parse_tz_name_at(bytes, 0)?;
+    let (std_west, ni) = parse_tz_offset_at(bytes, i)?;
+    i = ni;
+    let std_east = (-std_west) as i32;
+    let std_abbr = tz_abbr_intern(std_name);
+    if i >= bytes.len() {
+        return Some(PosixTzParsed {
+            std_east,
+            dst_east: std_east,
+            std_abbr,
+            dst_abbr: std_abbr,
+            has_dst: false,
+            start_month: 3,
+            start_week: 2,
+            start_dow: 0,
+            start_tod: 2 * 3600,
+            end_month: 11,
+            end_week: 1,
+            end_dow: 0,
+            end_tod: 2 * 3600,
+        });
+    }
+    // Optional DST name/offset and M-rules.
+    let (dst_name, ni) = parse_tz_name_at(bytes, i)?;
+    i = ni;
+    let mut dst_west = std_west - 3600;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-' || bytes[i].is_ascii_digit()) {
+        let (w, ni) = parse_tz_offset_at(bytes, i)?;
+        dst_west = w;
+        i = ni;
+    }
+    let dst_east = (-dst_west) as i32;
+    let dst_abbr = tz_abbr_intern(dst_name);
+    if i >= bytes.len() {
+        // Name+offset only — treat as fixed STD (no transition rules).
+        return Some(PosixTzParsed {
+            std_east,
+            dst_east: std_east,
+            std_abbr,
+            dst_abbr: std_abbr,
+            has_dst: false,
+            start_month: 3,
+            start_week: 2,
+            start_dow: 0,
+            start_tod: 2 * 3600,
+            end_month: 11,
+            end_week: 1,
+            end_dow: 0,
+            end_tod: 2 * 3600,
+        });
+    }
+    if bytes[i] != b',' {
+        return None;
+    }
+    i += 1;
+    let (sm, sw, sd, stod, ni) = parse_m_rule(bytes, i)?;
+    i = ni;
+    if i >= bytes.len() || bytes[i] != b',' {
+        return None;
+    }
+    i += 1;
+    let (em, ew, ed, etod, _) = parse_m_rule(bytes, i)?;
+    Some(PosixTzParsed {
+        std_east,
+        dst_east,
+        std_abbr,
+        dst_abbr,
+        has_dst: true,
+        start_month: sm,
+        start_week: sw,
+        start_dow: sd,
+        start_tod: stod,
+        end_month: em,
+        end_week: ew,
+        end_dow: ed,
+        end_tod: etod,
+    })
+}
+
+fn is_leap_year(y: i32) -> bool {
+    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+/// Days since 1970-01-01 for the proleptic Gregorian date `y-m-d`.
+///
+/// Closed form (Howard Hinnant's `days_from_civil`): O(1) for any year, so
+/// extreme `time_t` values never trigger a year-by-year walk.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let mp = (m + 9) % 12; // March = 0
+    let doy = (153 * mp + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
+}
+
+/// Proleptic Gregorian `(year, month, day)` for days since 1970-01-01
+/// (Howard Hinnant's `civil_from_days`). O(1) for any input.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Splits local epoch seconds into `(year, day-of-year, time-of-day)`.
+///
+/// `year` saturates to the `int` range; the day-of-year and time-of-day stay exact.
+fn civil_yday_tod(local_epoch: i64) -> (i32, i32, i32) {
+    // Days since 1970-01-01; TOD in seconds.
+    let days = local_epoch.div_euclid(86400);
+    let tod = local_epoch.rem_euclid(86400) as i32;
+    let (y, _, _) = civil_from_days(days);
+    let yday = (days - days_from_civil(y, 1, 1)) as i32;
+    let year = i32::try_from(y).unwrap_or(if y < 0 { i32::MIN } else { i32::MAX });
+    (year, yday, tod)
+}
+
+fn posix_m_rule_secs(year: i32, month: u8, week: u8, dow: u8, tod: i32) -> i64 {
+    // Day-of-week for 1970-01-01 is Thursday (4).
+    let mut yday = 0i32;
+    let mdays = [
+        31,
+        if is_leap_year(year) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    for m in 1..month {
+        yday += mdays[(m - 1) as usize];
+    }
+    // Day-of-week of Jan 1 of `year`: 1970-01-01 was a Thursday (4).
+    // Closed form via days_from_civil; no per-year walk.
+    let jan1_days = days_from_civil(i64::from(year), 1, 1);
+    let jan1_dow = (4 + jan1_days).rem_euclid(7) as i32;
+    let first_dow = (jan1_dow + yday).rem_euclid(7);
+    let mut day = (i32::from(dow) - first_dow).rem_euclid(7);
+    let month_len = mdays[(month - 1) as usize];
+    if week == 5 {
+        // Last `dow` in the month.
+        while day + 7 < month_len {
+            day += 7;
+        }
+    } else {
+        day += i32::from(week - 1) * 7;
+        if day >= month_len {
+            day -= 7;
+        }
+    }
+    i64::from(yday + day) * 86400 + i64::from(tod)
 }
 
 fn parse_tz_spec(bytes: &[u8]) -> (c_long, &'static [u8]) {
@@ -360,6 +858,7 @@ fn parse_tz_spec(bytes: &[u8]) -> (c_long, &'static [u8]) {
     while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
         i += 1;
     }
+    let name_end = i;
     if i >= bytes.len() {
         return (0, b"UTC\0");
     }
@@ -397,7 +896,50 @@ fn parse_tz_spec(bytes: &[u8]) -> (c_long, &'static [u8]) {
         }
     }
     let west = sign * (hours * 3600 + mins * 60 + secs);
-    (west as c_long, b"UTC\0")
+    let abbr = if name_end > 0 && name_end <= 16 {
+        tz_abbr_intern(&bytes[..name_end])
+    } else {
+        b"UTC\0"
+    };
+    (west as c_long, abbr)
+}
+
+/// Interns a short TZ abbreviation into a fixed process-wide table.
+fn tz_abbr_intern(name: &[u8]) -> &'static [u8] {
+    const SLOTS: usize = 8;
+    const SLOT_LEN: usize = 17;
+    static TABLE: [crate::ffi::SyncCell<[u8; SLOT_LEN]>; SLOTS] = [
+        crate::ffi::SyncCell::new([0; SLOT_LEN]),
+        crate::ffi::SyncCell::new([0; SLOT_LEN]),
+        crate::ffi::SyncCell::new([0; SLOT_LEN]),
+        crate::ffi::SyncCell::new([0; SLOT_LEN]),
+        crate::ffi::SyncCell::new([0; SLOT_LEN]),
+        crate::ffi::SyncCell::new([0; SLOT_LEN]),
+        crate::ffi::SyncCell::new([0; SLOT_LEN]),
+        crate::ffi::SyncCell::new([0; SLOT_LEN]),
+    ];
+    static USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    // Serialized by `TZ_STATE` at call sites; atomics keep the table sound if reused.
+    let used = USED.load(core::sync::atomic::Ordering::Acquire);
+    for slot_cell in TABLE.iter().take(used) {
+        // SAFETY: exclusive via `TZ_STATE` / init-once writes.
+        let slot = unsafe { &*slot_cell.as_ptr() };
+        let slen = slot.iter().position(|&b| b == 0).unwrap_or(0);
+        if slen == name.len() && &slot[..slen] == name {
+            // SAFETY: slot storage is `'static`.
+            return unsafe { core::slice::from_raw_parts(slot.as_ptr(), slen + 1) };
+        }
+    }
+    if used < SLOTS {
+        // SAFETY: claiming a fresh slot under `TZ_STATE`.
+        let slot = unsafe { &mut *TABLE[used].as_ptr() };
+        slot[..name.len()].copy_from_slice(name);
+        slot[name.len()] = 0;
+        USED.store(used + 1, core::sync::atomic::Ordering::Release);
+        // SAFETY: slot storage is `'static`.
+        return unsafe { core::slice::from_raw_parts(slot.as_ptr(), name.len() + 1) };
+    }
+    b"UTC\0"
 }
 
 fn parse_tz_number(bytes: &[u8], start: usize, max_digits: usize) -> Option<(i64, usize)> {
@@ -1115,6 +1657,7 @@ pub unsafe extern "C" fn mktime(tm_ptr: *mut tm) -> time_t {
     tzset();
     // SAFETY: `tm_ptr` is valid.
     let mut tmp = unsafe { *tm_ptr };
+    let requested_isdst = tmp.tm_isdst;
     // Treat the broken-down fields as a local wall clock, then subtract offset.
     let local_as_utc = tm_to_epoch_i64(&mut tmp);
     let mut east = {
@@ -1129,14 +1672,104 @@ pub unsafe extern "C" fn mktime(tm_ptr: *mut tm) -> time_t {
         is_dst = d2;
         epoch = local_as_utc - east;
     }
-    if let Some(mut normalized) = gmtime_from_epoch(epoch.saturating_add(east)) {
-        normalized.tm_gmtoff = east as c_long;
-        normalized.tm_isdst = c_int::from(is_dst);
-        normalized.tm_zone = zone_cstr(is_dst);
-        // SAFETY: write normalized local fields back.
-        unsafe { *tm_ptr = normalized };
+    // Honor explicit `tm_isdst` at DST folds/gaps when possible (POSIX).
+    if requested_isdst == 0 || requested_isdst == 1 {
+        let want_dst = requested_isdst != 0;
+        if want_dst != is_dst {
+            for delta in [-3600i64, 3600] {
+                let cand = epoch.saturating_add(delta);
+                let (e2, d2, _) = resolve_local_fields(cand);
+                if d2 != want_dst {
+                    continue;
+                }
+                if let Some(n) = gmtime_from_epoch(cand.saturating_add(e2))
+                    && n.tm_year == tmp.tm_year
+                    && n.tm_mon == tmp.tm_mon
+                    && n.tm_mday == tmp.tm_mday
+                    && n.tm_hour == tmp.tm_hour
+                    && n.tm_min == tmp.tm_min
+                    && n.tm_sec == tmp.tm_sec
+                {
+                    epoch = cand;
+                    east = e2;
+                    is_dst = d2;
+                    break;
+                }
+            }
+        }
     }
-    epoch
+    match gmtime_from_epoch(epoch.saturating_add(east)) {
+        Some(mut normalized) => {
+            normalized.tm_gmtoff = east as c_long;
+            normalized.tm_isdst = c_int::from(is_dst);
+            normalized.tm_zone = zone_cstr(is_dst);
+            // SAFETY: write normalized local fields back.
+            unsafe { *tm_ptr = normalized };
+            epoch
+        }
+        None => {
+            // The computed epoch converts to a year that doesn't fit in `int`.
+            set_errno(EOVERFLOW);
+            -1
+        }
+    }
+}
+
+/// BSD / glibc local-time alias for `mktime` (`timelocal(3)`).
+///
+/// Identical to [`mktime`]; provided for source compatibility.
+///
+/// # Safety
+///
+/// See [`mktime`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn timelocal(tm_ptr: *mut tm) -> time_t {
+    // SAFETY: forwarded to `mktime`.
+    unsafe { mktime(tm_ptr) }
+}
+
+/// Returns the current calendar time as a `timespec` for the given `base` (`timespec_get`, C11).
+///
+/// The only standardised `base` is `TIME_UTC` (`1`).  Returns `base` on success, `0`
+/// if `ts` is null or `base` is unsupported.
+///
+/// # Safety
+///
+/// `ts` must be null or point to a writable `struct timespec`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn timespec_get(ts: *mut timespec, base: c_int) -> c_int {
+    if ts.is_null() || base != crate::time::TIME_UTC {
+        return 0;
+    }
+    // SAFETY: `ts` is non-null and writable; use `CLOCK_REALTIME`.
+    if unsafe { clock_gettime(CLOCK_REALTIME, ts) } != 0 {
+        return 0;
+    }
+    base
+}
+
+/// Returns the resolution of the timebase `base` (`timespec_getres`, C23).
+///
+/// The only standardised `base` is `TIME_UTC` (`1`).  Returns `base` on success, `0`
+/// if `res` is null or `base` is unsupported.
+///
+/// # Safety
+///
+/// `res` must be null or point to a writable `struct timespec`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn timespec_getres(res: *mut timespec, base: c_int) -> c_int {
+    if base != crate::time::TIME_UTC {
+        return 0;
+    }
+    if res.is_null() {
+        // null `res` is valid (caller only wants the return value).
+        return base;
+    }
+    // SAFETY: `res` is non-null and writable.
+    if unsafe { clock_getres(CLOCK_REALTIME, res) } != 0 {
+        return 0;
+    }
+    base
 }
 
 /// Formats `tm` as `"Www Mmm dd hh:mm:ss yyyy\n"`.
@@ -1220,7 +1853,46 @@ pub unsafe extern "C" fn strftime(
     };
     // SAFETY: `tm_ptr` is non-null and readable.
     let t = unsafe { *tm_ptr };
-    strftime_slice(dst, fmt, &t)
+    // Resolve `%Z` here: core cannot dereference `tm_zone` under `forbid(unsafe_code)`.
+    let mut zone_tmp = [0u8; 64];
+    let zone = resolve_strftime_zone(&t, &mut zone_tmp);
+    let lang = crate::locale::get_locale_spec().lang;
+    strftime_slice_with_zone(dst, fmt, &t, zone, lang)
+}
+
+/// Resolves the `%Z` abbreviation for `strftime`, matching glibc's `tm_zone` /
+/// `tzname` / `"?"` fallback rules.
+fn resolve_strftime_zone<'a>(t: &tm, tmp: &'a mut [u8; 64]) -> Option<&'a [u8]> {
+    if !t.tm_zone.is_null() {
+        // SAFETY: `tm_zone` is a NUL-terminated abbreviation when non-null.
+        if let Some(z) = unsafe { cstr(t.tm_zone) } {
+            let n = z.len().min(tmp.len());
+            tmp[..n].copy_from_slice(&z[..n]);
+            return Some(&tmp[..n]);
+        }
+    }
+    if t.tm_isdst > 1 {
+        tmp[0] = b'?';
+        return Some(&tmp[..1]);
+    }
+    if t.tm_isdst < 0 {
+        return Some(b"");
+    }
+    // Fall back to `tzname[tm_isdst]` (0 or 1), as glibc does when `tm_zone` is null.
+    let idx = if t.tm_isdst == 0 { 0 } else { 1 };
+    // SAFETY: `tzname` entries are process-lifetime C strings published by `tzset`.
+    let p = unsafe { tzname[idx] };
+    if p.is_null() {
+        return Some(b"");
+    }
+    // SAFETY: non-null `tzname` slot is NUL-terminated.
+    if let Some(z) = unsafe { cstr(p) } {
+        let n = z.len().min(tmp.len());
+        tmp[..n].copy_from_slice(&z[..n]);
+        Some(&tmp[..n])
+    } else {
+        Some(b"")
+    }
 }
 
 /// Formats broken-down time `tm_ptr` using explicit locale `locale` (`strftime_l(3)`).
@@ -1234,10 +1906,24 @@ pub unsafe extern "C" fn strftime_l(
     max: size_t,
     format: *const c_char,
     tm_ptr: *const tm,
-    _locale: locale_t,
+    locale: locale_t,
 ) -> size_t {
-    // SAFETY: POSIX "C"/"C.UTF-8" shares identical `%a`/`%b`/date formats.
-    unsafe { strftime(s, max, format, tm_ptr) }
+    if max == 0 || tm_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: same pointer contracts as `strftime`.
+    let (Some(dst), Some(fmt)) = (unsafe { slice_mut(s.cast::<u8>(), max) }, unsafe {
+        cstr(format)
+    }) else {
+        return 0;
+    };
+    let t = unsafe { *tm_ptr };
+    let mut zone_tmp = [0u8; 64];
+    let zone = resolve_strftime_zone(&t, &mut zone_tmp);
+    // Extract locale-specific language so that %EY produces the correct era year.
+    // SAFETY: `locale` is null, LC_GLOBAL_LOCALE, or a valid locale_t.
+    let lang = unsafe { crate::locale::locale_spec(locale) }.lang;
+    strftime_slice_with_zone(dst, fmt, &t, zone, lang)
 }
 
 /// Parses a time string into `tm_ptr` according to `format`.
@@ -1260,7 +1946,9 @@ pub unsafe extern "C" fn strptime(
     };
     // SAFETY: `tm_ptr` is non-null and writable.
     let t = unsafe { &mut *tm_ptr };
-    let Some(consumed) = strptime_slice(input, fmt, t) else {
+    // Use locale-aware strptime if the active locale has non-C language names.
+    let locale_data = get_locale_time_data(crate::locale::get_locale_spec().lang);
+    let Some(consumed) = strptime_slice_locale(input, fmt, t, locale_data) else {
         return null_mut();
     };
     // SAFETY: `consumed <= input.len()`, so offset stays inside the C string `s`.
@@ -1400,7 +2088,8 @@ pub unsafe extern "C" fn getdate(string: *const c_char) -> *mut tm {
             tm_gmtoff: 0,
             tm_zone: core::ptr::null(),
         };
-        if let Some(consumed) = strptime_slice(input, line, &mut cand)
+        let locale_data_gd = get_locale_time_data(crate::locale::get_locale_spec().lang);
+        if let Some(consumed) = strptime_slice_locale(input, line, &mut cand, locale_data_gd)
             && consumed == input.len()
         {
             let has_date = cand.tm_year != -1
@@ -1547,5 +2236,24 @@ mod tests {
             .to_str()
             .expect("utf8");
         assert_eq!(text, "2016-01-03 53 2015 1451827425");
+    }
+
+    #[test]
+    fn civil_conversions_are_closed_form_and_exact() {
+        // Known anchors: epoch, a leap day, a century non-leap year.
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 2, 29), 11_016);
+        assert_eq!(days_from_civil(1900, 3, 1), -25_508);
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(-25_508), (1900, 3, 1));
+        // Round trip across a wide range, including far-future years.
+        for d in (-3_000_000_000_000i64..3_000_000_000_000).step_by(7_919_123) {
+            let (y, m, dd) = civil_from_days(d);
+            assert_eq!(days_from_civil(y, m, dd), d);
+        }
+        // Extreme epoch values finish immediately (previously a year-by-year walk).
+        let (year, yday, tod) = civil_yday_tod(i64::MAX);
+        assert!(year > 0 && (0..366).contains(&yday) && (0..86_400).contains(&tod));
+        let _ = posix_m_rule_secs(i32::MAX, 3, 2, 0, 7200);
     }
 }

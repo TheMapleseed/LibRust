@@ -269,4 +269,41 @@ mod tests {
         assert_eq!(to_lrand48(step48(&mut s)), 2_116_118);
         assert_eq!(to_lrand48(step48(&mut s)), 89_401_895);
     }
+
+    #[test]
+    fn random_type3_matches_glibc_default_and_seed_1009() {
+        let mut buf = new_default_random_buf();
+        let mut meta = RandomMeta::default_meta();
+        let expected = [
+            1_804_289_383_i64,
+            846_930_886,
+            1_681_692_777,
+            1_714_636_915,
+            1_957_747_793,
+            424_238_335,
+            719_885_386,
+            1_649_760_492,
+            596_516_649,
+            1_189_641_421,
+        ];
+        for exp in expected {
+            assert_eq!(meta.step(&mut buf), exp);
+        }
+        meta.seed(&mut buf, 1009);
+        let expected2 = [
+            176_208_083_i64,
+            1_650_100_842,
+            1_813_188_575,
+            2_064_804_480,
+            1_944_264_725,
+            1_673_642_853,
+            1_582_759_448,
+            309_901_569,
+            444_031_692,
+            1_926_035_991,
+        ];
+        for exp in expected2 {
+            assert_eq!(meta.step(&mut buf), exp);
+        }
+    }
 }

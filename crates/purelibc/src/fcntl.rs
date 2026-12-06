@@ -338,6 +338,82 @@ pub unsafe extern "C" fn splice(
     crate::ret_ssize(raw)
 }
 
+/// Allocates disk space on `fd` (`fallocate(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn fallocate(fd: c_int, mode: c_int, offset: off_t, len: off_t) -> c_int {
+    // SAFETY: no user pointers; kernel validates mode/offset/len.
+    crate::ret_c_int(unsafe {
+        syscall4(
+            nr::FALLOCATE,
+            fd as usize,
+            mode as usize,
+            offset as usize,
+            len as usize,
+        )
+    })
+}
+
+/// Duplicates pipe data (`tee(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn tee(fd_in: c_int, fd_out: c_int, len: size_t, flags: c_uint) -> ssize_t {
+    // SAFETY: kernel validates pipe descriptors and flags.
+    crate::ret_ssize(unsafe {
+        syscall4(
+            nr::TEE,
+            fd_in as usize,
+            fd_out as usize,
+            len,
+            flags as usize,
+        )
+    })
+}
+
+/// Splices user iovecs into a pipe (`vmsplice(2)`).
+///
+/// # Safety
+///
+/// `iov` must point to `nr_segs` valid `iovec`s.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn vmsplice(
+    fd: c_int,
+    iov: *const crate::types::iovec,
+    nr_segs: size_t,
+    flags: c_uint,
+) -> ssize_t {
+    // SAFETY: caller provides `nr_segs` valid iovecs; kernel validates fd/flags.
+    crate::ret_ssize(unsafe {
+        syscall4(
+            nr::VMSPLICE,
+            fd as usize,
+            iov as usize,
+            nr_segs,
+            flags as usize,
+        )
+    })
+}
+
+/// Initiates readahead on `fd` (`readahead(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn readahead(fd: c_int, offset: off_t, count: size_t) -> ssize_t {
+    // SAFETY: no user pointers; kernel validates fd/offset/count.
+    crate::ret_ssize(unsafe { syscall3(nr::READAHEAD, fd as usize, offset as usize, count) })
+}
+
+/// Syncs a file range (`sync_file_range(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn sync_file_range(fd: c_int, offset: off_t, nbytes: off_t, flags: c_uint) -> c_int {
+    // SAFETY: no user pointers; kernel validates fd/range/flags.
+    crate::ret_c_int(unsafe {
+        syscall4(
+            nr::SYNC_FILE_RANGE,
+            fd as usize,
+            offset as usize,
+            nbytes as usize,
+            flags as usize,
+        )
+    })
+}
+
 /// Copies up to `len` bytes between two file descriptors in kernel space (`copy_file_range(2)`).
 ///
 /// # Safety

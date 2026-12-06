@@ -2,8 +2,11 @@
 #ifndef _STDLIB_H
 #define _STDLIB_H
 
+#include <bits/locale_t.h>
 #include <bits/waitstatus.h>
+#include <features.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,13 +45,18 @@ void *memalign(size_t alignment, size_t size);
 int atexit(void (*function)(void));
 int __cxa_atexit(void (*func)(void *), void *arg, void *dso_handle);
 void __cxa_finalize(void *dso);
+int at_quick_exit(void (*function)(void));
+int __cxa_at_quick_exit(void (*func)(void *), void *arg, void *dso_handle);
+int on_exit(void (*function)(int, void *), void *arg);
 #if defined(__GNUC__) || defined(__clang__)
 void exit(int status) __attribute__((__noreturn__));
 void _Exit(int status) __attribute__((__noreturn__));
+void quick_exit(int status) __attribute__((__noreturn__));
 void abort(void) __attribute__((__noreturn__));
 #else
 void exit(int status);
 void _Exit(int status);
+void quick_exit(int status);
 void abort(void);
 #endif
 
@@ -62,9 +70,19 @@ int clearenv(void);
 int abs(int j);
 long labs(long j);
 long long llabs(long long j);
+unsigned int uabs(int j);
+unsigned long ulabs(long j);
+unsigned long long ullabs(long long j);
+uintmax_t umaxabs(intmax_t j);
+intmax_t imaxabs(intmax_t j);
 div_t div(int numer, int denom);
 ldiv_t ldiv(long numer, long denom);
 lldiv_t lldiv(long long numer, long long denom);
+#ifndef __imaxdiv_t_defined
+# define __imaxdiv_t_defined 1
+typedef struct { intmax_t quot; intmax_t rem; } imaxdiv_t;
+#endif
+imaxdiv_t imaxdiv(intmax_t numer, intmax_t denom);
 
 int atoi(const char *nptr);
 long atol(const char *nptr);
@@ -74,12 +92,53 @@ long strtol(const char *nptr, char **endptr, int base);
 unsigned long strtoul(const char *nptr, char **endptr, int base);
 long long strtoll(const char *nptr, char **endptr, int base);
 unsigned long long strtoull(const char *nptr, char **endptr, int base);
+/* BSD/glibc aliases for strtoll/strtoull. */
+long long strtoq(const char *nptr, char **endptr, int base);
+unsigned long long strtouq(const char *nptr, char **endptr, int base);
+long __isoc23_strtol(const char *nptr, char **endptr, int base);
+unsigned long __isoc23_strtoul(const char *nptr, char **endptr, int base);
+long long __isoc23_strtoll(const char *nptr, char **endptr, int base);
+unsigned long long __isoc23_strtoull(const char *nptr, char **endptr, int base);
+#if __GLIBC_USE_C23_STRTOL
+#define strtol __isoc23_strtol
+#define strtoul __isoc23_strtoul
+#define strtoll __isoc23_strtoll
+#define strtoull __isoc23_strtoull
+#endif
 double strtod(const char *nptr, char **endptr);
 float strtof(const char *nptr, char **endptr);
 long double strtold(const char *nptr, char **endptr);
+#if defined(_GNU_SOURCE)
+float strtof32(const char *nptr, char **endptr);
+double strtof64(const char *nptr, char **endptr);
+double strtof32x(const char *nptr, char **endptr);
+/* glibc-internal: strtof/strtod with a locale-grouping flag (see stdlib/strtod.rs). */
+float __strtof_internal(const char *nptr, char **endptr, int group);
+double __strtod_internal(const char *nptr, char **endptr, int group);
+/* Locale-explicit integer parsing (glibc strtol_l family; see stdlib/strtol.rs). */
+long int strtol_l(const char *nptr, char **endptr, int base, locale_t loc);
+unsigned long int strtoul_l(const char *nptr, char **endptr, int base, locale_t loc);
+long long int strtoll_l(const char *nptr, char **endptr, int base, locale_t loc);
+unsigned long long int strtoull_l(const char *nptr, char **endptr, int base, locale_t loc);
+#endif
+/* C23 §7.24.1 — strfromX: format a floating-point number to string. */
+int strfromd(char *s, size_t n, const char *format, double fp);
+#if defined(_GNU_SOURCE) || defined(__STDC_WANT_IEC_60559_BFP_EXT__) || defined(__STDC_WANT_IEC_60559_EXT__)
+int strfromf32(char *s, size_t n, const char *format, float fp);
+int strfromf64(char *s, size_t n, const char *format, double fp);
+int strfromf32x(char *s, size_t n, const char *format, double fp);
+#endif
+int strfromf(char *s, size_t n, const char *format, float fp);
+int strfroml(char *s, size_t n, const char *format, long double fp);
 
 int rand(void);
 void srand(unsigned int seed);
+/* arc4random family (OpenBSD / glibc 2.36+). */
+uint32_t arc4random(void);
+void arc4random_buf(void *buf, size_t nbytes);
+uint32_t arc4random_uniform(uint32_t upper_bound);
+/* memalignment — size of alignment for returned allocations. */
+size_t memalignment(const void *ptr);
 int rand_r(unsigned int *seedp);
 long random(void);
 void srandom(unsigned int seed);
@@ -103,6 +162,8 @@ int posix_openpt(int flags);
 int grantpt(int fd);
 int unlockpt(int fd);
 char *ptsname(int fd);
+int ptsname_r(int fd, char *buf, size_t buflen);
+int getloadavg(double loadavg[], int nelem);
 
 void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *));
 void qsort_r(

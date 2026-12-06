@@ -1,6 +1,7 @@
 //! Kernel interfaces that POSIX exposes under `<sys/...>`.
 
 pub mod auxv;
+pub mod capability;
 pub mod epoll;
 pub mod eventfd;
 pub mod file;
@@ -8,6 +9,7 @@ pub mod inotify;
 pub mod ioctl;
 pub mod ipc;
 pub mod mman;
+pub mod mount;
 pub mod msg;
 pub mod prctl;
 pub mod random;
@@ -21,9 +23,13 @@ pub mod socket;
 pub mod stat;
 pub mod statfs;
 pub mod statvfs;
+pub mod swap;
+pub mod sysinfo;
 pub mod timerfd;
 pub mod times;
+pub mod timex;
 pub mod uio;
 pub mod un;
 pub mod utsname;
 pub mod wait;
+pub mod xattr;

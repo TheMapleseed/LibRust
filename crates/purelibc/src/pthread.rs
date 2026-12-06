@@ -83,8 +83,14 @@ impl CleanupNode {
     }
 }
 
+/// Marks a live `ThreadRecord` so TCB-cached pointers can be validated without
+/// trusting foreign (host) TLS layouts during unit tests / mixed runtimes.
+const RECORD_MAGIC: usize = 0x5055_5245_4C49_4252; // "PURELIBR"
+
 #[repr(C)]
 struct ThreadRecord {
+    /// Must be [`RECORD_MAGIC`] while the record is live; cleared before `free`.
+    self_magic: usize,
     tid_futex: AtomicI32,
     join_state: AtomicI32,
     retval: AtomicUsize,
@@ -112,6 +118,7 @@ struct ThreadRecord {
 impl ThreadRecord {
     const fn new_static() -> Self {
         Self {
+            self_magic: RECORD_MAGIC,
             tid_futex: AtomicI32::new(0),
             join_state: AtomicI32::new(DETACHED),
             retval: AtomicUsize::new(0),
@@ -278,7 +285,6 @@ impl AtforkTable {
 }
 
 static ATFORK_HANDLERS: SpinLock<AtforkTable> = SpinLock::new(AtforkTable::new());
-static ATFORK_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Registers `prepare`, `parent`, and `child` callbacks invoked around `fork(2)` (`pthread_atfork`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
@@ -298,14 +304,10 @@ pub extern "C" fn pthread_atfork(
         child,
     };
     guard.len += 1;
-    ATFORK_LEN.store(guard.len, Ordering::Release);
     0
 }
 
-pub(crate) fn has_atfork_handlers() -> bool {
-    ATFORK_LEN.load(Ordering::Acquire) > 0
-}
-
+/// Copies registered atfork handlers under `ATFORK_HANDLERS` (released before return).
 pub(crate) fn snapshot_atfork(out: &mut [AtforkEntry; MAX_ATFORK_HANDLERS]) -> usize {
     let guard = ATFORK_HANDLERS.lock();
     let n = guard.len;
@@ -313,18 +315,67 @@ pub(crate) fn snapshot_atfork(out: &mut [AtforkEntry; MAX_ATFORK_HANDLERS]) -> u
     n
 }
 
+/// Acquires `ATFORK_HANDLERS` for `fork` lock bundling (held across `clone`).
+pub(crate) fn lock_atfork_for_fork() {
+    ATFORK_HANDLERS.lock_raw();
+}
+
+/// Releases `ATFORK_HANDLERS` acquired by [`lock_atfork_for_fork`].
+///
+/// # Safety
+///
+/// Caller must hold the lock via [`lock_atfork_for_fork`].
+pub(crate) unsafe fn unlock_atfork_for_fork() {
+    // SAFETY: caller holds `ATFORK_HANDLERS`.
+    unsafe { ATFORK_HANDLERS.unlock_raw() };
+}
+
 pub(crate) struct ForkRegistryGuard(purelibc_alloc::sync::SpinGuard<'static, Registry>);
 
 impl ForkRegistryGuard {
     #[inline(never)]
     pub(crate) fn reset_child(&mut self) {
+        let main = MAIN_RECORD.as_ptr();
+        // Preserve the forking thread's TSD / locale into `MAIN_RECORD` when
+        // `fork` was called from a non-main thread (POSIX: child is that thread).
+        let caller = purelibc_arch::tls::get_pthread_self() as *mut ThreadRecord;
+        if !caller.is_null() && !core::ptr::eq(caller, main) && record_ptr_valid(caller) {
+            // SAFETY: `caller` validated; `main` is the static main record.
+            unsafe {
+                let src = &*caller;
+                let dst = &*main;
+                for i in 0..PTHREAD_KEYS_MAX {
+                    dst.specific[i]
+                        .store(src.specific[i].load(Ordering::Relaxed), Ordering::Relaxed);
+                    dst.specific_gen[i].store(
+                        src.specific_gen[i].load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                }
+                dst.active_locale
+                    .store(src.active_locale.load(Ordering::Relaxed), Ordering::Relaxed);
+                // Carry cancel enable/type; clear any pending cancel in the child.
+                dst.cancel_disable.store(
+                    src.cancel_disable.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                dst.cancel_async
+                    .store(src.cancel_async.load(Ordering::Relaxed), Ordering::Relaxed);
+                dst.cancel_req.store(0, Ordering::Relaxed);
+                dst.refresh_cancel_active();
+                // Preserve the forker's `pthread_cleanup_push` chain (POSIX: the
+                // child is that thread). Nodes live on the surviving stack.
+                dst.cleanup_head
+                    .store(src.cleanup_head.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
         ACTIVE_THREAD_COUNT.store(1, Ordering::Release);
         self.0.reset();
         let tid = crate::unistd::gettid();
-        self.0.register_tid(tid, MAIN_RECORD.as_ptr() as usize);
+        self.0.register_tid(tid, main as usize);
         // SAFETY: after `fork` only this single thread runs on `MAIN_RECORD`.
         unsafe {
-            let main_rec = &*MAIN_RECORD.as_ptr();
+            let main_rec = &*main;
             main_rec.robust_registered.store(false, Ordering::Release);
             main_rec.robust_head.list.next.store(0, Ordering::Release);
             main_rec
@@ -332,6 +383,7 @@ impl ForkRegistryGuard {
                 .list_op_pending
                 .store(0, Ordering::Release);
         }
+        bind_self_record(main);
     }
 }
 
@@ -356,6 +408,59 @@ pub(crate) fn set_thread_locale_raw(new_val: usize) -> usize {
             .active_locale
             .swap(new_val, Ordering::AcqRel)
     }
+}
+
+/// Temporarily disables POSIX cancellation; restores the prior state on drop.
+///
+/// Use around process-wide `SpinLock` / `FILE` critical sections that reach
+/// cancellation points so a cancel cannot orphan the lock (Rust `Drop` does not
+/// run when `pthread_exit` terminates the thread).
+pub(crate) struct CancelDisableGuard {
+    prev: c_int,
+}
+
+impl CancelDisableGuard {
+    /// Disables cancellation for the calling thread.
+    pub(crate) fn enter() -> Self {
+        Self {
+            prev: cancel_disable_swap(),
+        }
+    }
+}
+
+impl Drop for CancelDisableGuard {
+    fn drop(&mut self) {
+        cancel_restore(self.prev);
+    }
+}
+
+/// Disables cancellation and returns the previous cancel-state value.
+pub(crate) fn cancel_disable_swap() -> c_int {
+    // SAFETY: `current_thread_record` returns this thread's live record.
+    let rec = unsafe { &*current_thread_record() };
+    let prev = rec
+        .cancel_disable
+        .swap(PTHREAD_CANCEL_DISABLE, Ordering::AcqRel);
+    rec.refresh_cancel_active();
+    prev
+}
+
+/// Restores cancellation state previously returned by [`cancel_disable_swap`].
+pub(crate) fn cancel_restore(prev: c_int) {
+    // SAFETY: same thread; record remains live.
+    let rec = unsafe { &*current_thread_record() };
+    rec.cancel_disable.store(prev, Ordering::Release);
+    rec.refresh_cancel_active();
+}
+
+/// Acquires `lock` with cancellation disabled for the hold duration.
+pub(crate) fn cancel_safe_lock<T>(
+    lock: &SpinLock<T>,
+) -> (CancelDisableGuard, crate::sync::SpinGuard<'_, T>) {
+    // Disable first so cancel cannot fire between lock acquire and disable.
+    let cancel = CancelDisableGuard::enter();
+    let guard = lock.lock();
+    (cancel, guard)
 }
 
 /// Executes a syscall as a POSIX cancellation point, unwinding with `PTHREAD_CANCELED` if canceled.
@@ -404,8 +509,13 @@ unsafe extern "C" fn async_cancel_trampoline() -> ! {
 }
 
 unsafe extern "C" fn sigcancel_handler(_sig: c_int, _info: *mut siginfo_t, uctx: *mut c_void) {
-    // SAFETY: `current_thread_record` returns this thread's `ThreadRecord`.
-    let rec = unsafe { &*current_thread_record() };
+    // Never take `REGISTRY` in signal context (would livelock if it is already held).
+    let rec_ptr = current_thread_record_signal_safe();
+    if rec_ptr.is_null() {
+        return;
+    }
+    // SAFETY: TLS-cached / main `ThreadRecord` is live for this thread.
+    let rec = unsafe { &*rec_ptr };
     if !rec.is_cancel_enabled() {
         return;
     }
@@ -564,8 +674,29 @@ fn align_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
 }
 
-unsafe fn drain_retired_locked(reg: &mut Registry) {
+/// Resources detached from `REGISTRY` that must be released **without** holding
+/// `REGISTRY` (avoids HEAP↔REGISTRY ABBA with `fork`).
+#[derive(Clone, Copy)]
+struct RetiredReclaim {
+    map_base: *mut c_void,
+    map_size: size_t,
+    tls_base: *mut c_void,
+    tls_len: size_t,
+    rec_ptr: usize,
+}
+
+/// Detaches finished retired threads from `reg` into `out` (registry bookkeeping only).
+///
+/// # Safety
+///
+/// Caller holds `REGISTRY`. Returned reclaim entries must be passed to
+/// [`reclaim_retired_outside_registry`] after the lock is dropped.
+unsafe fn drain_retired_locked(reg: &mut Registry, out: &mut [RetiredReclaim]) -> usize {
+    let mut n = 0usize;
     for idx in 0..reg.retired.len() {
+        if n >= out.len() {
+            break;
+        }
         let ptr = reg.retired[idx];
         if ptr == 0 {
             continue;
@@ -575,38 +706,100 @@ unsafe fn drain_retired_locked(reg: &mut Registry) {
         if rec.tid_futex.load(Ordering::Acquire) == 0 {
             reg.retired[idx] = 0;
             reg.remove_active(ptr);
-            let map_base = rec.map_base;
-            let map_size = rec.map_size;
-            let tls_base = rec.tls_base;
-            let tls_len = rec.tls_len;
-            if !map_base.is_null() && map_size > 0 {
-                // SAFETY: thread has terminated (`tid_futex == 0`), so its stack is unused.
-                let _ = unsafe { crate::sys::mman::munmap(map_base, map_size) };
-            }
-            // SAFETY: thread has terminated (`tid_futex == 0`), so its TLS block is unused.
-            unsafe { purelibc_arch::tls::free_thread_tls(tls_base, tls_len) };
-            // SAFETY: `ptr` was allocated via `malloc`.
-            unsafe { free(ptr as *mut c_void) };
+            out[n] = RetiredReclaim {
+                map_base: rec.map_base,
+                map_size: rec.map_size,
+                tls_base: rec.tls_base,
+                tls_len: rec.tls_len,
+                rec_ptr: ptr,
+            };
+            n += 1;
         }
+    }
+    n
+}
+
+/// Frees stacks/TLS/`ThreadRecord`s collected by [`drain_retired_locked`].
+///
+/// # Safety
+///
+/// Must not be called while holding `REGISTRY`. Each entry was detached under the lock.
+unsafe fn reclaim_retired_outside_registry(items: &[RetiredReclaim]) {
+    for it in items {
+        if !it.map_base.is_null() && it.map_size > 0 {
+            // SAFETY: thread has terminated (`tid_futex == 0`), so its stack is unused.
+            let _ = unsafe { crate::sys::mman::munmap(it.map_base, it.map_size) };
+        }
+        // SAFETY: thread has terminated; TLS block is unused.
+        unsafe { purelibc_arch::tls::free_thread_tls(it.tls_base, it.tls_len) };
+        // SAFETY: clear magic before free so stale TCB caches fail validation.
+        unsafe {
+            let rec = it.rec_ptr as *mut ThreadRecord;
+            (*rec).self_magic = 0;
+            free(it.rec_ptr as *mut c_void);
+        };
     }
 }
 
+fn drain_and_reclaim_retired() {
+    let mut batch = [RetiredReclaim {
+        map_base: null_mut(),
+        map_size: 0,
+        tls_base: null_mut(),
+        tls_len: 0,
+        rec_ptr: 0,
+    }; 16];
+    let n = {
+        let mut reg = REGISTRY.lock();
+        // SAFETY: caller does not hold HEAP; reclaim runs after unlock.
+        unsafe { drain_retired_locked(&mut reg, &mut batch) }
+    };
+    // SAFETY: entries detached under `REGISTRY`; lock released before HEAP ops.
+    unsafe { reclaim_retired_outside_registry(&batch[..n]) };
+}
+
+fn bind_self_record(rec: *mut ThreadRecord) {
+    purelibc_arch::tls::set_pthread_self(rec as usize);
+}
+
+fn record_ptr_valid(p: *mut ThreadRecord) -> bool {
+    if p.is_null() || (p as usize) & (core::mem::align_of::<ThreadRecord>() - 1) != 0 {
+        return false;
+    }
+    // SAFETY: alignment checked; `self_magic` is the first field. Hostile/host TLS
+    // values almost never match `RECORD_MAGIC`.
+    unsafe { (*p).self_magic == RECORD_MAGIC }
+}
+
 fn current_thread_record() -> *mut ThreadRecord {
+    let cached = purelibc_arch::tls::get_pthread_self();
+    if cached != 0 {
+        let p = cached as *mut ThreadRecord;
+        if record_ptr_valid(p) {
+            return p;
+        }
+    }
     let tid = crate::unistd::gettid();
     let pid = crate::unistd::getpid();
     if tid == pid {
-        return MAIN_RECORD.as_ptr();
+        let main = MAIN_RECORD.as_ptr();
+        bind_self_record(main);
+        return main;
     }
 
     let existing = REGISTRY.lock().lookup_tid(tid);
     if existing != 0 {
-        return existing as *mut ThreadRecord;
+        let p = existing as *mut ThreadRecord;
+        bind_self_record(p);
+        return p;
     }
 
     // Lazily track threads created outside `pthread_create` (e.g. host `std::thread`).
     let mem = malloc(core::mem::size_of::<ThreadRecord>()).cast::<ThreadRecord>();
     if mem.is_null() {
-        return MAIN_RECORD.as_ptr();
+        let main = MAIN_RECORD.as_ptr();
+        bind_self_record(main);
+        return main;
     }
     // SAFETY: `mem` is valid and writable for `ThreadRecord`.
     unsafe {
@@ -614,7 +807,27 @@ fn current_thread_record() -> *mut ThreadRecord {
         (*mem).is_main = true;
     }
     REGISTRY.lock().register_tid(tid, mem as usize);
+    bind_self_record(mem);
     mem
+}
+
+/// Signal-safe lookup: TCB cache or main record only — never takes `REGISTRY`.
+fn current_thread_record_signal_safe() -> *mut ThreadRecord {
+    let cached = purelibc_arch::tls::get_pthread_self();
+    if cached != 0 {
+        let p = cached as *mut ThreadRecord;
+        if record_ptr_valid(p) {
+            return p;
+        }
+    }
+    let tid = crate::unistd::gettid();
+    let pid = crate::unistd::getpid();
+    if tid == pid {
+        MAIN_RECORD.as_ptr()
+    } else {
+        // Non-main without a validated TCB bind: cannot safely take `REGISTRY`.
+        null_mut()
+    }
 }
 
 fn run_key_destructors(rec: &ThreadRecord) {
@@ -649,6 +862,7 @@ fn run_key_destructors(rec: &ThreadRecord) {
 
 unsafe extern "C" fn thread_trampoline(arg: *mut c_void) -> ! {
     let rec_ptr = arg.cast::<ThreadRecord>();
+    bind_self_record(rec_ptr);
     let tid = crate::unistd::gettid();
     {
         let mut reg = REGISTRY.lock();
@@ -1304,11 +1518,7 @@ pub unsafe extern "C" fn pthread_create(
     };
 
     // Reap previously exited detached threads before allocating a new stack.
-    {
-        let mut reg = REGISTRY.lock();
-        // SAFETY: retired list only holds exited `ThreadRecord` pointers.
-        unsafe { drain_retired_locked(&mut reg) };
-    }
+    drain_and_reclaim_retired();
 
     let (map_base, total, stack_top): (*mut c_void, usize, *mut c_void) = if cfg.stackaddr != 0 {
         let end = cfg.stackaddr.checked_add(cfg.stacksize).ok_or(EINVAL);
@@ -1583,9 +1793,9 @@ pub unsafe extern "C" fn pthread_join(thread: pthread_t, retval: *mut *mut c_voi
     {
         let mut reg = REGISTRY.lock();
         reg.remove_active(ptr);
-        // SAFETY: reap any retired detached stacks that also finished.
-        unsafe { drain_retired_locked(&mut reg) };
     }
+    // Reclaim other retired threads without holding `REGISTRY` across HEAP ops.
+    drain_and_reclaim_retired();
     if !map_base.is_null() && map_size > 0 {
         // SAFETY: target thread has exited (`tid_futex == 0`).
         let _ = unsafe { crate::sys::mman::munmap(map_base, map_size) };
@@ -1629,8 +1839,8 @@ pub extern "C" fn pthread_detach(thread: pthread_t) -> c_int {
                 .is_ok()
             {
                 reg.push_retired(ptr);
-                // SAFETY: safe cleanup of exited threads.
-                unsafe { drain_retired_locked(&mut reg) };
+                drop(reg);
+                drain_and_reclaim_retired();
                 return 0;
             }
         } else {

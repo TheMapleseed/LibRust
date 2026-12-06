@@ -9,6 +9,30 @@ use core::arch::asm;
 /// aarch64 uses the generic table, which differs from x86_64. For example, `openat`
 /// is 56 here and 257 on x86_64.
 pub mod nr {
+    /// `setxattr(2)`.
+    pub const SETXATTR: usize = 5;
+    /// `lsetxattr(2)`.
+    pub const LSETXATTR: usize = 6;
+    /// `fsetxattr(2)`.
+    pub const FSETXATTR: usize = 7;
+    /// `getxattr(2)`.
+    pub const GETXATTR: usize = 8;
+    /// `lgetxattr(2)`.
+    pub const LGETXATTR: usize = 9;
+    /// `fgetxattr(2)`.
+    pub const FGETXATTR: usize = 10;
+    /// `listxattr(2)`.
+    pub const LISTXATTR: usize = 11;
+    /// `llistxattr(2)`.
+    pub const LLISTXATTR: usize = 12;
+    /// `flistxattr(2)`.
+    pub const FLISTXATTR: usize = 13;
+    /// `removexattr(2)`.
+    pub const REMOVEXATTR: usize = 14;
+    /// `lremovexattr(2)`.
+    pub const LREMOVEXATTR: usize = 15;
+    /// `fremovexattr(2)`.
+    pub const FREMOVEXATTR: usize = 16;
     /// `getcwd(2)`.
     pub const GETCWD: usize = 17;
     /// `eventfd2(2)`.
@@ -53,6 +77,12 @@ pub mod nr {
     pub const FSTATFS: usize = 44;
     /// `truncate(2)`.
     pub const TRUNCATE: usize = 45;
+    /// `umount2(2)`.
+    pub const UMOUNT2: usize = 39;
+    /// `mount(2)`.
+    pub const MOUNT: usize = 40;
+    /// `pivot_root(2)`.
+    pub const PIVOT_ROOT: usize = 41;
     /// `ftruncate(2)`.
     pub const FTRUNCATE: usize = 46;
     /// `fallocate(2)`.
@@ -105,8 +135,12 @@ pub mod nr {
     pub const PPOLL: usize = 73;
     /// `signalfd4(2)`.
     pub const SIGNALFD4: usize = 74;
+    /// `vmsplice(2)`.
+    pub const VMSPLICE: usize = 75;
     /// `splice(2)`.
     pub const SPLICE: usize = 76;
+    /// `tee(2)`.
+    pub const TEE: usize = 77;
     /// `readlinkat(2)`.
     pub const READLINKAT: usize = 78;
     /// `newfstatat(2)`.
@@ -119,6 +153,8 @@ pub mod nr {
     pub const FSYNC: usize = 82;
     /// `fdatasync(2)`.
     pub const FDATASYNC: usize = 83;
+    /// `sync_file_range(2)`.
+    pub const SYNC_FILE_RANGE: usize = 84;
     /// `timerfd_create(2)`.
     pub const TIMERFD_CREATE: usize = 85;
     /// `timerfd_settime(2)`.
@@ -133,8 +169,14 @@ pub mod nr {
     pub const EXIT_GROUP: usize = 94;
     /// `waitid(2)`.
     pub const WAITID: usize = 95;
+    /// `capget(2)`.
+    pub const CAPGET: usize = 90;
+    /// `capset(2)`.
+    pub const CAPSET: usize = 91;
     /// `set_tid_address(2)`.
     pub const SET_TID_ADDRESS: usize = 96;
+    /// `unshare(2)`.
+    pub const UNSHARE: usize = 97;
     /// `futex(2)`.
     pub const FUTEX: usize = 98;
     /// `set_robust_list(2)`.
@@ -165,6 +207,8 @@ pub mod nr {
     pub const CLOCK_GETRES: usize = 114;
     /// `clock_nanosleep(2)`.
     pub const CLOCK_NANOSLEEP: usize = 115;
+    /// `syslog` / `klogctl(3)`.
+    pub const SYSLOG: usize = 116;
     /// `sched_setparam(2)`.
     pub const SCHED_SETPARAM: usize = 118;
     /// `sched_setscheduler(2)`.
@@ -211,6 +255,8 @@ pub mod nr {
     pub const SETPRIORITY: usize = 140;
     /// `getpriority(2)`.
     pub const GETPRIORITY: usize = 141;
+    /// `reboot(2)`.
+    pub const REBOOT: usize = 142;
     /// `setregid(2)`.
     pub const SETREGID: usize = 143;
     /// `setgid(2)`.
@@ -221,8 +267,12 @@ pub mod nr {
     pub const SETUID: usize = 146;
     /// `setresuid(2)`.
     pub const SETRESUID: usize = 147;
+    /// `getresuid(2)`.
+    pub const GETRESUID: usize = 148;
     /// `setresgid(2)`.
     pub const SETRESGID: usize = 149;
+    /// `getresgid(2)`.
+    pub const GETRESGID: usize = 150;
     /// `times(2)`.
     pub const TIMES: usize = 153;
     /// `setpgid(2)`.
@@ -241,6 +291,8 @@ pub mod nr {
     pub const UNAME: usize = 160;
     /// `sethostname(2)`.
     pub const SETHOSTNAME: usize = 161;
+    /// `setdomainname(2)`.
+    pub const SETDOMAINNAME: usize = 162;
     /// `getrusage(2)`.
     pub const GETRUSAGE: usize = 165;
     /// `umask(2)`.
@@ -251,6 +303,10 @@ pub mod nr {
     pub const GETCPU: usize = 168;
     /// `gettimeofday(2)`.
     pub const GETTIMEOFDAY: usize = 169;
+    /// `settimeofday(2)`.
+    pub const SETTIMEOFDAY: usize = 170;
+    /// `adjtimex(2)`.
+    pub const ADJTIMEX: usize = 171;
     /// `getpid(2)`.
     pub const GETPID: usize = 172;
     /// `getppid(2)`.
@@ -265,6 +321,8 @@ pub mod nr {
     pub const GETEGID: usize = 177;
     /// `gettid(2)`.
     pub const GETTID: usize = 178;
+    /// `sysinfo(2)`.
+    pub const SYSINFO: usize = 179;
     /// `mq_open(2)`.
     pub const MQ_OPEN: usize = 180;
     /// `mq_unlink(2)`.
@@ -331,6 +389,8 @@ pub mod nr {
     pub const SENDMSG: usize = 211;
     /// `recvmsg(2)`.
     pub const RECVMSG: usize = 212;
+    /// `readahead(2)`.
+    pub const READAHEAD: usize = 213;
     /// `munmap(2)`.
     pub const MUNMAP: usize = 215;
     /// `mremap(2)`.
@@ -343,6 +403,10 @@ pub mod nr {
     pub const MMAP: usize = 222;
     /// `fadvise64(2)`.
     pub const FADVISE64: usize = 223;
+    /// `swapon(2)`.
+    pub const SWAPON: usize = 224;
+    /// `swapoff(2)`.
+    pub const SWAPOFF: usize = 225;
     /// `mprotect(2)`.
     pub const MPROTECT: usize = 226;
     /// `msync(2)`.
@@ -365,8 +429,12 @@ pub mod nr {
     pub const WAIT4: usize = 260;
     /// `prlimit64(2)`.
     pub const PRLIMIT64: usize = 261;
+    /// `clock_adjtime(2)`.
+    pub const CLOCK_ADJTIME: usize = 266;
     /// `syncfs(2)`.
     pub const SYNCFS: usize = 267;
+    /// `setns(2)`.
+    pub const SETNS: usize = 268;
     /// `sendmmsg(2)`.
     pub const SENDMMSG: usize = 269;
     /// `renameat2(2)`.

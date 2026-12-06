@@ -29,6 +29,21 @@
 #define LONG_MAX 9223372036854775807L
 #define ULONG_MAX 18446744073709551615UL
 
+/* C23 §5.2.4.2.1 width and bool limits (value-bit counts of each type). */
+#define BOOL_WIDTH 1
+#define BOOL_MAX 1
+#define CHAR_WIDTH 8
+#define SCHAR_WIDTH 8
+#define UCHAR_WIDTH 8
+#define SHRT_WIDTH 16
+#define USHRT_WIDTH 16
+#define INT_WIDTH 32
+#define UINT_WIDTH 32
+#define LONG_WIDTH 64
+#define ULONG_WIDTH 64
+#define LLONG_WIDTH 64
+#define ULLONG_WIDTH 64
+
 #define LLONG_MIN (-9223372036854775807LL - 1LL)
 #define LLONG_MAX 9223372036854775807LL
 #define ULLONG_MAX 18446744073709551615ULL

@@ -3,21 +3,24 @@
 use core::ffi::{c_char, c_int};
 use core::ptr::null_mut;
 
-use purelibc_alloc::{free, malloc};
+use purelibc_alloc::{free, malloc, realloc};
 pub use purelibc_core::pwd_grp::group;
 use purelibc_core::pwd_grp::{
     GroupEntry, collect_group_members, group_has_member, pack_cstr_into, parse_group_line,
 };
 
-use crate::errno::{EINVAL, ERANGE, set_errno};
-use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_RDONLY, openat_raw};
+use crate::errno::{EINVAL, ENOMEM, ERANGE, get_errno, set_errno};
 use crate::ffi::{SyncCell, cstr};
+use crate::owned::OwnedBytes;
+use crate::stdio::printf::fprintf;
+use crate::stdio::{FILE, fgets, fputc};
 use crate::sync::SpinLock;
 use crate::types::{gid_t, size_t};
-use crate::unistd::{close, read, setgroups};
+use crate::unistd::setgroups;
 
 const GROUP_PATH: &core::ffi::CStr = c"/etc/group";
-const MAX_GROUP_MEM: usize = 256;
+const GROUP_MAX: usize = 32 * 1024 * 1024;
+const MAX_GROUP_MEM: usize = 1024;
 
 static GR_LOCK: SpinLock<()> = SpinLock::new(());
 
@@ -44,55 +47,20 @@ static GR_STATIC: SyncCell<group> = SyncCell::new(group {
 });
 static GR_STATIC_BUF: SyncCell<[u8; 4096]> = SyncCell::new([0; 4096]);
 
-struct FileBuf {
-    ptr: *mut u8,
-    len: usize,
-}
-
-impl FileBuf {
-    fn read_etc_group() -> Option<Self> {
-        // SAFETY: `GROUP_PATH` is NUL-terminated.
-        let fd = unsafe { openat_raw(AT_FDCWD, GROUP_PATH.as_ptr(), O_RDONLY | O_CLOEXEC, 0) };
-        if fd < 0 {
-            return None;
-        }
-        let cap = 256 * 1024;
-        let ptr = malloc(cap).cast::<u8>();
-        if ptr.is_null() {
-            // SAFETY: `fd` opened above.
-            let _ = unsafe { close(fd) };
-            return None;
-        }
-        let mut total = 0usize;
-        while total < cap {
-            // SAFETY: `ptr.add(total)` has `cap - total` writable bytes.
-            let n = unsafe { read(fd, ptr.add(total).cast(), cap - total) };
-            if n <= 0 {
-                break;
-            }
-            total += n as usize;
-        }
-        // SAFETY: `fd` opened above.
-        let _ = unsafe { close(fd) };
-        Some(Self { ptr, len: total })
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: `ptr` holds `len` bytes while `self` is alive.
-        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-impl Drop for FileBuf {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` came from `malloc`.
-            unsafe { free(self.ptr.cast()) };
-        }
-    }
+fn read_group_db() -> Result<OwnedBytes, c_int> {
+    OwnedBytes::read_path(GROUP_PATH, 256 * 1024, GROUP_MAX)
 }
 
 fn fill_group_buf(entry: &GroupEntry<'_>, grp: &mut group, buf: &mut [u8]) -> Result<(), c_int> {
+    let listed = entry
+        .members_raw
+        .split(|&b| b == b',')
+        .filter(|m| !m.is_empty())
+        .count();
+    if listed > MAX_GROUP_MEM {
+        // Refuse silent truncation of membership (would hide users from access checks).
+        return Err(ERANGE);
+    }
     let mut mem_slices = [b"".as_slice(); MAX_GROUP_MEM];
     let mcount = collect_group_members(entry.members_raw, &mut mem_slices);
 
@@ -134,6 +102,24 @@ fn fill_group_buf(entry: &GroupEntry<'_>, grp: &mut group, buf: &mut [u8]) -> Re
     Ok(())
 }
 
+fn lookup_group_in_files(
+    pred: &impl Fn(&GroupEntry<'_>) -> bool,
+    grp: &mut group,
+    slice: &mut [u8],
+) -> Result<bool, c_int> {
+    let file = read_group_db()?;
+    for raw_line in file.as_slice().split(|&b| b == b'\n') {
+        let Some(entry) = parse_group_line(raw_line) else {
+            continue;
+        };
+        if pred(&entry) {
+            fill_group_buf(&entry, grp, slice)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 unsafe fn lookup_group_r(
     pred: impl Fn(&GroupEntry<'_>) -> bool,
     grp: *mut group,
@@ -146,24 +132,45 @@ unsafe fn lookup_group_r(
     }
     // SAFETY: `result` is writable.
     unsafe { *result = null_mut() };
-    let Some(file) = FileBuf::read_etc_group() else {
-        return 0;
-    };
-    for raw_line in file.as_slice().split(|&b| b == b'\n') {
-        let Some(entry) = parse_group_line(raw_line) else {
-            continue;
-        };
-        if pred(&entry) {
-            // SAFETY: `buf` is writable for `buflen` bytes.
-            let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
-            // SAFETY: `grp` is writable.
-            let grp_ref = unsafe { &mut *grp };
-            if let Err(err) = fill_group_buf(&entry, grp_ref, slice) {
-                return err;
+    // SAFETY: `buf` / `grp` writable.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+    // SAFETY: `grp` is non-null and writable.
+    let grp_ref = unsafe { &mut *grp };
+
+    let mut sources = [purelibc_core::nsswitch::NssEntry {
+        source: purelibc_core::nsswitch::NssSource::Files,
+        stop_on_unavail: false,
+        stop_on_notfound: false,
+    }; purelibc_core::nsswitch::MAX_NSS_SOURCES];
+    let nsrc = crate::nss::group_sources(&mut sources);
+    for entry in sources.iter().take(nsrc) {
+        match entry.source {
+            purelibc_core::nsswitch::NssSource::Files
+            | purelibc_core::nsswitch::NssSource::Compat => {
+                match lookup_group_in_files(&pred, grp_ref, slice) {
+                    Ok(true) => {
+                        // SAFETY: `result` writable.
+                        unsafe { *result = grp };
+                        return 0;
+                    }
+                    Ok(false) => {
+                        if entry.stop_on_notfound {
+                            return 0;
+                        }
+                    }
+                    Err(err) => {
+                        if entry.stop_on_unavail {
+                            return err;
+                        }
+                    }
+                }
             }
-            // SAFETY: `result` is writable.
-            unsafe { *result = grp };
-            return 0;
+            purelibc_core::nsswitch::NssSource::Dns
+            | purelibc_core::nsswitch::NssSource::Unsupported => {
+                if entry.stop_on_unavail {
+                    return 0;
+                }
+            }
         }
     }
     0
@@ -274,9 +281,13 @@ pub extern "C" fn endgrent() {
 /// Reads next valid entry from `/etc/group` (`getgrent(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn getgrent() -> *mut group {
-    let _guard = GR_LOCK.lock();
-    let Some(file) = FileBuf::read_etc_group() else {
-        return null_mut();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&GR_LOCK);
+    let file = match read_group_db() {
+        Ok(f) => f,
+        Err(err) => {
+            set_errno(err);
+            return null_mut();
+        }
     };
     let data = file.as_slice();
     // SAFETY: guarded by `GR_LOCK`.
@@ -329,33 +340,73 @@ pub unsafe extern "C" fn getgrouplist(
     };
     // SAFETY: `ngroups` is non-null and readable.
     let cap = unsafe { *ngroups }.max(0) as usize;
+    // Distinct-gid accumulator (grows) so the required count stays correct even
+    // when the caller buffer is full or `groups` is null.
+    let mut seen_cap = cap.clamp(16, 1024);
+    let mut seen = malloc(seen_cap * core::mem::size_of::<gid_t>()).cast::<gid_t>();
+    if seen.is_null() {
+        set_errno(ENOMEM);
+        return -1;
+    }
     let mut found = 0usize;
+    let mut oom = false;
 
-    let mut push_gid = |g: gid_t| {
-        if !groups.is_null() && found < cap {
-            // SAFETY: checking previously written `found` elements inside `groups`.
-            let dup = (0..found).any(|i| unsafe { *groups.add(i) } == g);
-            if dup {
+    let mut consider = |g: gid_t| {
+        if oom {
+            return;
+        }
+        // SAFETY: `seen[0..found]` holds distinct gids already counted.
+        let dup = (0..found).any(|i| unsafe { *seen.add(i) } == g);
+        if dup {
+            return;
+        }
+        if found >= seen_cap {
+            let new_cap = seen_cap.saturating_mul(2).max(seen_cap + 16);
+            // SAFETY: `seen` was allocated/`realloc`ed for `seen_cap` entries.
+            let grown = unsafe { realloc(seen.cast(), new_cap * core::mem::size_of::<gid_t>()) }
+                .cast::<gid_t>();
+            if grown.is_null() {
+                oom = true;
                 return;
             }
+            seen = grown;
+            seen_cap = new_cap;
+        }
+        // SAFETY: room for one more after the grow check.
+        unsafe { *seen.add(found) = g };
+        if !groups.is_null() && found < cap {
             // SAFETY: `found < cap`.
             unsafe { *groups.add(found) = g };
         }
         found += 1;
     };
 
-    push_gid(group);
-    if let Some(file) = FileBuf::read_etc_group() {
-        for raw_line in file.as_slice().split(|&b| b == b'\n') {
-            if let Some(entry) = parse_group_line(raw_line)
-                && entry.gid != group
-                && group_has_member(entry.members_raw, uname)
-            {
-                push_gid(entry.gid);
+    consider(group);
+    match read_group_db() {
+        Ok(file) => {
+            for raw_line in file.as_slice().split(|&b| b == b'\n') {
+                if let Some(entry) = parse_group_line(raw_line)
+                    && entry.gid != group
+                    && group_has_member(entry.members_raw, uname)
+                {
+                    consider(entry.gid);
+                }
             }
+        }
+        Err(err) => {
+            // SAFETY: `seen` was allocated above.
+            unsafe { free(seen.cast()) };
+            set_errno(err);
+            return -1;
         }
     }
 
+    // SAFETY: `seen` was allocated above.
+    unsafe { free(seen.cast()) };
+    if oom {
+        set_errno(ENOMEM);
+        return -1;
+    }
     // SAFETY: `ngroups` is writable.
     unsafe { *ngroups = found as c_int };
     if found <= cap { found as c_int } else { -1 }
@@ -368,13 +419,232 @@ pub unsafe extern "C" fn getgrouplist(
 /// `user` must be NUL-terminated.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn initgroups(user: *const c_char, group: gid_t) -> c_int {
-    let mut gids = [0 as gid_t; 64];
-    let mut n: c_int = 64;
-    // SAFETY: `user`, `gids`, and `n` are valid.
-    let rc = unsafe { getgrouplist(user, group, gids.as_mut_ptr(), &mut n) };
-    let count = if rc < 0 { 64 } else { rc as usize };
-    // SAFETY: `gids` holds `count` `gid_t` values.
-    unsafe { setgroups(count, gids.as_ptr()) }
+    let gid_sz = core::mem::size_of::<gid_t>();
+    let mut cap = 64usize;
+    let mut n = cap as c_int;
+    let mut gids = malloc(cap * gid_sz).cast::<gid_t>();
+    if gids.is_null() {
+        set_errno(ENOMEM);
+        return -1;
+    }
+    loop {
+        // SAFETY: `user` NUL-terminated; `gids` holds `cap` entries; `n` is writable.
+        let rc = unsafe { getgrouplist(user, group, gids, &mut n) };
+        if rc >= 0 {
+            // SAFETY: `getgrouplist` wrote `rc` distinct gids into `gids`.
+            let r = unsafe { setgroups(rc as usize, gids) };
+            // SAFETY: `gids` was allocated above.
+            unsafe { free(gids.cast()) };
+            return r;
+        }
+        if get_errno() == ENOMEM {
+            // SAFETY: `gids` was allocated above.
+            unsafe { free(gids.cast()) };
+            return -1;
+        }
+        // Buffer too small: `n` holds the required count.
+        let need = n;
+        if need <= 0 || (need as usize) <= cap {
+            // SAFETY: `gids` was allocated above.
+            unsafe { free(gids.cast()) };
+            return -1;
+        }
+        let new_cap = need as usize;
+        // SAFETY: `gids` is a live `malloc`/`realloc` block of `cap * gid_sz` bytes.
+        let resized = unsafe { realloc(gids.cast(), new_cap * gid_sz) }.cast::<gid_t>();
+        if resized.is_null() {
+            // SAFETY: original block still owned on realloc failure.
+            unsafe { free(gids.cast()) };
+            set_errno(ENOMEM);
+            return -1;
+        }
+        gids = resized;
+        cap = new_cap;
+        n = need;
+    }
+}
+
+/// Reentrant `/etc/group` enumeration (`getgrent_r(3)`).
+///
+/// # Safety
+///
+/// `grp`, `buf` (`buflen` bytes), and `result` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getgrent_r(
+    grp: *mut group,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut group,
+) -> c_int {
+    if grp.is_null() || buf.is_null() || result.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `result` writable.
+    unsafe { *result = null_mut() };
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&GR_LOCK);
+    let file = match read_group_db() {
+        Ok(f) => f,
+        Err(err) => return err,
+    };
+    let data = file.as_slice();
+    // SAFETY: guarded by `GR_LOCK`.
+    let mut off = unsafe { *GR_ENT_OFFSET.as_ptr() };
+    while off < data.len() {
+        let rest = &data[off..];
+        let line_len = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        let next_off = off + line_len + usize::from(off + line_len < data.len());
+        let line = &rest[..line_len];
+        off = next_off;
+        let Some(entry) = parse_group_line(line) else {
+            continue;
+        };
+        // SAFETY: guarded by `GR_LOCK`.
+        unsafe { *GR_ENT_OFFSET.as_ptr() = off };
+        // SAFETY: caller buffer writable.
+        let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+        // SAFETY: `grp` writable.
+        let grp_ref = unsafe { &mut *grp };
+        return match fill_group_buf(&entry, grp_ref, slice) {
+            Ok(()) => {
+                // SAFETY: `result` writable.
+                unsafe { *result = grp };
+                0
+            }
+            Err(err) => err,
+        };
+    }
+    // SAFETY: guarded by `GR_LOCK`.
+    unsafe { *GR_ENT_OFFSET.as_ptr() = data.len() };
+    0
+}
+
+/// Reads the next group entry from an open stream (`fgetgrent_r(3)`).
+///
+/// # Safety
+///
+/// `stream` must be a live `FILE *`; `grp`, `buf`, and `result` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fgetgrent_r(
+    stream: *mut FILE,
+    grp: *mut group,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut group,
+) -> c_int {
+    if stream.is_null() || grp.is_null() || buf.is_null() || result.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `result` writable.
+    unsafe { *result = null_mut() };
+    let mut line = [0 as c_char; 2048];
+    loop {
+        // SAFETY: `stream` live; `line` writable.
+        let got = unsafe { fgets(line.as_mut_ptr(), line.len() as c_int, stream) };
+        if got.is_null() {
+            return 0;
+        }
+        // SAFETY: `fgets` wrote a NUL-terminated string into `line`.
+        let bytes = unsafe { core::ffi::CStr::from_ptr(line.as_ptr()) }.to_bytes();
+        let Some(entry) = parse_group_line(bytes) else {
+            continue;
+        };
+        // SAFETY: caller buffer writable.
+        let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+        // SAFETY: `grp` writable.
+        let grp_ref = unsafe { &mut *grp };
+        return match fill_group_buf(&entry, grp_ref, slice) {
+            Ok(()) => {
+                // SAFETY: `result` writable.
+                unsafe { *result = grp };
+                0
+            }
+            Err(err) => err,
+        };
+    }
+}
+
+/// Reads the next group entry from an open stream (`fgetgrent(3)`).
+///
+/// # Safety
+///
+/// `stream` must be a live `FILE *`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fgetgrent(stream: *mut FILE) -> *mut group {
+    let _guard = GR_LOCK.lock();
+    let mut res: *mut group = null_mut();
+    // SAFETY: static buffers under `GR_LOCK`; `stream` per caller.
+    let rc = unsafe {
+        fgetgrent_r(
+            stream,
+            GR_STATIC.as_ptr(),
+            GR_STATIC_BUF.as_ptr().cast(),
+            4096,
+            &mut res,
+        )
+    };
+    if rc != 0 {
+        set_errno(rc);
+        return null_mut();
+    }
+    res
+}
+
+/// Writes a group entry as a traditional `/etc/group` line (`putgrent(3)`).
+///
+/// # Safety
+///
+/// `p` must point to a readable entry with NUL-terminated fields; `stream` is a live `FILE *`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn putgrent(p: *const group, stream: *mut FILE) -> c_int {
+    if p.is_null() || stream.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: `p` readable.
+    let gr = unsafe { &*p };
+    if gr.gr_name.is_null() || gr.gr_passwd.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: format and field pointers NUL-terminated; `stream` live.
+    let n = unsafe {
+        fprintf(
+            stream,
+            c"%s:%s:%u:".as_ptr(),
+            gr.gr_name,
+            gr.gr_passwd,
+            gr.gr_gid as core::ffi::c_uint,
+        )
+    };
+    if n < 0 {
+        return -1;
+    }
+    if !gr.gr_mem.is_null() {
+        let mut i = 0isize;
+        loop {
+            // SAFETY: `gr_mem` is a NULL-terminated pointer array.
+            let mem = unsafe { *gr.gr_mem.offset(i) };
+            if mem.is_null() {
+                break;
+            }
+            if i > 0 {
+                // SAFETY: `stream` live.
+                if unsafe { fputc(b',' as c_int, stream) } == crate::stdio::EOF {
+                    return -1;
+                }
+            }
+            // SAFETY: member is NUL-terminated; `stream` live.
+            if unsafe { fprintf(stream, c"%s".as_ptr(), mem) } < 0 {
+                return -1;
+            }
+            i += 1;
+        }
+    }
+    // SAFETY: `stream` live.
+    if unsafe { fputc(b'\n' as c_int, stream) } == crate::stdio::EOF {
+        return -1;
+    }
+    0
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 #define _GRP_H
 
 #include <bits/types.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +35,16 @@ int getgrgid_r(
 struct group *getgrent(void);
 void setgrent(void);
 void endgrent(void);
+int getgrent_r(struct group *grp, char *buf, size_t buflen, struct group **result);
+struct group *fgetgrent(FILE *stream);
+int fgetgrent_r(
+    FILE *stream,
+    struct group *grp,
+    char *buf,
+    size_t buflen,
+    struct group **result
+);
+int putgrent(const struct group *p, FILE *stream);
 int getgrouplist(const char *user, gid_t group, gid_t *groups, int *ngroups);
 int initgroups(const char *user, gid_t group);
 

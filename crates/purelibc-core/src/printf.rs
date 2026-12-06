@@ -2,7 +2,7 @@
 
 use core::ffi::c_int;
 
-use crate::errno::EOVERFLOW;
+use crate::errno::{EINVAL, EOVERFLOW};
 use crate::ldbl::LongDouble;
 
 /// Sink receiving formatted byte chunks from [`printf_core`].
@@ -820,11 +820,12 @@ fn format_uint(sink: &mut dyn PrintSink, mut val: u64, mut fmt: UintFmt<'_>) {
     } else {
         b"0123456789abcdef"
     };
-    let mut buf = [0u8; 32];
+    // Largest possible representation is binary 64-bit = 64 digits.
+    let mut buf = [0u8; 64];
     let mut len = 0usize;
     if !(val == 0 && fmt.prec == Some(0)) {
         loop {
-            buf[31 - len] = digits_tbl[(val % fmt.base) as usize];
+            buf[63 - len] = digits_tbl[(val % fmt.base) as usize];
             len += 1;
             val /= fmt.base;
             if val == 0 {
@@ -832,7 +833,7 @@ fn format_uint(sink: &mut dyn PrintSink, mut val: u64, mut fmt: UintFmt<'_>) {
             }
         }
     }
-    let body = &buf[32 - len..];
+    let body = &buf[64 - len..];
     let zeros = if let Some(p) = fmt.prec {
         fmt.flags &= !FLAG_ZERO;
         p.saturating_sub(body.len())
@@ -914,6 +915,13 @@ pub fn printf_core(
                     .saturating_add(usize::from(fmt[i] - b'0'));
                 i += 1;
             }
+            // Skip POSIX positional-argument selector `N$` (we don't reorder args,
+            // but we still need to parse and validate the rest of the specifier,
+            // e.g. to return EINVAL for `%1$w1d`).
+            if i < fmt.len() && fmt[i] == b'$' {
+                width = 0; // discard the positional index stored in width
+                i += 1;
+            }
         }
 
         let mut prec: Option<usize> = None;
@@ -973,6 +981,35 @@ pub fn printf_core(
                     i += 1;
                     LenMod::CapL
                 }
+                // C23 width-exact (`%w8`, `%w16`, `%w32`, `%w64`) and
+                // fast-width (`%wf8`, `%wf16`, `%wf32`, `%wf64`) length modifiers.
+                // On LP64 (aarch64/x86_64 Linux):
+                //   exact widths map straight to the matching standard length modifier;
+                //   fast widths ≥16 are `long` = 64 bits (LP64 glibc definition).
+                b'w' => {
+                    i += 1;
+                    let fast = i < fmt.len() && fmt[i] == b'f';
+                    if fast { i += 1; }
+                    // Collect digits after 'w' (or 'wf').
+                    let mut n_bits = 0u32;
+                    while i < fmt.len() && fmt[i].is_ascii_digit() {
+                        n_bits = n_bits.saturating_mul(10).saturating_add(u32::from(fmt[i] - b'0'));
+                        i += 1;
+                    }
+                    // Map to an existing LenMod (LP64 ABI for 64-bit Linux targets).
+                    // Invalid widths (not 8/16/32/64) must return EINVAL per C23 §7.23.6.1.
+                    match (fast, n_bits) {
+                        (false, 8)  | (true, 8)  => LenMod::Hh,  // int8_t / int_fast8_t
+                        (false, 16)              => LenMod::H,   // int16_t (promoted to int)
+                        (false, 32)              => LenMod::None, // int32_t = int
+                        (false, 64) | (true, 64) => LenMod::Ll,  // int64_t / int_fast64_t
+                        (true, 16) | (true, 32)  => LenMod::Ll,  // int_fast16/32_t = long (64 bit) on LP64
+                        _                        => {
+                            // Invalid %wN or %wfN width — C23 requires EINVAL.
+                            return Err(Some(EINVAL));
+                        }
+                    }
+                }
                 _ => LenMod::None,
             }
         } else {
@@ -1010,12 +1047,14 @@ pub fn printf_core(
                     },
                 );
             }
-            b'u' | b'o' | b'x' | b'X' => {
+            b'u' | b'o' | b'x' | b'X' | b'b' | b'B' => {
                 let val = args.next_u64(len_mod);
                 let (base, upper) = match spec {
                     b'o' => (8u64, false),
                     b'x' => (16, false),
                     b'X' => (16, true),
+                    b'b' => (2, false),
+                    b'B' => (2, true),
                     _ => (10, false),
                 };
                 let prefix: &[u8] = if (flags & FLAG_ALT) != 0 && val != 0 {
@@ -1023,6 +1062,8 @@ pub fn printf_core(
                         b'o' => b"0",
                         b'x' => b"0x",
                         b'X' => b"0X",
+                        b'b' => b"0b",
+                        b'B' => b"0B",
                         _ => b"",
                     }
                 } else {
@@ -1064,6 +1105,13 @@ pub fn printf_core(
                     );
                 }
             }
+            // `%C` is a glibc/POSIX alias for `%lc` (wide character).
+            b'C' => {
+                let wc = args.next_wint();
+                let mut utf8 = [0u8; 4];
+                let n = crate::wchar::wcrtomb_slice(wc, &mut utf8).unwrap_or(0);
+                emit_padded_field_chars(sink, flags & !FLAG_ZERO, width, b"", 0, &utf8[..n], args.wide_target());
+            }
             b'c' => {
                 let wide = args.wide_target();
                 if len_mod == LenMod::L {
@@ -1084,6 +1132,13 @@ pub fn printf_core(
                     let buf = [ch];
                     emit_padded_field_chars(sink, flags & !FLAG_ZERO, width, b"", 0, &buf, wide);
                 }
+            }
+            // `%S` is a glibc/POSIX alias for `%ls` (wide string).
+            b'S' => {
+                let wide = args.wide_target();
+                args.with_next_wstr_utf8(prec, &mut |slice| {
+                    emit_padded_field_chars(sink, flags & !FLAG_ZERO, width, b"", 0, slice, wide);
+                });
             }
             b's' => {
                 let wide = args.wide_target();

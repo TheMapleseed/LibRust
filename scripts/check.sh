@@ -9,7 +9,9 @@ set -eu
 
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-export RUSTFLAGS="-D warnings"
+# Env RUSTFLAGS replaces `.cargo/config.toml` rustflags entirely — keep
+# force-frame-pointers so x86_64 `dlsym(RTLD_NEXT)` caller capture stays valid.
+export RUSTFLAGS="-D warnings -C force-frame-pointers=yes"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
 step() {
@@ -41,13 +43,17 @@ audit_static_elf() {
 }
 
 step "verify pure-Rust repo (no C or Python implementation files)"
-FOREIGN_SRCS="$(find . \( -path './target' -o -path './.git' \) -prune -o \( -name '*.c' -o -name '*.py' \) -print)"
+# Libc product stays pure Rust. The only allowed `.c` tree is the glibc
+# testsuite harness under scripts/glibc-test/ (compiles upstream glibc tests).
+FOREIGN_SRCS="$(find . \
+    \( -path './target' -o -path './.git' -o -path './scripts/glibc-test' \) -prune -o \
+    \( -name '*.c' -o -name '*.py' \) -print)"
 if [ -n "$FOREIGN_SRCS" ]; then
     printf '%s\n' "$FOREIGN_SRCS" >&2
     echo "FAIL: unexpected C or Python source files in repository" >&2
     exit 1
 fi
-echo "ok: zero .c or .py files in repository"
+echo "ok: zero product .c/.py files (glibc-test harness excluded)"
 
 step "rustfmt"
 cargo fmt --all -- --check
@@ -96,7 +102,7 @@ if strings "$ARCHIVE" | grep -E 'GLIBC_[0-9]|libc\.so\.[0-9]|ld-linux|ld-musl|__
 fi
 echo "ok: $ARCHIVE built and free of glibc/musl references"
 
-step "glibc drop-in ABI audit"
+step "Linux libc drop-in ABI audit"
 sh "$ROOT/scripts/glibc-abi-audit.sh" "$ARCHIVE"
 
 C_TMP=""

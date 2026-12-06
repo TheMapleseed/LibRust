@@ -1,11 +1,13 @@
 //! Native Language Support message catalogs (`<nl_types.h>`).
 
 use core::ffi::{CStr, c_char, c_int, c_void};
+use core::ptr;
 
 use purelibc_alloc::{free, malloc};
 
 use crate::errno::{EBADF, EINVAL, ENOENT, ENOMEM, set_errno};
 use crate::fcntl::{O_RDONLY, open};
+use crate::secure::secure_getenv;
 use crate::sys::mman::{MAP_FAILED, MAP_PRIVATE, PROT_READ, mmap, munmap};
 use crate::sys::stat::fstat;
 use crate::types::stat;
@@ -23,6 +25,7 @@ pub use crate::locale::nl_item;
 pub type nl_catd = *mut c_void;
 
 const CAT_MAGIC_BE: u32 = 0xff88_ff89;
+const DEFAULT_NLSPATH: &[u8] = b"/usr/share/nls/%N:/usr/local/share/nls/%N";
 
 #[repr(C)]
 struct Catalog {
@@ -36,13 +39,203 @@ fn read_be_u32(slice: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_be_bytes(bytes))
 }
 
+unsafe fn open_catalog_path(path: *const c_char) -> nl_catd {
+    // SAFETY: `path` is NUL-terminated.
+    let fd = unsafe { open(path, O_RDONLY, 0) };
+    if fd < 0 {
+        return (-1isize) as nl_catd;
+    }
+    let mut st = stat::default();
+    // SAFETY: `fd` is open and `st` is writable.
+    if unsafe { fstat(fd, &mut st) } < 0 || st.st_size < 12 {
+        // SAFETY: `fd` is open.
+        unsafe { close(fd) };
+        set_errno(EINVAL);
+        return (-1isize) as nl_catd;
+    }
+    let sz = st.st_size as usize;
+    // SAFETY: `fd` is open and readable.
+    let map = unsafe { mmap(ptr::null_mut(), sz, PROT_READ, MAP_PRIVATE, fd, 0) };
+    // SAFETY: `fd` is open.
+    unsafe { close(fd) };
+    if map == MAP_FAILED {
+        return (-1isize) as nl_catd;
+    }
+    // SAFETY: `map` is valid for `sz` bytes.
+    let view = unsafe { core::slice::from_raw_parts(map.cast::<u8>(), sz) };
+    let magic = read_be_u32(view, 0).unwrap_or(0);
+    let nsets = read_be_u32(view, 4).unwrap_or(0);
+    if magic != CAT_MAGIC_BE {
+        // SAFETY: `map` was mapped for `sz` bytes.
+        unsafe { munmap(map, sz) };
+        set_errno(EINVAL);
+        return (-1isize) as nl_catd;
+    }
+    let cat = malloc(core::mem::size_of::<Catalog>()).cast::<Catalog>();
+    if cat.is_null() {
+        // SAFETY: `map` was mapped for `sz` bytes.
+        unsafe { munmap(map, sz) };
+        set_errno(ENOMEM);
+        return (-1isize) as nl_catd;
+    }
+    // SAFETY: `cat` is freshly allocated.
+    unsafe {
+        *cat = Catalog {
+            mapped: map.cast(),
+            size: sz,
+            nsets,
+        };
+    }
+    cat.cast()
+}
+
+struct LocaleParts<'a> {
+    full: &'a [u8],
+    lang: &'a [u8],
+    territory: &'a [u8],
+    codeset: &'a [u8],
+}
+
+fn split_locale(raw: &[u8]) -> LocaleParts<'_> {
+    // Forms: lang[_TERRITORY][.codeset][@modifier]
+    let full = raw;
+    let no_mod = raw.split(|&b| b == b'@').next().unwrap_or(raw);
+    let (base, codeset) = match no_mod.iter().position(|&b| b == b'.') {
+        Some(i) => (&no_mod[..i], &no_mod[i + 1..]),
+        None => (no_mod, &b""[..]),
+    };
+    let (lang, territory) = match base.iter().position(|&b| b == b'_') {
+        Some(i) => (&base[..i], &base[i + 1..]),
+        None => (base, &b""[..]),
+    };
+    LocaleParts {
+        full,
+        lang,
+        territory,
+        codeset,
+    }
+}
+
+/// Copies the active locale name into `buf` (NUL-terminated). Returns byte length without NUL.
+unsafe fn copy_locale_for_catopen(flag: c_int, buf: &mut [u8]) -> usize {
+    // POSIX: NL_CAT_LOCALE uses LC_MESSAGES; otherwise LANG. Always via secure_getenv.
+    let primary = if flag == NL_CAT_LOCALE {
+        c"LC_MESSAGES"
+    } else {
+        c"LANG"
+    };
+    // SAFETY: secure_getenv contract.
+    let mut p = unsafe { secure_getenv(primary.as_ptr()) };
+    if p.is_null() {
+        // SAFETY: fallback LANG.
+        p = unsafe { secure_getenv(c"LANG".as_ptr()) };
+    }
+    if p.is_null() {
+        // SAFETY: fallback LC_ALL.
+        p = unsafe { secure_getenv(c"LC_ALL".as_ptr()) };
+    }
+    let bytes: &[u8] = if p.is_null() {
+        b"C"
+    } else {
+        // SAFETY: non-null environ C string.
+        unsafe { CStr::from_ptr(p) }.to_bytes()
+    };
+    let n = bytes.len().min(buf.len().saturating_sub(1));
+    buf[..n].copy_from_slice(&bytes[..n]);
+    buf[n] = 0;
+    n
+}
+
+fn expand_nlspath_template(
+    template: &[u8],
+    name: &[u8],
+    loc: &LocaleParts<'_>,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut oi = 0usize;
+    let mut i = 0usize;
+    while i < template.len() {
+        if template[i] == b'%' && i + 1 < template.len() {
+            let rep: &[u8] = match template[i + 1] {
+                b'N' => name,
+                b'L' => loc.full,
+                b'l' => loc.lang,
+                b't' => loc.territory,
+                b'c' => loc.codeset,
+                other => {
+                    if oi + 2 > out.len() {
+                        return None;
+                    }
+                    out[oi] = b'%';
+                    out[oi + 1] = other;
+                    oi += 2;
+                    i += 2;
+                    continue;
+                }
+            };
+            if oi + rep.len() > out.len() {
+                return None;
+            }
+            out[oi..oi + rep.len()].copy_from_slice(rep);
+            oi += rep.len();
+            i += 2;
+            continue;
+        }
+        if oi >= out.len() {
+            return None;
+        }
+        out[oi] = template[i];
+        oi += 1;
+        i += 1;
+    }
+    if oi >= out.len() {
+        return None;
+    }
+    out[oi] = 0;
+    Some(oi)
+}
+
+unsafe fn catopen_via_nlspath(name: &[u8], flag: c_int) -> nl_catd {
+    // Under AT_SECURE / setuid, ignore attacker-controlled NLSPATH (use system default).
+    // SAFETY: `secure_getenv` returns null or a NUL-terminated environ entry.
+    let env = unsafe { secure_getenv(c"NLSPATH".as_ptr()) };
+    let path_bytes: &[u8] = if env.is_null() {
+        DEFAULT_NLSPATH
+    } else {
+        // SAFETY: non-null return is a NUL-terminated string.
+        unsafe { CStr::from_ptr(env) }.to_bytes()
+    };
+
+    let mut loc_buf = [0u8; 128];
+    // SAFETY: locale copied into stack buffer for the search.
+    let loc_len = unsafe { copy_locale_for_catopen(flag, &mut loc_buf) };
+    let loc = split_locale(&loc_buf[..loc_len]);
+
+    let mut component = [0u8; 512];
+    for part in path_bytes.split(|&b| b == b':') {
+        if part.is_empty() {
+            continue;
+        }
+        let Some(_n) = expand_nlspath_template(part, name, &loc, &mut component) else {
+            continue;
+        };
+        // SAFETY: `component` is NUL-terminated by expand.
+        let cat = unsafe { open_catalog_path(component.as_ptr().cast()) };
+        if cat != (-1isize) as nl_catd {
+            return cat;
+        }
+    }
+    set_errno(ENOENT);
+    (-1isize) as nl_catd
+}
+
 /// Opens a message catalog (`catopen(3)`).
 ///
 /// # Safety
 ///
 /// `name` must be a valid NUL-terminated catalog name or pathname.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn catopen(name: *const c_char, _flag: c_int) -> nl_catd {
+pub unsafe extern "C" fn catopen(name: *const c_char, flag: c_int) -> nl_catd {
     if name.is_null() {
         set_errno(EINVAL);
         return (-1isize) as nl_catd;
@@ -54,59 +247,14 @@ pub unsafe extern "C" fn catopen(name: *const c_char, _flag: c_int) -> nl_catd {
         return (-1isize) as nl_catd;
     }
 
-    // Only attempt direct path open when `name` contains '/' (POSIX rule).
+    // Direct pathname when `name` contains '/' (POSIX rule).
     if bytes.contains(&b'/') {
-        // SAFETY: `name` is NUL-terminated.
-        let fd = unsafe { open(name, O_RDONLY, 0) };
-        if fd < 0 {
-            return (-1isize) as nl_catd;
-        }
-        let mut st = stat::default();
-        // SAFETY: `fd` is open and `st` is writable.
-        if unsafe { fstat(fd, &mut st) } < 0 || st.st_size < 12 {
-            // SAFETY: `fd` is open.
-            unsafe { close(fd) };
-            set_errno(EINVAL);
-            return (-1isize) as nl_catd;
-        }
-        let sz = st.st_size as usize;
-        // SAFETY: `fd` is open and readable.
-        let map = unsafe { mmap(core::ptr::null_mut(), sz, PROT_READ, MAP_PRIVATE, fd, 0) };
-        // SAFETY: `fd` is open.
-        unsafe { close(fd) };
-        if map == MAP_FAILED {
-            return (-1isize) as nl_catd;
-        }
-        // SAFETY: `map` is valid for `sz` bytes.
-        let view = unsafe { core::slice::from_raw_parts(map.cast::<u8>(), sz) };
-        let magic = read_be_u32(view, 0).unwrap_or(0);
-        let nsets = read_be_u32(view, 4).unwrap_or(0);
-        if magic != CAT_MAGIC_BE {
-            // SAFETY: `map` was mapped for `sz` bytes.
-            unsafe { munmap(map, sz) };
-            set_errno(EINVAL);
-            return (-1isize) as nl_catd;
-        }
-        let cat = malloc(core::mem::size_of::<Catalog>()).cast::<Catalog>();
-        if cat.is_null() {
-            // SAFETY: `map` was mapped for `sz` bytes.
-            unsafe { munmap(map, sz) };
-            set_errno(ENOMEM);
-            return (-1isize) as nl_catd;
-        }
-        // SAFETY: `cat` is freshly allocated.
-        unsafe {
-            *cat = Catalog {
-                mapped: map.cast(),
-                size: sz,
-                nsets,
-            };
-        }
-        return cat.cast();
+        // SAFETY: `name` is a NUL-terminated pathname.
+        return unsafe { open_catalog_path(name) };
     }
 
-    set_errno(ENOENT);
-    (-1isize) as nl_catd
+    // SAFETY: `bytes` is the catalog basename from a NUL-terminated C string.
+    unsafe { catopen_via_nlspath(bytes, flag) }
 }
 
 /// Retrieves message `msg_id` from set `set_id` in `catalog` (`catgets(3)`).

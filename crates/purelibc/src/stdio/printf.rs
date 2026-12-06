@@ -675,7 +675,7 @@ pub unsafe extern "C" fn asprintf(strp: *mut *mut c_char, format: *const c_char,
     unsafe { vasprintf(strp, format, ap) }
 }
 
-fn format_has_percent_n(format: *const c_char) -> bool {
+pub(crate) fn format_has_percent_n(format: *const c_char) -> bool {
     // SAFETY: `format` is NUL-terminated for C printf callers.
     let Some(bytes) = (unsafe { crate::ffi::cstr(format) }) else {
         return false;
@@ -817,8 +817,13 @@ pub unsafe extern "C" fn __sprintf_chk(
         crate::errno::set_errno(crate::errno::EINVAL);
         return -1;
     }
-    // SAFETY: bounded via `vsnprintf`.
-    unsafe { vsnprintf(s, slen, format, ap) }
+    // SAFETY: bounded via `vsnprintf`; abort if the untruncated length would not fit
+    // (glibc fortify `__chk_fail` semantics — no silent truncation).
+    let rc = unsafe { vsnprintf(s, slen, format, ap) };
+    if rc < 0 || (rc as size_t) >= slen {
+        crate::stdlib::abort();
+    }
+    rc
 }
 
 /// Fortify-aware `vsprintf` (`__vsprintf_chk`).
@@ -842,8 +847,12 @@ pub unsafe extern "C" fn __vsprintf_chk(
         crate::errno::set_errno(crate::errno::EINVAL);
         return -1;
     }
-    // SAFETY: bounded via `vsnprintf`.
-    unsafe { vsnprintf(s, slen, format, ap) }
+    // SAFETY: bounded via `vsnprintf`; abort on would-overflow (glibc fortify).
+    let rc = unsafe { vsnprintf(s, slen, format, ap) };
+    if rc < 0 || (rc as size_t) >= slen {
+        crate::stdlib::abort();
+    }
+    rc
 }
 
 /// Fortify-aware `snprintf` (`__snprintf_chk`).

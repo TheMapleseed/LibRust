@@ -248,20 +248,42 @@ fn secs_at_rule(year: i32, rule: PosixRule, time_of_day: i32, offset: i32) -> Op
 
 fn year_of_unix(at: i64) -> i32 {
     // Approximate then correct; sufficient for footer rule evaluation.
-    let mut y = 1970 + (at / 31_557_600) as i32;
-    loop {
-        let jan1 = secs_at_rule(y, PosixRule::JulianLeap(0), 0, 0).unwrap_or(0);
-        let next = secs_at_rule(y + 1, PosixRule::JulianLeap(0), 0, 0).unwrap_or(0);
+    // Guard against i32 overflow: `at / 31_557_600` may exceed i32::MAX for
+    // extreme time_t values (beyond year ±2.15e9).  In that case clamp to
+    // i32::MAX / i32::MIN so the caller still gets a terminating answer; the
+    // returned struct tm will be rejected by `gmtime_from_epoch` anyway.
+    let approx = at / 31_557_600;
+    let mut y: i32 = if approx > i32::MAX as i64 {
+        i32::MAX
+    } else if approx < i32::MIN as i64 {
+        i32::MIN
+    } else {
+        1970i32.saturating_add(approx as i32)
+    };
+    // Iterative correction: at most a couple of steps for in-range values.
+    // For clamped/extreme years the loop exits immediately because `at` is
+    // outside the interval [jan1, next).
+    for _ in 0..8 {
+        let jan1 = secs_at_rule(y, PosixRule::JulianLeap(0), 0, 0).unwrap_or(i64::MIN);
+        let next = secs_at_rule(y.saturating_add(1), PosixRule::JulianLeap(0), 0, 0)
+            .unwrap_or(i64::MAX);
         if at < jan1 {
+            if y == i32::MIN {
+                break;
+            }
             y -= 1;
             continue;
         }
         if at >= next {
+            if y == i32::MAX {
+                break;
+            }
             y += 1;
             continue;
         }
         return y;
     }
+    y
 }
 
 fn parse_abbr<'a>(bytes: &'a [u8], i: &mut usize) -> Option<&'a [u8]> {
@@ -676,20 +698,30 @@ pub fn tzif_local_time(data: &[u8], at: i64) -> Option<ZoneLocalTime> {
     let type_index = if at < first_t {
         0u8
     } else {
-        let mut chosen = 0usize;
-        for i in 0..body_timecnt {
+        // Binary search for the last transition whose time is <= `at`.
+        // This reduces O(N) → O(log N) for TZif files with many transitions.
+        let mut lo = 0usize;
+        let mut hi = body_timecnt; // exclusive upper bound
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
             let t = if time_size == 8 {
-                be64(data, times_off + i * 8)?
+                match be64(data, times_off + mid * 8) {
+                    Some(v) => v,
+                    None => break,
+                }
             } else {
-                be32(data, times_off + i * 4)? as i32 as i64
+                match be32(data, times_off + mid * 4) {
+                    Some(v) => v as i32 as i64,
+                    None => break,
+                }
             };
             if t <= at {
-                chosen = i;
+                lo = mid;
             } else {
-                break;
+                hi = mid;
             }
         }
-        *data.get(types_idx_off + chosen)?
+        *data.get(types_idx_off + lo)?
     };
     ttinfo_at(
         data,

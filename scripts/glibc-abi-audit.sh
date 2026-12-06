@@ -1,10 +1,10 @@
 #!/bin/sh
-# Audits libpurelibc_c.a against the drop-in libc symbol contract in
+# Audits libpurelibc_c.a against the Linux libc drop-in symbol contract in
 # abi/drop-in-required.kdl, and verifies key Linux ABI struct layouts.
 #
-# This is a glibc-*compatible drop-in* check for compile/link against purelibc
-# (scripts/purelibc-cc). It is not glibc's internal testsuite and does not
-# require matching glibc-private `_IO_*` / RPC / NSS symbols.
+# This check only proves that listed symbols exist in the archive (plus a few
+# struct sizes). It does not prove behavioral correctness or that the KDL is a
+# complete inventory of every Linux libc API. Excludes `_IO_*` / RPC / NSS.
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -63,7 +63,7 @@ case "$ARCH" in
     aarch64|arm64) EXPECT_STAT=128; EXPECT_TIMESPEC=16; EXPECT_EPOLL=16 ;;
     *)
         echo "ok: skip layout probe on unsupported host arch $ARCH"
-        echo "ok: glibc drop-in ABI audit passed"
+        echo "ok: Linux libc drop-in ABI audit passed"
         exit 0
         ;;
 esac
@@ -90,9 +90,9 @@ echo "layout: $out (expect stat=$EXPECT_STAT timespec=$EXPECT_TIMESPEC epoll_eve
 case "$out" in
     "stat=$EXPECT_STAT timespec=$EXPECT_TIMESPEC epoll_event=$EXPECT_EPOLL") ;;
     *)
-        echo "FAIL: struct layout does not match Linux glibc ABI on $ARCH" >&2
+        echo "FAIL: struct layout does not match Linux libc ABI on $ARCH" >&2
         exit 1
         ;;
 esac
 
-echo "ok: glibc drop-in ABI audit passed"
+echo "ok: Linux libc drop-in ABI audit passed"

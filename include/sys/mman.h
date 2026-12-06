@@ -18,6 +18,8 @@ extern "C" {
 #define MAP_FIXED 0x10
 #define MAP_ANONYMOUS 0x20
 #define MAP_ANON MAP_ANONYMOUS
+/* Legacy no-op flag, kept for source compatibility (glibc __USE_MISC). */
+#define MAP_FILE 0
 #define MAP_FAILED ((void *)(-1L))
 
 #define MREMAP_MAYMOVE 1

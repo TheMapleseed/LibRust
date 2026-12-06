@@ -15,31 +15,32 @@ use crate::sys::auxv::{AT_SECURE, getauxval};
 use crate::unistd::environ;
 use crate::unistd::{getegid, geteuid, getgid, getuid};
 
-/// `0` = unknown, `1` = insecure, `2` = secure. Cached after first probe; the
-/// kernel's `AT_SECURE` bit and the uid/gid mismatch at first use are stable for
-/// the life of the process image.
-static SECURE_CACHE: AtomicU8 = AtomicU8::new(0);
+/// Latched `AT_SECURE` from the auxiliary vector: `0` unknown, `1` clear, `2` set.
+/// Sticky for the process lifetime (kernel bit does not change after exec).
+static AT_SECURE_LATCH: AtomicU8 = AtomicU8::new(0);
 
-fn probe_secure_execution() -> bool {
-    if getauxval(AT_SECURE) != 0 {
-        return true;
-    }
-    getuid() != geteuid() || getgid() != getegid()
-}
-
-/// Returns `true` when the process must ignore attacker-influenced environment /
-/// search paths (`AT_SECURE`, or uid/gid mismatch).
-#[must_use]
-pub(crate) fn is_secure_execution() -> bool {
-    match SECURE_CACHE.load(Ordering::Acquire) {
+fn at_secure_latched() -> bool {
+    match AT_SECURE_LATCH.load(Ordering::Acquire) {
         2 => true,
         1 => false,
         _ => {
-            let secure = probe_secure_execution();
-            SECURE_CACHE.store(if secure { 2 } else { 1 }, Ordering::Release);
-            secure
+            let set = getauxval(AT_SECURE) != 0;
+            AT_SECURE_LATCH.store(if set { 2 } else { 1 }, Ordering::Release);
+            set
         }
     }
+}
+
+/// Returns `true` when the process must ignore attacker-influenced environment /
+/// search paths.
+///
+/// `AT_SECURE` is latched at first probe (sticky). Real/effective uid/gid
+/// mismatch is re-checked live so `issetugid` tracks `seteuid`/`setegid`
+/// transitions (BSD-aligned), while a process that started under `AT_SECURE`
+/// remains secure forever.
+#[must_use]
+pub(crate) fn is_secure_execution() -> bool {
+    at_secure_latched() || getuid() != geteuid() || getgid() != getegid()
 }
 
 /// Names that must be removed from `environ` under secure execution (glibc/musl-aligned).

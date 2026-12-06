@@ -1515,6 +1515,13 @@ pub fn decode_dns_name(pkt: &[u8], offset: usize, out: &mut [u8]) -> Option<(usi
     }
 }
 
+/// Case-insensitive QNAME compare; trailing dots are ignored.
+fn dns_qname_eq(decoded: &[u8], expected: &[u8]) -> bool {
+    let a = decoded.strip_suffix(b".").unwrap_or(decoded);
+    let b = expected.strip_suffix(b".").unwrap_or(expected);
+    a.len() == b.len() && a.eq_ignore_ascii_case(b)
+}
+
 /// Decodes a bounded RFC 1035 DNS response packet for `expected_txid` and `expected_qtype`.
 ///
 /// When `canon_out` is non-empty, the final `CNAME` target in the answer section (if any)
@@ -1530,6 +1537,7 @@ pub fn decode_dns_response(
         pkt,
         expected_txid,
         expected_qtype,
+        None,
         out,
         &mut [],
         &mut canon_len,
@@ -1537,10 +1545,14 @@ pub fn decode_dns_response(
 }
 
 /// Like [`decode_dns_response`], optionally capturing the CNAME chain's final target.
+///
+/// When `expected_qname` is `Some`, the first question's name/type/class must match
+/// (case-insensitive name) or the packet is rejected as a Kaminsky/cache-poison miss.
 pub fn decode_dns_response_ex(
     pkt: &[u8],
     expected_txid: u16,
     expected_qtype: u16,
+    expected_qname: Option<&[u8]>,
     out: &mut [ResolvedAddr],
     canon_out: &mut [u8],
     canon_len: &mut usize,
@@ -1576,8 +1588,33 @@ pub fn decode_dns_response_ex(
     // Bound work from hostile ancount fields.
     let ancount = ancount.min(64);
 
+    if expected_qname.is_some() && qdcount == 0 {
+        return DnsStatus::Fail;
+    }
+
     let mut pos = 12usize;
+    let mut first_q = true;
     for _ in 0..qdcount {
+        if first_q && let Some(expected) = expected_qname {
+            let mut namebuf = [0u8; 256];
+            let Some((nlen, next)) = decode_dns_name(pkt, pos, &mut namebuf) else {
+                return DnsStatus::Fail;
+            };
+            if next + 4 > pkt.len() {
+                return DnsStatus::Fail;
+            }
+            let qtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+            let qclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
+            if !dns_qname_eq(&namebuf[..nlen], expected)
+                || qtype != expected_qtype
+                || qclass != DNS_CLASS_IN
+            {
+                return DnsStatus::Fail;
+            }
+            pos = next + 4;
+            first_q = false;
+            continue;
+        }
         let Some(next) = skip_dns_name(pkt, pos) else {
             return DnsStatus::Fail;
         };
@@ -1585,6 +1622,7 @@ pub fn decode_dns_response_ex(
             return DnsStatus::Fail;
         }
         pos = next + 4;
+        first_q = false;
     }
 
     let mut found = 0usize;
@@ -1761,6 +1799,7 @@ mod tests {
                 &q2[..off + 16],
                 0x2222,
                 DNS_TYPE_A,
+                Some(b"www.example.com"),
                 &mut out2,
                 &mut canon,
                 &mut clen
@@ -1769,6 +1808,19 @@ mod tests {
         );
         assert_eq!(out2[0], ResolvedAddr::V4([1, 2, 3, 4]));
         assert_eq!(&canon[..clen], b"cdn.example.com");
+        // QNAME mismatch must fail closed.
+        assert_eq!(
+            decode_dns_response_ex(
+                &q2[..off + 16],
+                0x2222,
+                DNS_TYPE_A,
+                Some(b"evil.example.com"),
+                &mut out2,
+                &mut canon,
+                &mut clen
+            ),
+            DnsStatus::Fail
+        );
         assert_eq!(
             lookup_hosts_canon(
                 b"10.0.0.1 foo.example bar.example\n",

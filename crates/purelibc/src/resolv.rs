@@ -8,14 +8,13 @@ use purelibc_core::resolv::{
 };
 
 use crate::arpa::inet::htons;
-use crate::errno::{EINVAL, EMSGSIZE, set_errno};
-use crate::fcntl::{O_RDONLY, open};
+use crate::errno::{EADDRINUSE, EINVAL, EMSGSIZE, get_errno, set_errno};
 use crate::netinet::in_::{in_addr, sockaddr_in};
 use crate::poll::{POLLIN, poll, pollfd};
 use crate::sys::random::getrandom;
 use crate::sys::socket::{AF_INET, SOCK_CLOEXEC, SOCK_DGRAM, bind, connect, recv, send, socket};
 use crate::types::{size_t, socklen_t};
-use crate::unistd::{close, read};
+use crate::unistd::close;
 
 /// Maximum packet buffer size.
 pub const PACKETSZ: c_int = 512;
@@ -135,6 +134,9 @@ impl __res_state {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub static mut _res: __res_state = __res_state::empty();
 
+/// Backing storage for `_res.dnsrch` / `defdname` search strings.
+static mut SEARCH_BUFS: [[u8; 256]; MAXDNSRCH] = [[0; 256]; MAXDNSRCH];
+
 /// Returns pointer to current thread's resolver state (`__res_state(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn __res_state() -> *mut __res_state {
@@ -182,17 +184,15 @@ pub extern "C" fn res_init() -> c_int {
         (*st).retry = 2;
         (*st).options = RES_DEFAULT | RES_INIT;
         (*st).nscount = 0;
+        (*st).dnsrch = [null_mut(); MAXDNSRCH + 1];
+        (*st).defdname = [0; 256];
+        (*st).ndots_nsort = 1;
+        // SAFETY: unique writer during `res_init`.
+        core::ptr::write_bytes((&raw mut SEARCH_BUFS).cast::<u8>(), 0, MAXDNSRCH * 256);
     }
-    // SAFETY: static C string.
-    let fd = unsafe { open(c"/etc/resolv.conf".as_ptr(), O_RDONLY, 0) };
-    if fd >= 0 {
-        let mut buf = [0u8; 2048];
-        // SAFETY: `buf` is stack-allocated.
-        let n = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        // SAFETY: `fd` was just opened.
-        unsafe { close(fd) };
-        if n > 0 {
-            let text = &buf[..n as usize];
+    if let Ok(file) = crate::owned::OwnedBytes::read_path(c"/etc/resolv.conf", 4096, 1024 * 1024) {
+        let text = file.as_slice();
+        if !text.is_empty() {
             for line in text.split(|&b| b == b'\n') {
                 let mut s = line;
                 while let Some(rest) = s.strip_prefix(b" ").or_else(|| s.strip_prefix(b"\t")) {
@@ -221,6 +221,71 @@ pub extern "C" fn res_init() -> c_int {
                                     sin_zero: [0; 8],
                                 };
                                 (*st).nscount += 1;
+                            }
+                        }
+                    }
+                } else if let Some(rest) = s
+                    .strip_prefix(b"search")
+                    .or_else(|| s.strip_prefix(b"domain"))
+                    && rest.first().is_some_and(|c| matches!(c, b' ' | b'\t'))
+                {
+                    let mut rest = rest;
+                    while let Some(r) = rest.strip_prefix(b" ").or_else(|| rest.strip_prefix(b"\t"))
+                    {
+                        rest = r;
+                    }
+                    let is_domain = s.starts_with(b"domain");
+                    let mut search_i = 0usize;
+                    // SAFETY: counting existing search entries.
+                    unsafe {
+                        while search_i < MAXDNSRCH && !(*st).dnsrch[search_i].is_null() {
+                            search_i += 1;
+                        }
+                    }
+                    for tok in rest.split(|&b| matches!(b, b' ' | b'\t' | b'\r')) {
+                        if tok.is_empty() || tok.starts_with(b"#") {
+                            break;
+                        }
+                        if search_i >= MAXDNSRCH || tok.len() >= 255 {
+                            continue;
+                        }
+                        // SAFETY: unique write during `res_init`.
+                        unsafe {
+                            let buf = &raw mut SEARCH_BUFS[search_i];
+                            core::ptr::copy_nonoverlapping(
+                                tok.as_ptr(),
+                                (*buf).as_mut_ptr(),
+                                tok.len(),
+                            );
+                            (*buf)[tok.len()] = 0;
+                            (*st).dnsrch[search_i] = (*buf).as_mut_ptr().cast();
+                            if is_domain && search_i == 0 {
+                                let n = tok.len().min(255);
+                                core::ptr::copy_nonoverlapping(
+                                    tok.as_ptr().cast::<c_char>(),
+                                    (*st).defdname.as_mut_ptr(),
+                                    n,
+                                );
+                                (*st).defdname[n] = 0;
+                            }
+                        }
+                        search_i += 1;
+                        if is_domain {
+                            break;
+                        }
+                    }
+                } else if let Some(rest) = s.strip_prefix(b"options")
+                    && rest.first().is_some_and(|c| matches!(c, b' ' | b'\t'))
+                {
+                    for tok in rest.split(|&b| matches!(b, b' ' | b'\t' | b'\r')) {
+                        if let Some(n) = tok.strip_prefix(b"ndots:")
+                            && let Some(v) = core::str::from_utf8(n)
+                                .ok()
+                                .and_then(|s| s.parse::<u8>().ok())
+                        {
+                            // SAFETY: `_res` write during init.
+                            unsafe {
+                                (*st).ndots_nsort = ((*st).ndots_nsort & 0xf0) | (v.min(15));
                             }
                         }
                     }
@@ -320,34 +385,120 @@ pub unsafe extern "C" fn dn_comp(
     dn_comp_simple(src, out).map_or(-1, |n| n as c_int)
 }
 
-fn random_txid() -> u16 {
+fn random_txid() -> Option<u16> {
     let mut b = [0u8; 2];
     // SAFETY: stack buffer for `getrandom`.
     let n = unsafe { getrandom(b.as_mut_ptr().cast(), b.len() as size_t, 0) };
-    if n as usize >= 2 {
-        u16::from_ne_bytes(b)
+    // Signed: `-1` from `getrandom` must fail closed (not cast to `usize::MAX`).
+    if n >= 2 {
+        Some(u16::from_ne_bytes(b))
     } else {
-        // Extremely degraded fallback: still advance `_res.id` so consecutive
-        // queries differ when entropy is unavailable.
-        // SAFETY: single-threaded-ish best-effort update of global resolver state.
-        unsafe {
-            _res.id = _res.id.wrapping_add(0x9E37);
-            _res.id
-        }
+        // Fail closed: predictable TXIDs enable Kaminsky spoofing.
+        None
     }
 }
 
-fn ephemeral_sport() -> u16 {
+/// True when the answer echoes the query's question section (QNAME/type/class).
+fn dns_question_matches(
+    query: *const c_uchar,
+    qlen: usize,
+    answer: *const c_uchar,
+    alen: usize,
+) -> bool {
+    if qlen < 12 || alen < 12 {
+        return false;
+    }
+    // SAFETY: caller bounds `qlen` to a readable query buffer.
+    let q = unsafe { core::slice::from_raw_parts(query, qlen) };
+    // SAFETY: caller bounds `alen` to a readable answer buffer.
+    let a = unsafe { core::slice::from_raw_parts(answer, alen) };
+    let qqd = u16::from_be_bytes([q[4], q[5]]) as usize;
+    let aqd = u16::from_be_bytes([a[4], a[5]]) as usize;
+    if qqd == 0 || qqd != aqd {
+        return false;
+    }
+    let mut qpos = 12usize;
+    let mut apos = 12usize;
+    for _ in 0..qqd {
+        let mut qname = [0u8; 256];
+        let mut aname = [0u8; 256];
+        let Some((qcons, qnlen)) = core_dn_expand(q, qpos, &mut qname) else {
+            return false;
+        };
+        let Some((acons, anlen)) = core_dn_expand(a, apos, &mut aname) else {
+            return false;
+        };
+        if qnlen != anlen || !qname[..qnlen].eq_ignore_ascii_case(&aname[..anlen]) {
+            return false;
+        }
+        let qnext = qpos + qcons;
+        let anext = apos + acons;
+        if qnext + 4 > q.len() || anext + 4 > a.len() {
+            return false;
+        }
+        if q[qnext..qnext + 4] != a[anext..anext + 4] {
+            return false;
+        }
+        qpos = qnext + 4;
+        apos = anext + 4;
+    }
+    true
+}
+
+fn ephemeral_sport() -> Option<u16> {
     let mut b = [0u8; 2];
     // SAFETY: stack buffer for `getrandom`.
     let n = unsafe { getrandom(b.as_mut_ptr().cast(), b.len() as size_t, 0) };
-    let v = if n as usize >= 2 {
-        u16::from_ne_bytes(b)
-    } else {
-        0
-    };
+    // Signed: `-1` must fail closed.
+    if n < 2 {
+        return None;
+    }
+    let v = u16::from_ne_bytes(b);
     // Ephemeral range 49152–65535 (Kaminsky: port + txid entropy).
-    49152 + (v % (65535 - 49152 + 1))
+    Some(49152 + (v % (65535 - 49152 + 1)))
+}
+
+/// Bind an ephemeral IPv4 source port with collision retries; fall back to port 0.
+fn bind_ephemeral_v4(fd: c_int) -> bool {
+    for _ in 0..16 {
+        let Some(sport) = ephemeral_sport() else {
+            return false;
+        };
+        let bind_sa = sockaddr_in {
+            sin_family: AF_INET as _,
+            sin_port: htons(sport),
+            sin_addr: in_addr { s_addr: 0 },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: `bind_sa` is a valid IPv4 sockaddr for this datagram socket.
+        let rc = unsafe {
+            bind(
+                fd,
+                (&raw const bind_sa).cast(),
+                core::mem::size_of::<sockaddr_in>() as socklen_t,
+            )
+        };
+        if rc == 0 {
+            return true;
+        }
+        if get_errno() != EADDRINUSE {
+            break;
+        }
+    }
+    let bind_sa = sockaddr_in {
+        sin_family: AF_INET as _,
+        sin_port: 0,
+        sin_addr: in_addr { s_addr: 0 },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: kernel-chosen ephemeral port fallback.
+    unsafe {
+        bind(
+            fd,
+            (&raw const bind_sa).cast(),
+            core::mem::size_of::<sockaddr_in>() as socklen_t,
+        ) == 0
+    }
 }
 
 /// Constructs a DNS query message in `buf` (`res_mkquery(3)`).
@@ -378,7 +529,10 @@ pub unsafe extern "C" fn res_mkquery(
         }
         (_res.options & 0x40) != 0
     };
-    let id = random_txid();
+    let Some(id) = random_txid() else {
+        set_errno(crate::errno::EAGAIN);
+        return -1;
+    };
     // SAFETY: publish last id for ABI observers of `_res.id`.
     unsafe {
         _res.id = id;
@@ -443,26 +597,20 @@ pub unsafe extern "C" fn res_send(
         let ptr = (&raw const _res.nsaddr_list).cast::<sockaddr_in>();
         core::ptr::copy_nonoverlapping(ptr, ns_copy.as_mut_ptr(), ns_len);
     }
+    // SAFETY: `msglen >= 12` checked above.
+    let expected_id = u16::from_be_bytes(unsafe { [*msg, *msg.add(1)] });
     for &ns in &ns_copy[..ns_len] {
         let fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
         if fd < 0 {
             continue;
         }
         // Explicit ephemeral source port (Kaminsky: port + txid entropy).
-        let bind_sa = sockaddr_in {
-            sin_family: AF_INET as _,
-            sin_port: htons(ephemeral_sport()),
-            sin_addr: in_addr { s_addr: 0 },
-            sin_zero: [0; 8],
-        };
-        // SAFETY: `bind_sa` is a valid IPv4 sockaddr for this datagram socket.
-        let _ = unsafe {
-            bind(
-                fd,
-                (&raw const bind_sa).cast(),
-                core::mem::size_of::<sockaddr_in>() as socklen_t,
-            )
-        };
+        if !bind_ephemeral_v4(fd) {
+            // SAFETY: `fd` was just opened.
+            unsafe { close(fd) };
+            set_errno(crate::errno::EAGAIN);
+            return -1;
+        }
         // SAFETY: `ns` is stack-allocated `sockaddr_in`.
         let conn = unsafe {
             connect(
@@ -483,25 +631,52 @@ pub unsafe extern "C" fn res_send(
             unsafe { close(fd) };
             continue;
         }
-        let mut pfd = pollfd {
-            fd,
-            events: POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is stack-allocated.
-        let pr = unsafe { poll(&mut pfd, 1, retrans) };
-        if pr > 0 && (pfd.revents & POLLIN) != 0 {
+        // Poll within the retransmit window; discard spoofed / mismatched TXIDs.
+        // `discard_budget` bounds short-packet floods that would otherwise spin
+        // forever because `poll` returns immediately when tiny datagrams queue.
+        let mut remaining = retrans;
+        let mut discard_budget = (retrans as u32).saturating_mul(8).max(32);
+        while remaining > 0 && discard_budget > 0 {
+            let mut pfd = pollfd {
+                fd,
+                events: POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is stack-allocated.
+            let pr = unsafe { poll(&mut pfd, 1, remaining) };
+            if pr <= 0 || (pfd.revents & POLLIN) == 0 {
+                break;
+            }
             // SAFETY: `answer` is writable for `anslen` bytes.
             let r = unsafe { recv(fd, answer.cast(), anslen as usize, 0) };
-            // SAFETY: `fd` was opened above.
-            unsafe { close(fd) };
-            if r >= 0 {
+            if r < 12 {
+                // Truncated or error: consume budget so floods cannot hang.
+                if r < 0 {
+                    break;
+                }
+                discard_budget -= 1;
+                remaining = remaining.saturating_sub(1);
+                continue;
+            }
+            // SAFETY: `r >= 12` bytes were written into `answer`.
+            let got_id = u16::from_be_bytes(unsafe { [*answer, *answer.add(1)] });
+            // SAFETY: header bytes 2..4 are within the received datagram.
+            let flags = u16::from_be_bytes(unsafe { [*answer.add(2), *answer.add(3)] });
+            // Require matching TXID, QR=1, and echoed question (QNAME/type/class).
+            if got_id == expected_id
+                && (flags & 0x8000) != 0
+                && dns_question_matches(msg, msglen as usize, answer.cast_const(), r as usize)
+            {
+                // SAFETY: `fd` was opened above.
+                unsafe { close(fd) };
                 return r as c_int;
             }
-        } else {
-            // SAFETY: `fd` was opened above.
-            unsafe { close(fd) };
+            // Mismatched spoof: continue polling for the real answer.
+            discard_budget -= 1;
+            remaining = remaining.saturating_sub(1);
         }
+        // SAFETY: `fd` was opened above.
+        unsafe { close(fd) };
     }
     set_errno(crate::errno::EAGAIN);
     -1
@@ -555,8 +730,53 @@ pub unsafe extern "C" fn res_search(
     answer: *mut c_uchar,
     anslen: c_int,
 ) -> c_int {
-    // SAFETY: forwarded to `res_query`.
-    unsafe { res_query(dname, class_val, type_val, answer, anslen) }
+    if dname.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: ensure `_res` is initialized (search list / ndots).
+    unsafe {
+        if (_res.options & RES_INIT) == 0 {
+            res_init();
+        }
+    }
+    // SAFETY: `dname` is NUL-terminated.
+    let name = unsafe { CStr::from_ptr(dname) }.to_bytes();
+    let dots = name.iter().filter(|&&b| b == b'.').count();
+    // SAFETY: reading `_res` after `res_init` (single-threaded resolver use).
+    let ndots = unsafe { (_res.ndots_nsort & 0x0f) as usize };
+    let trailing_dot = name.last() == Some(&b'.');
+    let try_as_is = trailing_dot || dots >= ndots;
+    if try_as_is {
+        // SAFETY: same contract as `res_query`.
+        let rc = unsafe { res_query(dname, class_val, type_val, answer, anslen) };
+        if rc >= 0 {
+            return rc;
+        }
+        if trailing_dot {
+            return rc;
+        }
+    }
+    // Search list: append each `dnsrch` domain.
+    let mut last_err = -1;
+    // SAFETY: `_res.dnsrch` entries are null or NUL-terminated from `res_init`.
+    let search = unsafe { _res.dnsrch };
+    for &dom in search.iter() {
+        if dom.is_null() {
+            break;
+        }
+        // SAFETY: domain entry is NUL-terminated when set by `res_init`.
+        let rc = unsafe { res_querydomain(dname, dom, class_val, type_val, answer, anslen) };
+        if rc >= 0 {
+            return rc;
+        }
+        last_err = rc;
+    }
+    if !try_as_is {
+        // SAFETY: final absolute attempt.
+        return unsafe { res_query(dname, class_val, type_val, answer, anslen) };
+    }
+    last_err
 }
 
 /// Queries DNS for `name` concatenated with optional `domain` (`res_querydomain(3)`).

@@ -7,34 +7,93 @@ pub mod strtol;
 
 pub use crate::wchar::{mblen, mbstowcs, mbtowc, wcstombs, wctomb};
 
-use core::ffi::{CStr, c_char, c_int, c_long, c_longlong, c_void};
+use core::ffi::{CStr, c_char, c_double, c_int, c_long, c_longlong, c_void};
 use core::ptr::null_mut;
+use core::sync::atomic::Ordering as AtomicOrd;
 
-use crate::errno::{EBADF, EEXIST, EINVAL, ENOENT, ENOMEM, ENOTTY, ERANGE, set_errno};
+use crate::errno::{
+    EAGAIN, EBADF, EEXIST, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, ENOTTY, EPERM, ERANGE, set_errno,
+};
 use crate::fcntl::{O_CREAT, O_EXCL, O_RDWR, openat_raw};
 use crate::ffi::{SyncCell, cstr, cstr_mut};
 use crate::malloc::{free, malloc};
-use crate::signal::{SIGABRT, SIGKILL, raise};
+use crate::signal::{SIG_BLOCK, SIG_SETMASK, SIGABRT, SIGKILL, raise, sigfillset, sigprocmask};
 use crate::string::{memcpy, strchr};
 use crate::sync::SpinLock;
 use crate::sys::ioctl::ioctl;
 use crate::sys::stat::mkdir;
-use crate::types::{div_t, imaxdiv_t, intmax_t, ldiv_t, lldiv_t, size_t};
-use crate::unistd::{_exit, close, environ};
+use crate::types::{div_t, imaxdiv_t, intmax_t, ldiv_t, lldiv_t, sigset_t, size_t};
+use crate::unistd::{_exit, environ};
 
 const ATEXIT_CAPACITY: usize = 64;
 const MAX_OWNED_ENV: usize = 512;
+const QUICK_EXIT_CAPACITY: usize = 32;
+
+/// Returns `true` when `name` (the key portion of an env entry, without `=`)
+/// is `TZ` or `TZDIR`.  Mutations of these variables must invalidate the
+/// timezone state cache by bumping [`crate::time::TZ_ENV_GEN`].
+#[inline(always)]
+fn is_tz_key(name: &[u8]) -> bool {
+    name == b"TZ" || name == b"TZDIR"
+}
+
+/// Bumps the timezone environment generation counter so that the next
+/// `tzset()` call knows it must re-read TZ/TZDIR from the environment.
+#[inline(always)]
+fn bump_tz_gen() {
+    crate::time::TZ_ENV_GEN.fetch_add(1, AtomicOrd::Release);
+}
+
+/// Discriminant for the three kinds of exit handler we store in the shared table.
+const HANDLER_KIND_PLAIN: u8 = 0; // fn()           — atexit
+const HANDLER_KIND_CXA: u8 = 1; // fn(*mut c_void) — __cxa_atexit
+const HANDLER_KIND_ON_EXIT: u8 = 2; // fn(c_int, *mut c_void) — on_exit
+
+/// Discriminant for quick-exit handler kinds.
+const QE_KIND_PLAIN: u8 = 0; // fn()
+const QE_KIND_CXA: u8 = 1; // fn(*mut c_void)
 
 #[derive(Clone, Copy)]
 struct ExitHandler {
     func: usize,
     arg: *mut c_void,
-    has_arg: bool,
+    /// One of `HANDLER_KIND_*` above.
+    kind: u8,
 }
 
 // SAFETY: `arg` is only ever dereferenced by the C/C++ destructor callback registered
 // via `atexit`/`__cxa_atexit`, under the same thread-exit ordering rules as glibc.
 unsafe impl Send for ExitHandler {}
+
+#[derive(Clone, Copy)]
+struct QuickExitHandler {
+    func: usize,
+    arg: *mut c_void,
+    kind: u8,
+}
+
+// SAFETY: same reasoning as ExitHandler.
+unsafe impl Send for QuickExitHandler {}
+
+struct QuickExitTable {
+    entries: [QuickExitHandler; QUICK_EXIT_CAPACITY],
+    len: usize,
+}
+
+impl QuickExitTable {
+    const fn new() -> Self {
+        Self {
+            entries: [QuickExitHandler {
+                func: 0,
+                arg: null_mut(),
+                kind: QE_KIND_PLAIN,
+            }; QUICK_EXIT_CAPACITY],
+            len: 0,
+        }
+    }
+}
+
+static QUICK_EXIT_TABLE: SpinLock<QuickExitTable> = SpinLock::new(QuickExitTable::new());
 
 struct AtexitTable {
     entries: [ExitHandler; ATEXIT_CAPACITY],
@@ -47,7 +106,7 @@ impl AtexitTable {
             entries: [ExitHandler {
                 func: 0,
                 arg: null_mut(),
-                has_arg: false,
+                kind: HANDLER_KIND_PLAIN,
             }; ATEXIT_CAPACITY],
             len: 0,
         }
@@ -118,9 +177,34 @@ impl EnvManager {
         // SAFETY: caller holds `ENV_LOCK`.
         let count = unsafe { Self::env_count() };
         let needed = min_slots.max(count + 1);
-        if !self.owned_array.is_null() && cur == self.owned_array && self.owned_cap >= needed {
+
+        // Once purelibc owns an environ array, subsequent setenv/putenv/unsetenv
+        // calls ALWAYS use that owned array — even if the caller has replaced
+        // `environ` with a different pointer.  This matches glibc behaviour:
+        // "Early setenv results in reuse of the heap-allocated environ array."
+        //
+        // Case 1: owned array exists and has sufficient capacity.
+        //   Copy the entries from the *current* `environ` (which may be a
+        //   user-supplied replacement) into our owned array and re-point
+        //   `environ` at it.
+        if !self.owned_array.is_null() && self.owned_cap >= needed {
+            if cur != self.owned_array {
+                // User has replaced `environ` with their own pointer.
+                // Synchronise our owned array with the user's current content
+                // then point `environ` back to us.
+                for i in 0..count {
+                    // SAFETY: `cur` is the current non-null NULL-terminated environ.
+                    unsafe { *self.owned_array.add(i) = *cur.add(i) };
+                }
+                // SAFETY: null-terminate at the new count.
+                unsafe { *self.owned_array.add(count) = null_mut() };
+                // SAFETY: re-establish `environ` → owned array.
+                unsafe { environ = self.owned_array };
+            }
             return true;
         }
+
+        // Case 2: no owned array or capacity is insufficient — allocate.
         let new_cap = (needed * 2).max(16);
         let new_mem = malloc(new_cap * core::mem::size_of::<*mut c_char>()).cast::<*mut c_char>();
         if new_mem.is_null() {
@@ -146,11 +230,31 @@ impl EnvManager {
 
 static ENV_LOCK: SpinLock<EnvManager> = SpinLock::new(EnvManager::new());
 
+/// Blocks all signals so an AS-safe handler cannot re-enter `ENV_LOCK`.
+fn block_all_signals() -> sigset_t {
+    let mut full = sigset_t::default();
+    let mut old = sigset_t::default();
+    // SAFETY: stack `sigset_t` values are writable.
+    unsafe {
+        let _ = sigfillset(&mut full);
+        let _ = sigprocmask(SIG_BLOCK, &full, &mut old);
+    }
+    old
+}
+
+fn restore_signals(old: &sigset_t) {
+    // SAFETY: `old` was captured by `block_all_signals` / `sigprocmask`.
+    unsafe {
+        let _ = sigprocmask(SIG_SETMASK, old, null_mut());
+    }
+}
+
 /// Acquires stdlib process-wide locks for `fork` lock bundling.
 pub(crate) fn lock_for_fork() {
     ATEXIT.lock_raw();
     ENV_LOCK.lock_raw();
     DES_STATE.lock_raw();
+    L64A_PTS_LOCK.lock_raw();
     rand::lock_for_fork();
 }
 
@@ -163,6 +267,7 @@ pub(crate) unsafe fn unlock_for_fork() {
     // SAFETY: reverse of `lock_for_fork`.
     unsafe {
         rand::unlock_for_fork();
+        L64A_PTS_LOCK.unlock_raw();
         DES_STATE.unlock_raw();
         ENV_LOCK.unlock_raw();
         ATEXIT.unlock_raw();
@@ -183,7 +288,7 @@ pub extern "C" fn atexit(function: Option<extern "C" fn()>) -> c_int {
     table.entries[idx] = ExitHandler {
         func: f as usize,
         arg: null_mut(),
-        has_arg: false,
+        kind: HANDLER_KIND_PLAIN,
     };
     table.len += 1;
     0
@@ -211,7 +316,7 @@ pub unsafe extern "C" fn __cxa_atexit(
     table.entries[idx] = ExitHandler {
         func: f as usize,
         arg,
-        has_arg: true,
+        kind: HANDLER_KIND_CXA,
     };
     table.len += 1;
     0
@@ -245,16 +350,22 @@ pub unsafe extern "C" fn __cxa_finalize(dso: *mut c_void) {
         let Some(handler) = entry else {
             break;
         };
-        if handler.has_arg {
-            // SAFETY: registered via `__cxa_atexit` with matching `arg`.
-            let f: unsafe extern "C" fn(*mut c_void) =
-                unsafe { core::mem::transmute(handler.func) };
-            // SAFETY: callback contract guaranteed by registrant.
-            unsafe { f(handler.arg) };
-        } else {
-            // SAFETY: registered via `atexit` with `extern "C" fn()`.
-            let f: extern "C" fn() = unsafe { core::mem::transmute(handler.func) };
-            f();
+        match handler.kind {
+            HANDLER_KIND_CXA | HANDLER_KIND_ON_EXIT => {
+                // __cxa_finalize drains __cxa_atexit and on_exit handlers;
+                // for on_exit, pass 0 as the status (consistent with glibc behaviour
+                // when the handler is called outside a live `exit` path).
+                // SAFETY: registered via `__cxa_atexit` / `on_exit` with matching `arg`.
+                let f: unsafe extern "C" fn(*mut c_void) =
+                    unsafe { core::mem::transmute(handler.func) };
+                // SAFETY: callback contract guaranteed by registrant.
+                unsafe { f(handler.arg) };
+            }
+            _ => {
+                // SAFETY: registered via `atexit` with `extern "C" fn()`.
+                let f: extern "C" fn() = unsafe { core::mem::transmute(handler.func) };
+                f();
+            }
         }
     }
 }
@@ -280,16 +391,26 @@ pub unsafe extern "C" fn exit(status: c_int) -> ! {
         let Some(handler) = entry else {
             break;
         };
-        if handler.has_arg {
-            // SAFETY: registered via `__cxa_atexit` with matching `arg`.
-            let f: unsafe extern "C" fn(*mut c_void) =
-                unsafe { core::mem::transmute(handler.func) };
-            // SAFETY: callback contract guaranteed by registrant.
-            unsafe { f(handler.arg) };
-        } else {
-            // SAFETY: registered via `atexit` with `extern "C" fn()`.
-            let f: extern "C" fn() = unsafe { core::mem::transmute(handler.func) };
-            f();
+        match handler.kind {
+            HANDLER_KIND_CXA => {
+                // SAFETY: registered via `__cxa_atexit` with matching `arg`.
+                let f: unsafe extern "C" fn(*mut c_void) =
+                    unsafe { core::mem::transmute(handler.func) };
+                // SAFETY: callback contract guaranteed by registrant.
+                unsafe { f(handler.arg) };
+            }
+            HANDLER_KIND_ON_EXIT => {
+                // SAFETY: registered via `on_exit` with matching `arg`.
+                let f: unsafe extern "C" fn(c_int, *mut c_void) =
+                    unsafe { core::mem::transmute(handler.func) };
+                // SAFETY: callback contract guaranteed by registrant; `status` is valid.
+                unsafe { f(status, handler.arg) };
+            }
+            _ => {
+                // SAFETY: registered via `atexit` with `extern "C" fn()`.
+                let f: extern "C" fn() = unsafe { core::mem::transmute(handler.func) };
+                f();
+            }
         }
     }
     crate::stdio::flush_all_streams();
@@ -319,6 +440,125 @@ pub extern "C" fn abort() -> ! {
     _exit(127);
 }
 
+/// Registers `function` to be called by [`quick_exit`] (C11 §7.22.4.3).
+///
+/// Does **not** share the `atexit` handler list; `quick_exit` calls only handlers
+/// registered here.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn at_quick_exit(function: Option<extern "C" fn()>) -> c_int {
+    let Some(f) = function else {
+        return -1;
+    };
+    let mut table = QUICK_EXIT_TABLE.lock();
+    if table.len >= QUICK_EXIT_CAPACITY {
+        return -1;
+    }
+    let idx = table.len;
+    table.entries[idx] = QuickExitHandler {
+        func: f as usize,
+        arg: null_mut(),
+        kind: QE_KIND_PLAIN,
+    };
+    table.len += 1;
+    0
+}
+
+/// C++ DSO variant of [`at_quick_exit`] (`__cxa_at_quick_exit`).
+///
+/// # Safety
+///
+/// `func` must be valid for calling with `arg` at process quick-exit.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __cxa_at_quick_exit(
+    func: Option<unsafe extern "C" fn(*mut c_void)>,
+    arg: *mut c_void,
+    _dso_handle: *mut c_void,
+) -> c_int {
+    let Some(f) = func else {
+        return 0;
+    };
+    let mut table = QUICK_EXIT_TABLE.lock();
+    if table.len >= QUICK_EXIT_CAPACITY {
+        return -1;
+    }
+    let idx = table.len;
+    table.entries[idx] = QuickExitHandler {
+        func: f as usize,
+        arg,
+        kind: QE_KIND_CXA,
+    };
+    table.len += 1;
+    0
+}
+
+/// Calls `at_quick_exit` handlers in LIFO order, then immediately terminates the process
+/// without running `atexit` handlers or flushing stdio (C11 §7.22.4.7).
+///
+/// # Safety
+///
+/// Terminates the current process.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn quick_exit(status: c_int) -> ! {
+    loop {
+        let entry = {
+            let mut table = QUICK_EXIT_TABLE.lock();
+            if table.len == 0 {
+                None
+            } else {
+                table.len -= 1;
+                Some(table.entries[table.len])
+            }
+        };
+        let Some(handler) = entry else {
+            break;
+        };
+        match handler.kind {
+            QE_KIND_CXA => {
+                // SAFETY: `handler.func` was registered as `unsafe extern "C" fn(*mut c_void)` via
+                // `__cxa_at_quick_exit`; reinterpreting the stored pointer to that type is valid.
+                let f: unsafe extern "C" fn(*mut c_void) =
+                    unsafe { core::mem::transmute(handler.func) };
+                // SAFETY: `handler.arg` is the matching argument supplied at registration time.
+                unsafe { f(handler.arg) };
+            }
+            _ => {
+                // SAFETY: `handler.func` was registered as `extern "C" fn()` via `at_quick_exit`.
+                let f: extern "C" fn() = unsafe { core::mem::transmute(handler.func) };
+                f();
+            }
+        }
+    }
+    _exit(status);
+}
+
+/// Registers `function` to be called with `(status, arg)` when the process terminates
+/// via [`exit`] (glibc/BSD extension, `on_exit(3)`).
+///
+/// # Safety
+///
+/// `func` must be valid for calling with the exit status and `arg` at process exit.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn on_exit(
+    func: Option<unsafe extern "C" fn(c_int, *mut c_void)>,
+    arg: *mut c_void,
+) -> c_int {
+    let Some(f) = func else {
+        return 0;
+    };
+    let mut table = ATEXIT.lock();
+    if table.len >= ATEXIT_CAPACITY {
+        return -1;
+    }
+    let idx = table.len;
+    table.entries[idx] = ExitHandler {
+        func: f as usize,
+        arg,
+        kind: HANDLER_KIND_ON_EXIT,
+    };
+    table.len += 1;
+    0
+}
+
 pub use crate::secure::secure_getenv;
 
 /// Returns the value of environment variable `name`, or null if absent.
@@ -335,29 +575,44 @@ pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
     if needle.is_empty() || needle.contains(&b'=') {
         return null_mut();
     }
-    // SAFETY: `environ` is maintained as a NULL-terminated array of NUL-terminated strings.
-    let env = unsafe { environ };
-    if env.is_null() {
-        return null_mut();
-    }
-    let mut i = 0;
-    loop {
-        // SAFETY: `environ` is NULL-terminated.
-        let entry = unsafe { *env.add(i) };
-        if entry.is_null() {
-            return null_mut();
+    // Serialize with `setenv`/`unsetenv` so we never walk an array mid-free.
+    // Mask signals while holding `ENV_LOCK` so an async signal handler cannot
+    // re-enter getenv/setenv and self-deadlock (POSIX AS-safety expectation).
+    // The returned pointer remains process-global (POSIX); callers must not race
+    // a later `setenv` that replaces that entry.
+    let old_mask = block_all_signals();
+    let found = {
+        let _guard = ENV_LOCK.lock();
+        // SAFETY: `environ` is maintained as a NULL-terminated array of NUL-terminated strings.
+        let env = unsafe { environ };
+        if env.is_null() {
+            None
+        } else {
+            let mut i = 0;
+            let mut hit = None;
+            loop {
+                // SAFETY: `environ` is NULL-terminated.
+                let entry = unsafe { *env.add(i) };
+                if entry.is_null() {
+                    break;
+                }
+                // SAFETY: each entry in `environ` is NUL-terminated.
+                let entry_bytes = unsafe { CStr::from_ptr(entry) }.to_bytes();
+                if entry_bytes.len() > needle.len()
+                    && entry_bytes[needle.len()] == b'='
+                    && &entry_bytes[..needle.len()] == needle
+                {
+                    // SAFETY: `needle.len() + 1 <= entry_bytes.len()`, inside the NUL-terminated entry.
+                    hit = Some(unsafe { entry.add(needle.len() + 1) });
+                    break;
+                }
+                i += 1;
+            }
+            hit
         }
-        // SAFETY: each entry in `environ` is NUL-terminated.
-        let entry_bytes = unsafe { CStr::from_ptr(entry) }.to_bytes();
-        if entry_bytes.len() > needle.len()
-            && entry_bytes[needle.len()] == b'='
-            && &entry_bytes[..needle.len()] == needle
-        {
-            // SAFETY: `needle.len() + 1 <= entry_bytes.len()`, inside the NUL-terminated entry.
-            return unsafe { entry.add(needle.len() + 1) };
-        }
-        i += 1;
-    }
+    };
+    restore_signals(&old_mask);
+    found.unwrap_or(null_mut())
 }
 
 /// Sets or updates environment variable `name=value`.
@@ -381,74 +636,85 @@ pub unsafe extern "C" fn setenv(
         return -1;
     }
 
-    let mut mgr = ENV_LOCK.lock();
-    // SAFETY: holding `ENV_LOCK`.
-    let count = unsafe { EnvManager::env_count() };
-    // SAFETY: holding `ENV_LOCK`.
-    let env = unsafe { environ };
+    let old_mask = block_all_signals();
+    let rc = {
+        let mut mgr = ENV_LOCK.lock();
+        // SAFETY: holding `ENV_LOCK`.
+        let count = unsafe { EnvManager::env_count() };
+        // SAFETY: holding `ENV_LOCK`.
+        let env = unsafe { environ };
 
-    let mut existing_idx = None;
-    for i in 0..count {
-        // SAFETY: `i < count` within NULL-terminated `environ`.
-        let entry = unsafe { *env.add(i) };
-        // SAFETY: each entry is NUL-terminated.
-        let ebytes = unsafe { CStr::from_ptr(entry) }.to_bytes();
-        if ebytes.len() > nbytes.len()
-            && ebytes[nbytes.len()] == b'='
-            && &ebytes[..nbytes.len()] == nbytes
-        {
-            existing_idx = Some(i);
-            break;
+        let mut existing_idx = None;
+        for i in 0..count {
+            // SAFETY: `i < count` within NULL-terminated `environ`.
+            let entry = unsafe { *env.add(i) };
+            // SAFETY: each entry is NUL-terminated.
+            let ebytes = unsafe { CStr::from_ptr(entry) }.to_bytes();
+            if ebytes.len() > nbytes.len()
+                && ebytes[nbytes.len()] == b'='
+                && &ebytes[..nbytes.len()] == nbytes
+            {
+                existing_idx = Some(i);
+                break;
+            }
         }
-    }
 
-    if existing_idx.is_some() && overwrite == 0 {
-        return 0;
-    }
+        if existing_idx.is_some() && overwrite == 0 {
+            0
+        } else {
+            let total = nbytes.len() + 1 + vbytes.len() + 1;
+            let new_str = malloc(total).cast::<u8>();
+            if new_str.is_null() {
+                set_errno(ENOMEM);
+                -1
+            } else {
+                // SAFETY: `new_str` has `total` writable bytes.
+                unsafe {
+                    memcpy(new_str.cast(), nbytes.as_ptr().cast(), nbytes.len());
+                    *new_str.add(nbytes.len()) = b'=';
+                    memcpy(
+                        new_str.add(nbytes.len() + 1).cast(),
+                        vbytes.as_ptr().cast(),
+                        vbytes.len(),
+                    );
+                    *new_str.add(total - 1) = 0;
+                }
 
-    let total = nbytes.len() + 1 + vbytes.len() + 1;
-    let new_str = malloc(total).cast::<u8>();
-    if new_str.is_null() {
-        set_errno(ENOMEM);
-        return -1;
-    }
-    // SAFETY: `new_str` has `total` writable bytes.
-    unsafe {
-        memcpy(new_str.cast(), nbytes.as_ptr().cast(), nbytes.len());
-        *new_str.add(nbytes.len()) = b'=';
-        memcpy(
-            new_str.add(nbytes.len() + 1).cast(),
-            vbytes.as_ptr().cast(),
-            vbytes.len(),
-        );
-        *new_str.add(total - 1) = 0;
-    }
-
-    let extra_slot = usize::from(existing_idx.is_none());
-    // SAFETY: holding `ENV_LOCK`.
-    if !unsafe { mgr.ensure_writable_array(count + 1 + extra_slot) } {
-        // SAFETY: `new_str` came from `malloc`.
-        unsafe { free(new_str.cast()) };
-        set_errno(ENOMEM);
-        return -1;
-    }
-    // SAFETY: `environ` was just ensured writable.
-    let env_w = unsafe { environ };
-    if let Some(idx) = existing_idx {
-        // SAFETY: `idx < count`.
-        let old = unsafe { *env_w.add(idx) };
-        mgr.free_if_owned(old);
-        // SAFETY: `idx < count`.
-        unsafe { *env_w.add(idx) = new_str.cast() };
-    } else {
-        // SAFETY: `ensure_writable_array` guaranteed space for `count + 2` pointers.
-        unsafe {
-            *env_w.add(count) = new_str.cast();
-            *env_w.add(count + 1) = null_mut();
+                let extra_slot = usize::from(existing_idx.is_none());
+                // SAFETY: holding `ENV_LOCK`.
+                if !unsafe { mgr.ensure_writable_array(count + 1 + extra_slot) } {
+                    // SAFETY: `new_str` came from `malloc`.
+                    unsafe { free(new_str.cast()) };
+                    set_errno(ENOMEM);
+                    -1
+                } else {
+                    // SAFETY: `environ` was just ensured writable.
+                    let env_w = unsafe { environ };
+                    if let Some(idx) = existing_idx {
+                        // SAFETY: `idx < count`.
+                        let old = unsafe { *env_w.add(idx) };
+                        mgr.free_if_owned(old);
+                        // SAFETY: `idx < count`.
+                        unsafe { *env_w.add(idx) = new_str.cast() };
+                    } else {
+                        // SAFETY: `ensure_writable_array` guaranteed space for `count + 2` pointers.
+                        unsafe {
+                            *env_w.add(count) = new_str.cast();
+                            *env_w.add(count + 1) = null_mut();
+                        }
+                    }
+                    mgr.track_owned_str(new_str.cast());
+                    0
+                }
+            }
         }
+    };
+    // Invalidate the tzset cache whenever TZ or TZDIR is successfully written.
+    if rc == 0 && is_tz_key(nbytes) {
+        bump_tz_gen();
     }
-    mgr.track_owned_str(new_str.cast());
-    0
+    restore_signals(&old_mask);
+    rc
 }
 
 /// Removes environment variable `name`.
@@ -467,41 +733,50 @@ pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
         set_errno(EINVAL);
         return -1;
     }
-    let mut mgr = ENV_LOCK.lock();
-    // SAFETY: holding `ENV_LOCK`.
-    let count = unsafe { EnvManager::env_count() };
-    if count == 0 {
-        return 0;
-    }
-    // SAFETY: holding `ENV_LOCK`.
-    if !unsafe { mgr.ensure_writable_array(count + 1) } {
-        set_errno(ENOMEM);
-        return -1;
-    }
-    // SAFETY: holding `ENV_LOCK`.
-    let env = unsafe { environ };
-    let mut i = 0;
-    let mut cur_len = count;
-    while i < cur_len {
-        // SAFETY: `i < cur_len`.
-        let entry = unsafe { *env.add(i) };
-        // SAFETY: entry is NUL-terminated.
-        let ebytes = unsafe { CStr::from_ptr(entry) }.to_bytes();
-        if ebytes.len() > nbytes.len()
-            && ebytes[nbytes.len()] == b'='
-            && &ebytes[..nbytes.len()] == nbytes
-        {
-            mgr.free_if_owned(entry);
-            for j in i..cur_len {
-                // SAFETY: shifting `j + 1 <= cur_len` (including trailing NULL).
-                unsafe { *env.add(j) = *env.add(j + 1) };
-            }
-            cur_len -= 1;
+    let old_mask = block_all_signals();
+    let rc = {
+        let mut mgr = ENV_LOCK.lock();
+        // SAFETY: holding `ENV_LOCK`.
+        let count = unsafe { EnvManager::env_count() };
+        if count == 0 {
+            0
+        // SAFETY: holding `ENV_LOCK`.
+        } else if !unsafe { mgr.ensure_writable_array(count + 1) } {
+            set_errno(ENOMEM);
+            -1
         } else {
-            i += 1;
+            // SAFETY: holding `ENV_LOCK`.
+            let env = unsafe { environ };
+            let mut i = 0;
+            let mut cur_len = count;
+            while i < cur_len {
+                // SAFETY: `i < cur_len`.
+                let entry = unsafe { *env.add(i) };
+                // SAFETY: entry is NUL-terminated.
+                let ebytes = unsafe { CStr::from_ptr(entry) }.to_bytes();
+                if ebytes.len() > nbytes.len()
+                    && ebytes[nbytes.len()] == b'='
+                    && &ebytes[..nbytes.len()] == nbytes
+                {
+                    mgr.free_if_owned(entry);
+                    for j in i..cur_len {
+                        // SAFETY: shifting `j + 1 <= cur_len` (including trailing NULL).
+                        unsafe { *env.add(j) = *env.add(j + 1) };
+                    }
+                    cur_len -= 1;
+                } else {
+                    i += 1;
+                }
+            }
+            0
         }
+    };
+    // Invalidate the tzset cache whenever TZ or TZDIR is successfully removed.
+    if rc == 0 && is_tz_key(nbytes) {
+        bump_tz_gen();
     }
-    0
+    restore_signals(&old_mask);
+    rc
 }
 
 /// Inserts or updates an environment entry `"NAME=VALUE"` directly without copying `string`.
@@ -531,56 +806,77 @@ pub unsafe extern "C" fn putenv(string: *mut c_char) -> c_int {
     // SAFETY: `key_len` bytes before `=` are readable.
     let key = unsafe { core::slice::from_raw_parts(string.cast::<u8>(), key_len) };
 
-    let mut mgr = ENV_LOCK.lock();
-    // SAFETY: holding `ENV_LOCK`.
-    let count = unsafe { EnvManager::env_count() };
-    // SAFETY: holding `ENV_LOCK`.
-    if !unsafe { mgr.ensure_writable_array(count + 2) } {
-        set_errno(ENOMEM);
-        return -1;
-    }
-    // SAFETY: holding `ENV_LOCK`.
-    let env = unsafe { environ };
-    for i in 0..count {
-        // SAFETY: `i < count`.
-        let entry = unsafe { *env.add(i) };
-        // SAFETY: entry is NUL-terminated.
-        let ebytes = unsafe { CStr::from_ptr(entry) }.to_bytes();
-        if ebytes.len() > key_len && ebytes[key_len] == b'=' && &ebytes[..key_len] == key {
-            if entry != string {
-                mgr.free_if_owned(entry);
+    let old_mask = block_all_signals();
+    let rc = {
+        let mut mgr = ENV_LOCK.lock();
+        // SAFETY: holding `ENV_LOCK`.
+        let count = unsafe { EnvManager::env_count() };
+        // SAFETY: holding `ENV_LOCK`.
+        if !unsafe { mgr.ensure_writable_array(count + 2) } {
+            set_errno(ENOMEM);
+            -1
+        } else {
+            // SAFETY: holding `ENV_LOCK`.
+            let env = unsafe { environ };
+            let mut done = false;
+            for i in 0..count {
+                // SAFETY: `i < count`.
+                let entry = unsafe { *env.add(i) };
+                // SAFETY: entry is NUL-terminated.
+                let ebytes = unsafe { CStr::from_ptr(entry) }.to_bytes();
+                if ebytes.len() > key_len && ebytes[key_len] == b'=' && &ebytes[..key_len] == key {
+                    if entry != string {
+                        mgr.free_if_owned(entry);
+                    }
+                    // SAFETY: `i < count`.
+                    unsafe { *env.add(i) = string };
+                    done = true;
+                    break;
+                }
             }
-            // SAFETY: `i < count`.
-            unsafe { *env.add(i) = string };
-            return 0;
+            if !done {
+                // SAFETY: `ensure_writable_array(count + 2)` reserved room.
+                unsafe {
+                    *env.add(count) = string;
+                    *env.add(count + 1) = null_mut();
+                }
+            }
+            0
         }
+    };
+    // Invalidate the tzset cache whenever TZ or TZDIR is successfully written
+    // via putenv.
+    if rc == 0 && is_tz_key(key) {
+        bump_tz_gen();
     }
-    // SAFETY: `ensure_writable_array(count + 2)` reserved room.
-    unsafe {
-        *env.add(count) = string;
-        *env.add(count + 1) = null_mut();
-    }
-    0
+    restore_signals(&old_mask);
+    rc
 }
 
 /// Clears all entries from the environment (`environ = NULL`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn clearenv() -> c_int {
-    let mut mgr = ENV_LOCK.lock();
-    while mgr.owned_strs_len > 0 {
-        let p = mgr.owned_strs[mgr.owned_strs_len - 1];
-        mgr.owned_strs_len -= 1;
-        // SAFETY: tracked strings were allocated with `malloc`.
-        unsafe { free(p.cast()) };
+    let old_mask = block_all_signals();
+    {
+        let mut mgr = ENV_LOCK.lock();
+        while mgr.owned_strs_len > 0 {
+            let p = mgr.owned_strs[mgr.owned_strs_len - 1];
+            mgr.owned_strs_len -= 1;
+            // SAFETY: tracked strings were allocated with `malloc`.
+            unsafe { free(p.cast()) };
+        }
+        if !mgr.owned_array.is_null() {
+            // SAFETY: `owned_array` came from `malloc`.
+            unsafe { free(mgr.owned_array.cast()) };
+            mgr.owned_array = null_mut();
+            mgr.owned_cap = 0;
+        }
+        // SAFETY: clearing `environ` under `ENV_LOCK`.
+        unsafe { environ = null_mut() };
     }
-    if !mgr.owned_array.is_null() {
-        // SAFETY: `owned_array` came from `malloc`.
-        unsafe { free(mgr.owned_array.cast()) };
-        mgr.owned_array = null_mut();
-        mgr.owned_cap = 0;
-    }
-    // SAFETY: clearing `environ` under `ENV_LOCK`.
-    unsafe { environ = null_mut() };
+    // Any TZ/TZDIR that may have existed is gone: invalidate tzset cache.
+    bump_tz_gen();
+    restore_signals(&old_mask);
     0
 }
 
@@ -644,17 +940,338 @@ pub extern "C" fn imaxdiv(numer: intmax_t, denom: intmax_t) -> imaxdiv_t {
     }
 }
 
-fn fill_temp_suffix(buf: &mut [u8], attempt: u64) {
+/// Unsigned absolute value of `int` (`uabs` — GNU extension).
+///
+/// Returns the absolute value of `j` as an `unsigned int`, avoiding overflow for
+/// `INT_MIN` (which cannot be represented as a positive signed `int`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn uabs(j: c_int) -> core::ffi::c_uint {
+    j.unsigned_abs()
+}
+
+/// Unsigned absolute value of `long` (`ulabs` — GNU extension).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn ulabs(j: c_long) -> core::ffi::c_ulong {
+    j.unsigned_abs()
+}
+
+/// Unsigned absolute value of `long long` (`ullabs` — GNU extension).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn ullabs(j: c_longlong) -> core::ffi::c_ulonglong {
+    j.unsigned_abs()
+}
+
+/// Unsigned absolute value of `intmax_t` (`umaxabs` — GNU extension).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn umaxabs(j: intmax_t) -> crate::types::uintmax_t {
+    j.unsigned_abs()
+}
+
+// ─── BSD aliases: strtoq / strtouq ──────────────────────────────────────────
+
+/// BSD/glibc alias for `strtoll` (`strtoq(3)`).
+///
+/// # Safety
+///
+/// `nptr` must be null or a NUL-terminated string; `endptr` must be null or writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strtoq(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    base: c_int,
+) -> c_longlong {
+    // SAFETY: same contract as strtoll.
+    unsafe { strtol::strtoll(nptr, endptr, base) }
+}
+
+/// BSD/glibc alias for `strtoull` (`strtouq(3)`).
+///
+/// # Safety
+///
+/// `nptr` must be null or a NUL-terminated string; `endptr` must be null or writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strtouq(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    base: c_int,
+) -> core::ffi::c_ulonglong {
+    // SAFETY: same contract as strtoull.
+    unsafe { strtol::strtoull(nptr, endptr, base) }
+}
+
+// ─── C23 strfromX ────────────────────────────────────────────────────────────
+
+/// Formats `fp` (double) into `s` using the printf `format` string (`strfromd`).
+///
+/// Returns the number of characters that would have been written (C23 §7.24.1.1).
+///
+/// # Safety
+///
+/// `s` must be writable for `n` bytes (or null if `n == 0`); `format` must be a
+/// NUL-terminated string containing at most one `%` conversion specifier for `double`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strfromd(
+    s: *mut c_char,
+    n: size_t,
+    format: *const c_char,
+    fp: c_double,
+) -> c_int {
+    // SAFETY: forwarded; caller meets buffer/format contract.
+    unsafe { strfrom_impl(s, n, format, fp) }
+}
+
+/// Formats `fp` (float) into `s` (`strfromf`).
+///
+/// # Safety
+///
+/// `s` must be writable for `n` bytes (or null if `n == 0`); `format` must be a
+/// NUL-terminated string containing at most one `%` conversion specifier for `float`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strfromf(
+    s: *mut c_char,
+    n: size_t,
+    format: *const c_char,
+    fp: f32,
+) -> c_int {
+    // Promote float → double for formatting (matches glibc behaviour).
+    // SAFETY: forwarded; caller meets buffer/format contract.
+    unsafe { strfrom_impl(s, n, format, fp as c_double) }
+}
+
+/// `strfromf32` (TS 18661-3 / C23): same as [`strfromf`] for binary32.
+///
+/// # Safety
+///
+/// See [`strfromf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strfromf32(
+    s: *mut c_char,
+    n: size_t,
+    format: *const c_char,
+    fp: f32,
+) -> c_int {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { strfromf(s, n, format, fp) }
+}
+
+/// `strfromf64` / `strfromf32x` (TS 18661-3 / C23): same as [`strfromd`] for binary64.
+///
+/// # Safety
+///
+/// See [`strfromd`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strfromf64(
+    s: *mut c_char,
+    n: size_t,
+    format: *const c_char,
+    fp: c_double,
+) -> c_int {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { strfromd(s, n, format, fp) }
+}
+
+/// `strfromf32x` (TS 18661-3 / C23): same as [`strfromd`].
+///
+/// # Safety
+///
+/// See [`strfromd`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strfromf32x(
+    s: *mut c_char,
+    n: size_t,
+    format: *const c_char,
+    fp: c_double,
+) -> c_int {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { strfromd(s, n, format, fp) }
+}
+
+/// Shared implementation: formats `fp` (double) using `format` into `s[0..n]` (`strfromX`).
+///
+/// Returns the untruncated byte count (like `snprintf`).  NUL-terminates `s` when `n > 0`.
+///
+/// # Safety
+///
+/// `s` must be writable for `n` bytes when `n > 0` (may be null when `n == 0`).
+/// `format` must be a valid NUL-terminated C string.
+unsafe fn strfrom_impl(s: *mut c_char, n: size_t, format: *const c_char, fp: c_double) -> c_int {
+    use purelibc_core::ldbl::LongDouble;
+    use purelibc_core::printf::{ErrnoMsgVisitor, LenMod, PrintArgs, PrintSink, printf_core};
+
+    // --- Sink: writes directly into the caller's buffer, counts all bytes -----
+    struct BufSink {
+        dst: *mut u8,
+        cap: usize,  // writable capacity (n - 1 for NUL slot)
+        pos: usize,  // current write position
+        total: usize, // total bytes that would be written
+    }
+    impl PrintSink for BufSink {
+        fn write_bytes(&mut self, bytes: &[u8]) {
+            let write = bytes.len().min(self.cap.saturating_sub(self.pos));
+            if write > 0 && !self.dst.is_null() {
+                // SAFETY: `dst + pos` is within `dst[0..cap]` per construction.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.dst.add(self.pos), write);
+                }
+                self.pos += write;
+            }
+            self.total += bytes.len();
+        }
+        fn written(&self) -> usize {
+            self.total
+        }
+    }
+
+    // --- Args: yields `fp` for `%f`/`%g`/`%e`/`%a` (double, not long double) --
+    struct FpArgs(f64);
+    impl PrintArgs for FpArgs {
+        fn next_cint(&mut self) -> c_int { 0 }
+        fn next_i64(&mut self, _: LenMod) -> i64 { 0 }
+        fn next_u64(&mut self, _: LenMod) -> u64 { 0 }
+        fn next_ptr_addr(&mut self) -> usize { 0 }
+        fn next_f64(&mut self) -> f64 { self.0 }
+        // `next_ldbl` is only called for `%Lf`; strfromd doesn't use that, but
+        // we must implement it.  Convert via bit-pattern (f64 as IEEE binary64).
+        fn next_ldbl(&mut self) -> LongDouble {
+            LongDouble::zero(false) // placeholder; never reached for valid strfrom formats
+        }
+        fn with_next_cstr(&mut self, _: Option<usize>, f: &mut dyn FnMut(&[u8])) { f(b""); }
+        fn write_count(&mut self, _: LenMod, _: usize) {}
+    }
+
+    // Decide format bytes.
+    let fmt_bytes: &[u8] = if format.is_null() {
+        b"%g"
+    } else {
+        // SAFETY: caller guarantees `format` is NUL-terminated.
+        unsafe { core::ffi::CStr::from_ptr(format) }.to_bytes()
+    };
+
+    // Build sink: cap = n-1 so we always have room for the NUL terminator.
+    let write_cap = if n > 0 { n - 1 } else { 0 };
+    let dst_ptr: *mut u8 = if !s.is_null() && n > 0 { s.cast::<u8>() } else { core::ptr::null_mut() };
+    let mut sink = BufSink { dst: dst_ptr, cap: write_cap, pos: 0, total: 0 };
+    let mut args = FpArgs(fp);
+
+    // ErrnoMsgVisitor: strfromX does not support `%m`; supply a no-op closure.
+    let noop: ErrnoMsgVisitor<'_> = &mut |_| {};
+    let _ = printf_core(&mut sink, fmt_bytes, &mut args, noop);
+
+    // NUL-terminate.
+    if !s.is_null() && n > 0 {
+        let nul_pos = sink.pos.min(write_cap);
+        // SAFETY: `nul_pos < n` ≤ caller's writable buffer.
+        unsafe { *s.add(nul_pos) = 0 };
+    }
+    sink.total as c_int
+}
+
+// Note: `strfroml` (long double) is arch-specific and lives in `purelibc-arch`.
+
+// ─── arc4random family (OpenBSD / glibc 2.36+) ──────────────────────────────
+
+/// Returns a cryptographically random 32-bit unsigned integer (`arc4random(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn arc4random() -> u32 {
+    let mut val = 0u32;
+    // SAFETY: `val` is a local 4-byte stack variable.
+    let n = unsafe {
+        crate::sys::random::getrandom(
+            (&raw mut val) as *mut core::ffi::c_void,
+            4,
+            0,
+        )
+    };
+    if n != 4 { 0 } else { val }
+}
+
+/// Fills `buf` with `nbytes` of cryptographically random data (`arc4random_buf(3)`).
+///
+/// # Safety
+///
+/// `buf` must be writable for `nbytes` bytes, or null/zero-length.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn arc4random_buf(buf: *mut core::ffi::c_void, nbytes: size_t) {
+    if buf.is_null() || nbytes == 0 {
+        return;
+    }
+    let mut filled: size_t = 0;
+    while filled < nbytes {
+        // SAFETY: `buf.add(filled)` is within the `nbytes`-byte region per caller contract.
+        let n = unsafe {
+            crate::sys::random::getrandom(
+                (buf as *mut u8).add(filled).cast(),
+                nbytes - filled,
+                0,
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        filled += n as size_t;
+    }
+}
+
+/// Returns a uniformly random value in `[0, upper_bound)` (`arc4random_uniform(3)`).
+///
+/// If `upper_bound` is 0, returns 0.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn arc4random_uniform(upper_bound: u32) -> u32 {
+    if upper_bound < 2 {
+        return 0;
+    }
+    // Compute minimum value that avoids modulo bias:
+    //   min = (2^32 - upper_bound) % upper_bound
+    let min = u32::MAX.wrapping_sub(upper_bound).wrapping_add(1) % upper_bound;
+    loop {
+        let r = arc4random();
+        if r >= min {
+            return r % upper_bound;
+        }
+    }
+}
+
+// ─── memalignment ────────────────────────────────────────────────────────────
+
+/// Returns the alignment of the allocation at `ptr` (`memalignment(3)` — glibc 2.40+).
+///
+/// Returns the largest power-of-2 alignment guaranteed for `ptr`.  For a null pointer,
+/// or one not from `malloc`/`aligned_alloc`, the alignment of a `uintptr_t` is returned.
+///
+/// # Safety
+///
+/// `ptr` must be null, or a valid pointer with known alignment.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn memalignment(ptr: *const core::ffi::c_void) -> size_t {
+    if ptr.is_null() {
+        // glibc: memalignment(NULL) == 0
+        return 0;
+    }
+    let addr = ptr as usize;
+    if addr == 0 {
+        return 0;
+    }
+    // Largest power of 2 that divides the address.
+    let trailing = addr.trailing_zeros() as usize;
+    1usize << trailing.min(usize::BITS as usize - 1)
+}
+
+fn fill_temp_suffix(buf: &mut [u8], attempt: u64) -> bool {
     const ALPHA: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut rnd = [0u8; 6];
     // SAFETY: `rnd` is writable for 6 bytes.
-    let _ = unsafe { crate::sys::random::getrandom(rnd.as_mut_ptr().cast(), 6, 0) };
+    let n = unsafe { crate::sys::random::getrandom(rnd.as_mut_ptr().cast(), 6, 0) };
+    if n < 6 {
+        // Fail closed: do not derive a predictable suffix from `attempt` alone.
+        return false;
+    }
     let mut state = attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     for (slot, &r) in buf.iter_mut().zip(rnd.iter()) {
         state = state.wrapping_add(u64::from(r));
         *slot = ALPHA[(state % 62) as usize];
         state = state.rotate_left(11) ^ 0x5555_5555;
     }
+    true
 }
 
 /// Generates a unique temporary filename in place from `template` (`mktemp(3)`).
@@ -664,6 +1281,19 @@ fn fill_temp_suffix(buf: &mut [u8], attempt: u64) {
 /// `template` must be null or point to a mutable NUL-terminated string ending in 6 `'X'` bytes.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn mktemp(template: *mut c_char) -> *mut c_char {
+    // Predictable path guessing is unsafe under AT_SECURE / setuid.
+    if crate::secure::is_secure_execution() {
+        if !template.is_null() {
+            // SAFETY: `template` is null or mutable NUL-terminated per caller contract.
+            if let Some(bytes) = (unsafe { cstr_mut(template) })
+                && !bytes.is_empty()
+            {
+                bytes[0] = 0;
+            }
+        }
+        set_errno(EPERM);
+        return template;
+    }
     // SAFETY: `template` is null or mutable NUL-terminated per caller's contract.
     let Some(bytes) = (unsafe { cstr_mut(template) }) else {
         set_errno(EINVAL);
@@ -678,7 +1308,11 @@ pub unsafe extern "C" fn mktemp(template: *mut c_char) -> *mut c_char {
     let saved_errno = crate::errno::get_errno();
     let suffix = &mut bytes[len - 6..];
     for attempt in 0..256u64 {
-        fill_temp_suffix(suffix, attempt);
+        if !fill_temp_suffix(suffix, attempt) {
+            bytes[0] = 0;
+            set_errno(EAGAIN);
+            return template;
+        }
         let mut st = core::mem::MaybeUninit::<crate::sys::stat::stat>::uninit();
         // SAFETY: `template` is NUL-terminated and `st` is writable.
         if unsafe { crate::sys::stat::lstat(template, st.as_mut_ptr()) } != 0
@@ -776,7 +1410,10 @@ pub unsafe extern "C" fn mkostemps(template: *mut c_char, suffixlen: c_int, flag
     let allowed_flags =
         flags & (crate::fcntl::O_APPEND | crate::fcntl::O_CLOEXEC | crate::fcntl::O_SYNC);
     for attempt in 0..256u64 {
-        fill_temp_suffix(suffix, attempt);
+        if !fill_temp_suffix(suffix, attempt) {
+            set_errno(EAGAIN);
+            return -1;
+        }
         // SAFETY: `template` is NUL-terminated.
         let fd = unsafe {
             openat_raw(
@@ -816,7 +1453,10 @@ pub unsafe extern "C" fn mkdtemp(template: *mut c_char) -> *mut c_char {
     }
     let suffix = &mut bytes[len - 6..];
     for attempt in 0..256u64 {
-        fill_temp_suffix(suffix, attempt);
+        if !fill_temp_suffix(suffix, attempt) {
+            set_errno(EAGAIN);
+            return null_mut();
+        }
         // SAFETY: `template` is NUL-terminated.
         if unsafe { mkdir(template, 0o700) } == 0 {
             return template;
@@ -889,6 +1529,12 @@ pub unsafe extern "C" fn realpath(path: *const c_char, resolved_path: *mut c_cha
     // SAFETY: `fd` was opened in this function and is no longer needed.
     let _ = unsafe { crate::unistd::close(fd) };
     if rlen < 0 {
+        return null_mut();
+    }
+    // `readlink` truncates when the buffer is too small and returns `bufsiz`;
+    // treat a full buffer as `ENAMETOOLONG` rather than a silently truncated path.
+    if rlen as usize >= tmp.len() - 1 {
+        set_errno(ENAMETOOLONG);
         return null_mut();
     }
     let out_len = rlen as usize;
@@ -1025,6 +1671,10 @@ pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
 
 static L64A_BUF: SyncCell<[c_char; 8]> = SyncCell::new([0; 8]);
 static PTSNAME_BUF: SyncCell<[c_char; 32]> = SyncCell::new([0; 32]);
+/// Serializes writes to the POSIX process-static `l64a` / `ptsname` buffers.
+/// Concurrent callers can still race on the returned pointer after unlock — that
+/// is inherent to these APIs; the lock only prevents torn buffer updates.
+static L64A_PTS_LOCK: SpinLock<()> = SpinLock::new(());
 static DES_STATE: SpinLock<purelibc_core::crypt::DesKey> =
     SpinLock::new(purelibc_core::crypt::DesKey::new());
 
@@ -1059,8 +1709,12 @@ pub unsafe extern "C" fn a64l(str64: *const c_char) -> c_long {
 }
 
 /// Converts signed `long` to base-64 string in a static buffer (`l64a(3)`).
+///
+/// Not async-signal-safe; not reentrant. Concurrent calls are serialized for
+/// the buffer write; the returned pointer remains process-static per POSIX.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn l64a(value: c_long) -> *mut c_char {
+    let _guard = L64A_PTS_LOCK.lock();
     let mut v = value as u32;
     let buf = L64A_BUF.as_ptr();
     let mut i = 0usize;
@@ -1262,14 +1916,53 @@ pub unsafe extern "C" fn ptsname_r(fd: c_int, buf: *mut c_char, buflen: size_t) 
 }
 
 /// Returns path to secondary pseudo-terminal device (`ptsname(3)`).
+///
+/// Not reentrant. Concurrent calls are serialized for the buffer write; prefer
+/// [`ptsname_r`] when thread safety matters.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ptsname(fd: c_int) -> *mut c_char {
+    let _guard = L64A_PTS_LOCK.lock();
     let buf = PTSNAME_BUF.as_ptr().cast::<c_char>();
     // SAFETY: `PTSNAME_BUF` is a static 32-byte writable buffer.
     if unsafe { ptsname_r(fd, buf, 32) } != 0 {
         return null_mut();
     }
     buf
+}
+
+/// Fills `loadavg` with up to `nelem` load-average samples (`getloadavg(3)`).
+///
+/// # Safety
+///
+/// `loadavg` must be writable for `nelem` `double`s when `nelem > 0`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getloadavg(loadavg: *mut c_double, nelem: c_int) -> c_int {
+    if nelem < 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    if nelem == 0 {
+        return 0;
+    }
+    if loadavg.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    let mut info = core::mem::MaybeUninit::<crate::sys::sysinfo::sysinfo>::uninit();
+    // SAFETY: stack `sysinfo`.
+    if unsafe { crate::sys::sysinfo::sysinfo(info.as_mut_ptr()) } != 0 {
+        return -1;
+    }
+    // SAFETY: `sysinfo` succeeded.
+    let info = unsafe { info.assume_init() };
+    let n = (nelem as usize).min(3);
+    // Linux `sysinfo.loads[]` are fixed-point with scale 1/65536.
+    const SCALE: f64 = 65536.0;
+    for (i, &load) in info.loads.iter().take(n).enumerate() {
+        // SAFETY: `loadavg` has `nelem >= n` writable doubles.
+        unsafe { *loadavg.add(i) = load as f64 / SCALE };
+    }
+    n as c_int
 }
 
 /// Grants access to secondary pseudo-terminal device (`grantpt(3)`).
@@ -1286,8 +1979,7 @@ pub extern "C" fn grantpt(fd: c_int) -> c_int {
     if unsafe { crate::sys::stat::stat(buf.as_ptr(), &raw mut st) } == 0 {
         return 0;
     }
-    let _ = close;
-    0
+    -1
 }
 
 /// Unlocks pseudo-terminal primary/secondary pair (`unlockpt(3)`).

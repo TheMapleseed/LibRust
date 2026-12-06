@@ -193,12 +193,20 @@ pub mod nr {
     pub const SETGROUPS: usize = 116;
     /// `setresuid(2)`.
     pub const SETRESUID: usize = 117;
+    /// `getresuid(2)`.
+    pub const GETRESUID: usize = 118;
     /// `setresgid(2)`.
     pub const SETRESGID: usize = 119;
+    /// `getresgid(2)`.
+    pub const GETRESGID: usize = 120;
     /// `getpgid(2)`.
     pub const GETPGID: usize = 121;
     /// `getsid(2)`.
     pub const GETSID: usize = 124;
+    /// `capget(2)`.
+    pub const CAPGET: usize = 125;
+    /// `capset(2)`.
+    pub const CAPSET: usize = 126;
     /// `rt_sigpending(2)`.
     pub const RT_SIGPENDING: usize = 127;
     /// `rt_sigtimedwait(2)`.
@@ -213,10 +221,16 @@ pub mod nr {
     pub const STATFS: usize = 137;
     /// `fstatfs(2)`.
     pub const FSTATFS: usize = 138;
+    /// `sysinfo(2)`.
+    pub const SYSINFO: usize = 99;
+    /// `syslog` / `klogctl(3)`.
+    pub const SYSLOG: usize = 103;
     /// `getpriority(2)`.
     pub const GETPRIORITY: usize = 140;
     /// `setpriority(2)`.
     pub const SETPRIORITY: usize = 141;
+    /// `reboot(2)`.
+    pub const REBOOT: usize = 169;
     /// `sched_setparam(2)`.
     pub const SCHED_SETPARAM: usize = 142;
     /// `sched_getparam(2)`.
@@ -239,18 +253,58 @@ pub mod nr {
     pub const MLOCKALL: usize = 151;
     /// `munlockall(2)`.
     pub const MUNLOCKALL: usize = 152;
+    /// `pivot_root(2)`.
+    pub const PIVOT_ROOT: usize = 155;
     /// `prctl(2)`.
     pub const PRCTL: usize = 157;
     /// `arch_prctl(2)`.
     pub const ARCH_PRCTL: usize = 158;
+    /// `adjtimex(2)`.
+    pub const ADJTIMEX: usize = 159;
     /// `chroot(2)`.
     pub const CHROOT: usize = 161;
     /// `sync(2)`.
     pub const SYNC: usize = 162;
+    /// `mount(2)`.
+    pub const MOUNT: usize = 165;
+    /// `umount2(2)`.
+    pub const UMOUNT2: usize = 166;
+    /// `swapon(2)`.
+    pub const SWAPON: usize = 167;
+    /// `swapoff(2)`.
+    pub const SWAPOFF: usize = 168;
     /// `sethostname(2)`.
     pub const SETHOSTNAME: usize = 170;
+    /// `setdomainname(2)`.
+    pub const SETDOMAINNAME: usize = 171;
     /// `gettid(2)`.
     pub const GETTID: usize = 186;
+    /// `readahead(2)`.
+    pub const READAHEAD: usize = 187;
+    /// `setxattr(2)`.
+    pub const SETXATTR: usize = 188;
+    /// `lsetxattr(2)`.
+    pub const LSETXATTR: usize = 189;
+    /// `fsetxattr(2)`.
+    pub const FSETXATTR: usize = 190;
+    /// `getxattr(2)`.
+    pub const GETXATTR: usize = 191;
+    /// `lgetxattr(2)`.
+    pub const LGETXATTR: usize = 192;
+    /// `fgetxattr(2)`.
+    pub const FGETXATTR: usize = 193;
+    /// `listxattr(2)`.
+    pub const LISTXATTR: usize = 194;
+    /// `llistxattr(2)`.
+    pub const LLISTXATTR: usize = 195;
+    /// `flistxattr(2)`.
+    pub const FLISTXATTR: usize = 196;
+    /// `removexattr(2)`.
+    pub const REMOVEXATTR: usize = 197;
+    /// `lremovexattr(2)`.
+    pub const LREMOVEXATTR: usize = 198;
+    /// `fremovexattr(2)`.
+    pub const FREMOVEXATTR: usize = 199;
     /// `tkill(2)`.
     pub const TKILL: usize = 200;
     /// `futex(2)`.
@@ -345,12 +399,20 @@ pub mod nr {
     pub const PSELECT6: usize = 270;
     /// `ppoll(2)`.
     pub const PPOLL: usize = 271;
+    /// `unshare(2)`.
+    pub const UNSHARE: usize = 272;
     /// `set_robust_list(2)`.
     pub const SET_ROBUST_LIST: usize = 273;
     /// `get_robust_list(2)`.
     pub const GET_ROBUST_LIST: usize = 274;
     /// `splice(2)`.
     pub const SPLICE: usize = 275;
+    /// `tee(2)`.
+    pub const TEE: usize = 276;
+    /// `sync_file_range(2)`.
+    pub const SYNC_FILE_RANGE: usize = 277;
+    /// `vmsplice(2)`.
+    pub const VMSPLICE: usize = 278;
     /// `utimensat(2)`.
     pub const UTIMENSAT: usize = 280;
     /// `epoll_pwait(2)`.
@@ -385,14 +447,18 @@ pub mod nr {
     pub const PREADV: usize = 295;
     /// `pwritev(2)`.
     pub const PWRITEV: usize = 296;
-    /// `prlimit64(2)`.
-    pub const PRLIMIT64: usize = 302;
     /// `recvmmsg(2)`.
     pub const RECVMMSG: usize = 299;
+    /// `prlimit64(2)`.
+    pub const PRLIMIT64: usize = 302;
+    /// `clock_adjtime(2)`.
+    pub const CLOCK_ADJTIME: usize = 305;
     /// `syncfs(2)`.
     pub const SYNCFS: usize = 306;
     /// `sendmmsg(2)`.
     pub const SENDMMSG: usize = 307;
+    /// `setns(2)`.
+    pub const SETNS: usize = 308;
     /// `getcpu(2)`.
     pub const GETCPU: usize = 309;
     /// `renameat2(2)`.

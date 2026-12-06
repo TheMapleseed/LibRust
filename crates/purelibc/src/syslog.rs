@@ -171,27 +171,8 @@ pub unsafe extern "C" fn vsyslog(priority: c_int, format: *const c_char, ap: VaL
     let saved_errno = get_errno();
     let pri_level = priority & LOG_PRIMASK;
 
-    let mut st = SYSLOG_STATE.lock();
-    if (st.mask & (1 << pri_level)) == 0 {
-        return;
-    }
-    let fac = if (priority & LOG_FACMASK) != 0 {
-        priority & LOG_FACMASK
-    } else {
-        st.facility
-    };
-    let pri = fac | pri_level;
-
-    let mut msg_buf = [0u8; 768];
-    // SAFETY: `format` is NUL-terminated and matches `ap`.
-    let mlen_raw = unsafe { vsnprintf(msg_buf.as_mut_ptr().cast(), msg_buf.len(), format, ap) };
-    let mlen = if mlen_raw < 0 {
-        0
-    } else {
-        (mlen_raw as usize).min(msg_buf.len() - 1)
-    };
-    let msg_text = core::str::from_utf8(&msg_buf[..mlen]).unwrap_or("");
-
+    // Format timestamp *before* taking `SYSLOG_STATE` so we never nest
+    // SYSLOG → ENV/TZ (fork acquires ENV before SYSLOG — ABBA otherwise).
     let mut now: time_t = 0;
     // SAFETY: `now` is stack-allocated.
     unsafe { crate::time::time(&mut now) };
@@ -203,6 +184,27 @@ pub unsafe extern "C" fn vsyslog(priority: c_int, format: *const c_char, ap: VaL
         .copied()
         .unwrap_or(b"Jan");
     let mon_str = core::str::from_utf8(mon).unwrap_or("Jan");
+
+    let mut msg_buf = [0u8; 768];
+    // SAFETY: `format` is NUL-terminated and matches `ap`.
+    let mlen_raw = unsafe { vsnprintf(msg_buf.as_mut_ptr().cast(), msg_buf.len(), format, ap) };
+    let mlen = if mlen_raw < 0 {
+        0
+    } else {
+        (mlen_raw as usize).min(msg_buf.len() - 1)
+    };
+    let msg_text = core::str::from_utf8(&msg_buf[..mlen]).unwrap_or("");
+
+    let mut st = SYSLOG_STATE.lock();
+    if (st.mask & (1 << pri_level)) == 0 {
+        return;
+    }
+    let fac = if (priority & LOG_FACMASK) != 0 {
+        priority & LOG_FACMASK
+    } else {
+        st.facility
+    };
+    let pri = fac | pri_level;
 
     let ident_str = if !st.ident.is_null() {
         // SAFETY: POSIX guarantees `ident` validity until `closelog`.

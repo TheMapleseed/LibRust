@@ -57,6 +57,80 @@ char *strerror_l(int errnum, locale_t locale);
 int strerror_r(int errnum, char *buf, size_t buflen);
 char *strsignal(int sig);
 
+#if defined(_GNU_SOURCE)
+void *rawmemchr(const void *s, int c);
+void *memset_explicit(void *s, int c, size_t n);
+/* glibc-internal equality-only memcmp, exported for the testsuite. */
+int __memcmpeq(const void *a, const void *b, size_t n);
+size_t __strlcpy_chk(char *dest, const char *src, size_t size, size_t destlen);
+#endif
+
+/* strdupa/strndupa — alloca-based duplicates (GNU extension, _GNU_SOURCE). */
+#if defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE)
+# ifndef strdupa
+#  define strdupa(s) \
+    (__extension__ ({ \
+        const char *__s = (s); \
+        size_t __len = __builtin_strlen(__s) + 1; \
+        char *__d = (char *)__builtin_alloca(__len); \
+        (char *)__builtin_memcpy(__d, __s, __len); \
+    }))
+# endif
+# ifndef strndupa
+#  define strndupa(s, n) \
+    (__extension__ ({ \
+        const char *__s = (s); \
+        size_t __n = (n); \
+        size_t __len = strnlen(__s, __n); \
+        char *__d = (char *)__builtin_alloca(__len + 1); \
+        __d[__len] = '\0'; \
+        (char *)__builtin_memcpy(__d, __s, __len); \
+    }))
+# endif
+char *strfry(char *s);
+char *__xpg_basename(char *path);
+#endif
+
+/* Fortify drop-ins (also callable directly). */
+void *__memcpy_chk(void *dest, const void *src, size_t n, size_t destlen);
+void *__memmove_chk(void *dest, const void *src, size_t n, size_t destlen);
+void *__memset_chk(void *s, int c, size_t n, size_t destlen);
+char *__strcpy_chk(char *dest, const char *src, size_t destlen);
+char *__stpcpy_chk(char *dest, const char *src, size_t destlen);
+char *__strncpy_chk(char *dest, const char *src, size_t n, size_t destlen);
+char *__strcat_chk(char *dest, const char *src, size_t destlen);
+char *__strncat_chk(char *dest, const char *src, size_t n, size_t destlen);
+
+#if defined(_FORTIFY_SOURCE) && _FORTIFY_SOURCE > 0 \
+    && (defined(__GNUC__) || defined(__clang__))
+#  ifndef _PURELIBC_FORTIFY_STRING
+#  define _PURELIBC_FORTIFY_STRING 1
+/* `mem*` use whole-object size (type 0); `str*` use type 1 at level ≥2 so
+ * sub-object overflows are caught (glibc `__bos` policy). */
+#  define memcpy(dest, src, n) \
+    __memcpy_chk(dest, src, n, __builtin_object_size(dest, 0))
+#  define memmove(dest, src, n) \
+    __memmove_chk(dest, src, n, __builtin_object_size(dest, 0))
+#  define memset(s, c, n) \
+    __memset_chk(s, c, n, __builtin_object_size(s, 0))
+#  if _FORTIFY_SOURCE > 1
+#    define _PURELIBC_STR_BOS(p) __builtin_object_size(p, 1)
+#  else
+#    define _PURELIBC_STR_BOS(p) __builtin_object_size(p, 0)
+#  endif
+#  define strcpy(dest, src) \
+    __strcpy_chk(dest, src, _PURELIBC_STR_BOS(dest))
+#  define stpcpy(dest, src) \
+    __stpcpy_chk(dest, src, _PURELIBC_STR_BOS(dest))
+#  define strncpy(dest, src, n) \
+    __strncpy_chk(dest, src, n, _PURELIBC_STR_BOS(dest))
+#  define strcat(dest, src) \
+    __strcat_chk(dest, src, _PURELIBC_STR_BOS(dest))
+#  define strncat(dest, src, n) \
+    __strncat_chk(dest, src, n, _PURELIBC_STR_BOS(dest))
+#  endif
+#endif
+
 #ifdef __cplusplus
 }
 #endif

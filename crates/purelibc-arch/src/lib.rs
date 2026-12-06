@@ -18,6 +18,7 @@ pub mod sigreturn;
 pub mod syscall_asm;
 pub mod thread;
 pub mod tls;
+pub mod ucontext;
 
 #[cfg(any(feature = "export-symbols", feature = "crt"))]
 #[repr(transparent)]

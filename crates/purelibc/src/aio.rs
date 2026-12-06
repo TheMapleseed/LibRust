@@ -6,6 +6,8 @@ use core::sync::atomic::{AtomicI32, Ordering};
 
 use pure_syscall::{nr, syscall6};
 
+use purelibc_alloc::{free, malloc};
+
 use crate::errno::{EAGAIN, ECANCELED, EINPROGRESS, EINVAL, ENOSYS, ESPIPE, get_errno, set_errno};
 use crate::fcntl::{O_DSYNC, O_SYNC};
 use crate::pthread::{
@@ -13,6 +15,7 @@ use crate::pthread::{
     pthread_attr_t, pthread_create, pthread_t,
 };
 use crate::signal::kill;
+use crate::sync::SpinLock;
 use crate::types::{off_t, sigevent, size_t, ssize_t, timespec};
 use crate::unistd::{fdatasync, fsync, getpid, pread, pwrite, read, write};
 
@@ -83,6 +86,74 @@ struct AioTask {
     op: c_int, // 0=read, 1=write, 2=fsync, 3=fdatasync
 }
 
+const AIO_MAX_TRACKED: usize = 256;
+
+struct AioTracker {
+    slots: [*mut aiocb; AIO_MAX_TRACKED],
+}
+
+// SAFETY: accessed only under `AIO_TRACK` lock.
+unsafe impl Send for AioTracker {}
+
+static AIO_TRACK: SpinLock<AioTracker> = SpinLock::new(AioTracker {
+    slots: [null_mut(); AIO_MAX_TRACKED],
+});
+
+fn aio_track(cb: *mut aiocb) -> bool {
+    let mut g = AIO_TRACK.lock();
+    for slot in g.slots.iter_mut() {
+        if slot.is_null() {
+            *slot = cb;
+            return true;
+        }
+    }
+    false
+}
+
+fn aio_untrack(cb: *mut aiocb) {
+    let mut g = AIO_TRACK.lock();
+    for slot in g.slots.iter_mut() {
+        if *slot == cb {
+            *slot = null_mut();
+            return;
+        }
+    }
+}
+
+fn cancel_one(aiocbp: *mut aiocb) -> c_int {
+    // SAFETY: `aiocbp` is a live control block.
+    let ec = unsafe { &*((&(*aiocbp).__error_code) as *const c_int as *const AtomicI32) };
+    match ec.compare_exchange(EINPROGRESS, ECANCELED, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {
+            // SAFETY: mark return as cancelled.
+            unsafe {
+                (*aiocbp).__return_value = -1;
+            }
+            aio_untrack(aiocbp);
+            AIO_EPOCH.fetch_add(1, Ordering::Release);
+            // SAFETY: `AIO_EPOCH` is a static aligned `AtomicI32`.
+            let _ = unsafe {
+                syscall6(
+                    nr::FUTEX,
+                    (&AIO_EPOCH as *const AtomicI32) as usize,
+                    FUTEX_WAKE | FUTEX_PRIVATE_FLAG,
+                    i32::MAX as usize,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            // SAFETY: notify on successful cancel (POSIX).
+            unsafe {
+                deliver_sigevent(&(*aiocbp).aio_sigevent);
+            }
+            AIO_CANCELED
+        }
+        Err(cur) if cur == EINPROGRESS => AIO_NOTCANCELED,
+        Err(_) => AIO_ALLDONE,
+    }
+}
+
 fn deliver_sigevent(sev: &sigevent) {
     if sev.sigev_notify == SIGEV_SIGNAL && sev.sigev_signo > 0 {
         let _ = kill(getpid(), sev.sigev_signo);
@@ -107,6 +178,14 @@ unsafe extern "C" fn aio_worker(arg: *mut c_void) -> *mut c_void {
     if cb.is_null() {
         return null_mut();
     }
+    // Bail out if `aio_cancel` already marked this request (no I/O, notify already sent).
+    // SAFETY: `cb` remains valid until caller retrieves completion.
+    let ec_atomic = unsafe { &*((&(*cb).__error_code) as *const c_int as *const AtomicI32) };
+    if ec_atomic.load(Ordering::Acquire) == ECANCELED {
+        aio_untrack(cb);
+        return null_mut();
+    }
+
     // SAFETY: caller keeps `aiocb` alive until `aio_error`/`aio_return`.
     let (fd, buf, len, off, sev) = unsafe {
         (
@@ -117,6 +196,12 @@ unsafe extern "C" fn aio_worker(arg: *mut c_void) -> *mut c_void {
             (*cb).aio_sigevent,
         )
     };
+
+    // Re-check cancel before starting I/O.
+    if ec_atomic.load(Ordering::Acquire) == ECANCELED {
+        aio_untrack(cb);
+        return null_mut();
+    }
 
     let (ret, err) = match task.op {
         0 => {
@@ -147,11 +232,16 @@ unsafe extern "C" fn aio_worker(arg: *mut c_void) -> *mut c_void {
         }
     };
 
-    // SAFETY: `cb` remains valid until caller retrieves completion via `aio_return`.
-    unsafe {
-        (*cb).__return_value = ret;
-        let ec_atomic = &*((&(*cb).__error_code) as *const c_int as *const AtomicI32);
-        ec_atomic.store(err, Ordering::Release);
+    aio_untrack(cb);
+    // Do not overwrite a cancelled request; only notify on a real completion store.
+    let completed = ec_atomic
+        .compare_exchange(EINPROGRESS, err, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok();
+    if completed {
+        // SAFETY: `cb` remains valid until caller retrieves completion via `aio_return`.
+        unsafe {
+            (*cb).__return_value = ret;
+        }
     }
     AIO_EPOCH.fetch_add(1, Ordering::Release);
     // SAFETY: `AIO_EPOCH` is a static aligned `AtomicI32`.
@@ -166,7 +256,9 @@ unsafe extern "C" fn aio_worker(arg: *mut c_void) -> *mut c_void {
             0,
         )
     };
-    deliver_sigevent(&sev);
+    if completed {
+        deliver_sigevent(&sev);
+    }
     null_mut()
 }
 
@@ -186,8 +278,16 @@ unsafe fn submit_task(aiocbp: *mut aiocb, op: c_int) -> c_int {
     let ec_atomic = unsafe { &*((&cb.__error_code) as *const c_int as *const AtomicI32) };
     ec_atomic.store(EINPROGRESS, Ordering::Release);
 
+    // Reserve a cancel-tracking slot before starting the worker.
+    if !aio_track(aiocbp) {
+        ec_atomic.store(EAGAIN, Ordering::Release);
+        set_errno(EAGAIN);
+        return -1;
+    }
+
     let box_ptr = purelibc_alloc::malloc(core::mem::size_of::<AioTask>()).cast::<AioTask>();
     if box_ptr.is_null() {
+        aio_untrack(aiocbp);
         ec_atomic.store(EAGAIN, Ordering::Release);
         set_errno(EAGAIN);
         return -1;
@@ -208,6 +308,7 @@ unsafe fn submit_task(aiocbp: *mut aiocb, op: c_int) -> c_int {
     unsafe { pthread_attr_destroy(&mut attr) };
 
     if rc != 0 {
+        aio_untrack(aiocbp);
         // SAFETY: `box_ptr` was not passed to a running thread.
         unsafe { purelibc_alloc::free(box_ptr.cast()) };
         ec_atomic.store(EAGAIN, Ordering::Release);
@@ -306,14 +407,39 @@ pub unsafe extern "C" fn aio_return(aiocbp: *mut aiocb) -> ssize_t {
 ///
 /// `aiocbp` must be null or point to a valid `aiocb`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn aio_cancel(_fd: c_int, aiocbp: *mut aiocb) -> c_int {
+pub unsafe extern "C" fn aio_cancel(fd: c_int, aiocbp: *mut aiocb) -> c_int {
     if !aiocbp.is_null() {
-        // SAFETY: `aiocbp` is readable.
-        if unsafe { aio_error(aiocbp) } == EINPROGRESS {
-            return AIO_NOTCANCELED;
+        return cancel_one(aiocbp);
+    }
+    // Cancel all tracked requests for `fd`.
+    let mut saw_pending = false;
+    let mut all_canceled = true;
+    let snapshot = {
+        let g = AIO_TRACK.lock();
+        g.slots
+    };
+    for cb in snapshot {
+        if cb.is_null() {
+            continue;
+        }
+        // SAFETY: tracked pointers remain live until completion/cancel.
+        if unsafe { (*cb).aio_fildes } != fd {
+            continue;
+        }
+        saw_pending = true;
+        match cancel_one(cb) {
+            AIO_CANCELED => {}
+            AIO_ALLDONE => {}
+            _ => all_canceled = false,
         }
     }
-    AIO_ALLDONE
+    if !saw_pending {
+        AIO_ALLDONE
+    } else if all_canceled {
+        AIO_CANCELED
+    } else {
+        AIO_NOTCANCELED
+    }
 }
 
 /// Suspends the calling thread until at least one request in `list` completes (`aio_suspend(3)`).
@@ -446,14 +572,127 @@ pub unsafe extern "C" fn lio_listio(
             }
         }
     } else if !sig.is_null() {
-        // SAFETY: `sig` is valid `sigevent`.
-        deliver_sigevent(unsafe { &*sig });
+        // Defer list-level notification until every request completes.
+        // SAFETY: `sig` is a valid `sigevent`.
+        let sev = unsafe { *sig };
+        // SAFETY: `list`/`nent` from caller; `sev` copied above.
+        if unsafe { spawn_lio_notify(list, nent, sev) } != 0 {
+            set_errno(EAGAIN);
+            return -1;
+        }
     }
     if err_count > 0 {
         set_errno(crate::errno::EIO);
         return -1;
     }
-    let _ = (ECANCELED, ENOSYS);
+    let _ = ENOSYS;
+    0
+}
+
+struct LioNotifyCtx {
+    ptrs: *mut *mut aiocb,
+    nent: c_int,
+    sev: sigevent,
+}
+
+unsafe extern "C" fn lio_notify_worker(arg: *mut c_void) -> *mut c_void {
+    let ctx = arg.cast::<LioNotifyCtx>();
+    // SAFETY: allocated in `spawn_lio_notify`.
+    let (ptrs, nent, sev) = unsafe { ((*ctx).ptrs, (*ctx).nent, (*ctx).sev) };
+    if !ptrs.is_null() && nent > 0 {
+        loop {
+            let mut pending = false;
+            for i in 0..(nent as usize) {
+                // SAFETY: `i < nent` and pointers copied from caller list.
+                let p = unsafe { *ptrs.add(i) };
+                if p.is_null() {
+                    continue;
+                }
+                // SAFETY: aiocb remains live until completion.
+                if unsafe { aio_error(p) } == EINPROGRESS {
+                    pending = true;
+                    break;
+                }
+            }
+            if !pending {
+                break;
+            }
+            let epoch = AIO_EPOCH.load(Ordering::Acquire);
+            // SAFETY: wait on AIO_EPOCH for progress; null timeout means forever.
+            let _ = unsafe {
+                crate::pthread::syscall_cp(
+                    nr::FUTEX,
+                    (&AIO_EPOCH as *const AtomicI32) as usize,
+                    FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+                    epoch as isize as usize,
+                    0,
+                    0,
+                    0,
+                )
+            };
+        }
+    }
+    deliver_sigevent(&sev);
+    // SAFETY: free heap ctx and pointer array.
+    unsafe {
+        if !ptrs.is_null() {
+            free(ptrs.cast());
+        }
+        free(arg);
+    }
+    null_mut()
+}
+
+unsafe fn spawn_lio_notify(list: *const *mut aiocb, nent: c_int, sev: sigevent) -> c_int {
+    let n = nent.max(0) as usize;
+    let ptrs = if n == 0 {
+        null_mut()
+    } else {
+        let p = malloc(n * core::mem::size_of::<*mut aiocb>()).cast::<*mut aiocb>();
+        if p.is_null() {
+            return -1;
+        }
+        for i in 0..n {
+            // SAFETY: copy caller list entries.
+            unsafe {
+                *p.add(i) = *list.add(i);
+            }
+        }
+        p
+    };
+    let ctx = malloc(core::mem::size_of::<LioNotifyCtx>()).cast::<LioNotifyCtx>();
+    if ctx.is_null() {
+        if !ptrs.is_null() {
+            // SAFETY: free failed allocation path.
+            unsafe { free(ptrs.cast()) };
+        }
+        return -1;
+    }
+    // SAFETY: freshly allocated ctx.
+    unsafe {
+        *ctx = LioNotifyCtx { ptrs, nent, sev };
+    }
+    let mut attr = pthread_attr_t::default();
+    // SAFETY: stack attr.
+    unsafe {
+        pthread_attr_init(&mut attr);
+        pthread_attr_setdetachstate(&mut attr, PTHREAD_CREATE_DETACHED);
+    }
+    let mut tid: pthread_t = 0;
+    // SAFETY: detached worker owns ctx.
+    let rc = unsafe { pthread_create(&mut tid, &attr, Some(lio_notify_worker), ctx.cast()) };
+    // SAFETY: attr was initialized.
+    unsafe { pthread_attr_destroy(&mut attr) };
+    if rc != 0 {
+        // SAFETY: worker did not start.
+        unsafe {
+            if !ptrs.is_null() {
+                free(ptrs.cast());
+            }
+            free(ctx.cast());
+        }
+        return -1;
+    }
     0
 }
 

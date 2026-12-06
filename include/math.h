@@ -250,6 +250,52 @@ float ynf(int n, float x);
 double scalb(double x, double exp);
 float scalbf(float x, float exp);
 
+/* C23 issignaling(x): true for a signaling NaN, false otherwise.
+ *
+ * GCC 12 has no __builtin_issignaling, so the quiet bit is tested directly.
+ * The arguments are dispatched by type so no conversion quiets an sNaN.
+ * Little-endian layouts only (x86-64 and AArch64 are both little-endian). */
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "issignaling: little-endian layouts only"
+#endif
+#include <float.h>
+static __inline__ int __purelibc_issignaling_f(float x) {
+    unsigned int u;
+    __builtin_memcpy(&u, &x, sizeof u);
+    return ((u & 0x7f800000u) == 0x7f800000u) && (u & 0x007fffffu) && !(u & 0x00400000u);
+}
+static __inline__ int __purelibc_issignaling_d(double x) {
+    unsigned long long u;
+    __builtin_memcpy(&u, &x, sizeof u);
+    return ((u >> 52) & 0x7ffu) == 0x7ffu && (u & 0x000fffffffffffffull) && !(u & (1ull << 51));
+}
+static __inline__ int __purelibc_issignaling_ld(long double x) {
+#if LDBL_MANT_DIG == 64
+    /* x87 extended: 64-bit significand with explicit integer bit 63, quiet bit 62. */
+    unsigned long long sig;
+    unsigned short se;
+    __builtin_memcpy(&sig, &x, sizeof sig);
+    __builtin_memcpy(&se, (const char *)&x + 8, sizeof se);
+    return ((se & 0x7fffu) == 0x7fffu) && (sig & (1ull << 63)) && !(sig & (1ull << 62))
+        && (sig & ((1ull << 62) - 1));
+#elif LDBL_MANT_DIG == 113
+    /* IEEE binary128: 112-bit fraction, quiet bit 111 (bit 47 of the high word). */
+    unsigned long long lo, hi;
+    __builtin_memcpy(&lo, &x, sizeof lo);
+    __builtin_memcpy(&hi, (const char *)&x + 8, sizeof hi);
+    return (((hi >> 48) & 0x7fffu) == 0x7fffu) && ((hi & 0x0000ffffffffffffull) || lo)
+        && !(hi & (1ull << 47));
+#else
+    double d = (double)x;
+    return __purelibc_issignaling_d(d);
+#endif
+}
+#define issignaling(x)                                   \
+    _Generic((x),                                        \
+        float: __purelibc_issignaling_f,                 \
+        double: __purelibc_issignaling_d,                \
+        default: __purelibc_issignaling_ld)(x)
+
 #ifdef _GNU_SOURCE
 double drem(double x, double y);
 float dremf(float x, float y);

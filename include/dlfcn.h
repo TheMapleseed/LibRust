@@ -20,6 +20,13 @@ typedef struct {
     void *dli_saddr;
 } Dl_info;
 
+#ifdef _GNU_SOURCE
+/* Link-map namespace identifier (glibc dlmopen / dlinfo). */
+typedef long int Lmid_t;
+#define LM_ID_BASE 0
+#define LM_ID_NEWLM -1
+#endif
+
 void *dlopen(const char *filename, int flags);
 int dlclose(void *handle);
 void *dlsym(void *handle, const char *symbol);

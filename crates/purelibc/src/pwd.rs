@@ -3,18 +3,19 @@
 use core::ffi::{c_char, c_int};
 use core::ptr::null_mut;
 
-use purelibc_alloc::{free, malloc};
 pub use purelibc_core::pwd_grp::passwd;
 use purelibc_core::pwd_grp::{PasswdEntry, pack_cstr_into, parse_passwd_line};
 
 use crate::errno::{EINVAL, ERANGE, set_errno};
-use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_RDONLY, openat_raw};
 use crate::ffi::{SyncCell, cstr};
+use crate::owned::OwnedBytes;
+use crate::stdio::printf::fprintf;
+use crate::stdio::{FILE, fgets};
 use crate::sync::SpinLock;
 use crate::types::{size_t, uid_t};
-use crate::unistd::{close, read};
 
 const PASSWD_PATH: &core::ffi::CStr = c"/etc/passwd";
+const PASSWD_MAX: usize = 32 * 1024 * 1024;
 
 static PW_LOCK: SpinLock<()> = SpinLock::new(());
 
@@ -44,52 +45,8 @@ static PW_STATIC: SyncCell<passwd> = SyncCell::new(passwd {
 });
 static PW_STATIC_BUF: SyncCell<[u8; 2048]> = SyncCell::new([0; 2048]);
 
-struct FileBuf {
-    ptr: *mut u8,
-    len: usize,
-}
-
-impl FileBuf {
-    fn read_etc_passwd() -> Option<Self> {
-        // SAFETY: `PASSWD_PATH` is NUL-terminated.
-        let fd = unsafe { openat_raw(AT_FDCWD, PASSWD_PATH.as_ptr(), O_RDONLY | O_CLOEXEC, 0) };
-        if fd < 0 {
-            return None;
-        }
-        let cap = 256 * 1024;
-        let ptr = malloc(cap).cast::<u8>();
-        if ptr.is_null() {
-            // SAFETY: `fd` opened above.
-            let _ = unsafe { close(fd) };
-            return None;
-        }
-        let mut total = 0usize;
-        while total < cap {
-            // SAFETY: `ptr.add(total)` has `cap - total` writable bytes.
-            let n = unsafe { read(fd, ptr.add(total).cast(), cap - total) };
-            if n <= 0 {
-                break;
-            }
-            total += n as usize;
-        }
-        // SAFETY: `fd` opened above.
-        let _ = unsafe { close(fd) };
-        Some(Self { ptr, len: total })
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: `ptr` holds `len` bytes while `self` is alive.
-        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-impl Drop for FileBuf {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` came from `malloc`.
-            unsafe { free(self.ptr.cast()) };
-        }
-    }
+fn read_passwd_db() -> Result<OwnedBytes, c_int> {
+    OwnedBytes::read_path(PASSWD_PATH, 256 * 1024, PASSWD_MAX)
 }
 
 fn fill_passwd_buf(entry: &PasswdEntry<'_>, pwd: &mut passwd, buf: &mut [u8]) -> Result<(), c_int> {
@@ -113,6 +70,24 @@ fn fill_passwd_buf(entry: &PasswdEntry<'_>, pwd: &mut passwd, buf: &mut [u8]) ->
     Ok(())
 }
 
+fn lookup_passwd_in_files(
+    pred: &impl Fn(&PasswdEntry<'_>) -> bool,
+    pwd: &mut passwd,
+    slice: &mut [u8],
+) -> Result<bool, c_int> {
+    let file = read_passwd_db()?;
+    for raw_line in file.as_slice().split(|&b| b == b'\n') {
+        let Some(entry) = parse_passwd_line(raw_line) else {
+            continue;
+        };
+        if pred(&entry) {
+            fill_passwd_buf(&entry, pwd, slice)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 unsafe fn lookup_passwd_r(
     pred: impl Fn(&PasswdEntry<'_>) -> bool,
     pwd: *mut passwd,
@@ -125,24 +100,47 @@ unsafe fn lookup_passwd_r(
     }
     // SAFETY: `result` is writable.
     unsafe { *result = null_mut() };
-    let Some(file) = FileBuf::read_etc_passwd() else {
-        return 0;
-    };
-    for raw_line in file.as_slice().split(|&b| b == b'\n') {
-        let Some(entry) = parse_passwd_line(raw_line) else {
-            continue;
-        };
-        if pred(&entry) {
-            // SAFETY: `buf` is writable for `buflen` bytes and `pwd` is writable.
-            let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
-            // SAFETY: `pwd` is non-null and writable.
-            let pwd_ref = unsafe { &mut *pwd };
-            if let Err(err) = fill_passwd_buf(&entry, pwd_ref, slice) {
-                return err;
+    // SAFETY: `buf` writable for `buflen`; `pwd` writable.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+    // SAFETY: `pwd` is non-null and writable.
+    let pwd_ref = unsafe { &mut *pwd };
+
+    let mut sources = [purelibc_core::nsswitch::NssEntry {
+        source: purelibc_core::nsswitch::NssSource::Files,
+        stop_on_unavail: false,
+        stop_on_notfound: false,
+    }; purelibc_core::nsswitch::MAX_NSS_SOURCES];
+    let nsrc = crate::nss::passwd_sources(&mut sources);
+    for entry in sources.iter().take(nsrc) {
+        match entry.source {
+            purelibc_core::nsswitch::NssSource::Files
+            | purelibc_core::nsswitch::NssSource::Compat => {
+                match lookup_passwd_in_files(&pred, pwd_ref, slice) {
+                    Ok(true) => {
+                        // SAFETY: `result` writable.
+                        unsafe { *result = pwd };
+                        return 0;
+                    }
+                    Ok(false) => {
+                        if entry.stop_on_notfound {
+                            return 0;
+                        }
+                    }
+                    Err(err) => {
+                        if entry.stop_on_unavail {
+                            return err;
+                        }
+                    }
+                }
             }
-            // SAFETY: `result` is writable.
-            unsafe { *result = pwd };
-            return 0;
+            purelibc_core::nsswitch::NssSource::Dns
+            | purelibc_core::nsswitch::NssSource::Unsupported => {
+                // No in-process plugin loader — treat as unavailable and continue
+                // unless the nsswitch line demands return.
+                if entry.stop_on_unavail {
+                    return 0;
+                }
+            }
         }
     }
     0
@@ -255,9 +253,14 @@ pub extern "C" fn endpwent() {
 /// Reads next valid entry from `/etc/passwd` (`getpwent(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn getpwent() -> *mut passwd {
-    let _guard = PW_LOCK.lock();
-    let Some(file) = FileBuf::read_etc_passwd() else {
-        return null_mut();
+    // Cancellation must stay disabled while `PW_LOCK` is held across I/O.
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&PW_LOCK);
+    let file = match read_passwd_db() {
+        Ok(f) => f,
+        Err(err) => {
+            set_errno(err);
+            return null_mut();
+        }
     };
     let data = file.as_slice();
     // SAFETY: guarded by `PW_LOCK`.
@@ -284,6 +287,170 @@ pub extern "C" fn getpwent() -> *mut passwd {
     // SAFETY: guarded by `PW_LOCK`.
     unsafe { *PW_ENT_OFFSET.as_ptr() = data.len() };
     null_mut()
+}
+
+/// Reentrant `/etc/passwd` enumeration (`getpwent_r(3)`).
+///
+/// # Safety
+///
+/// `pwd`, `buf` (`buflen` bytes), and `result` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getpwent_r(
+    pwd: *mut passwd,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut passwd,
+) -> c_int {
+    if pwd.is_null() || buf.is_null() || result.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `result` writable.
+    unsafe { *result = null_mut() };
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&PW_LOCK);
+    let file = match read_passwd_db() {
+        Ok(f) => f,
+        Err(err) => return err,
+    };
+    let data = file.as_slice();
+    // SAFETY: guarded by `PW_LOCK`.
+    let mut off = unsafe { *PW_ENT_OFFSET.as_ptr() };
+    while off < data.len() {
+        let rest = &data[off..];
+        let line_len = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        let next_off = off + line_len + usize::from(off + line_len < data.len());
+        let line = &rest[..line_len];
+        off = next_off;
+        let Some(entry) = parse_passwd_line(line) else {
+            continue;
+        };
+        // SAFETY: guarded by `PW_LOCK`.
+        unsafe { *PW_ENT_OFFSET.as_ptr() = off };
+        // SAFETY: caller buffer writable.
+        let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+        // SAFETY: `pwd` writable.
+        let pwd_ref = unsafe { &mut *pwd };
+        return match fill_passwd_buf(&entry, pwd_ref, slice) {
+            Ok(()) => {
+                // SAFETY: `result` writable.
+                unsafe { *result = pwd };
+                0
+            }
+            Err(err) => err,
+        };
+    }
+    // SAFETY: guarded by `PW_LOCK`.
+    unsafe { *PW_ENT_OFFSET.as_ptr() = data.len() };
+    0
+}
+
+/// Reads the next passwd entry from an open stream (`fgetpwent_r(3)`).
+///
+/// # Safety
+///
+/// `stream` must be a live `FILE *`; `pwd`, `buf`, and `result` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fgetpwent_r(
+    stream: *mut FILE,
+    pwd: *mut passwd,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut passwd,
+) -> c_int {
+    if stream.is_null() || pwd.is_null() || buf.is_null() || result.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `result` writable.
+    unsafe { *result = null_mut() };
+    let mut line = [0 as c_char; 1024];
+    loop {
+        // SAFETY: `stream` live; `line` writable.
+        let got = unsafe { fgets(line.as_mut_ptr(), line.len() as c_int, stream) };
+        if got.is_null() {
+            return 0;
+        }
+        // SAFETY: `fgets` wrote a NUL-terminated string into `line`.
+        let bytes = unsafe { core::ffi::CStr::from_ptr(line.as_ptr()) }.to_bytes();
+        let Some(entry) = parse_passwd_line(bytes) else {
+            continue;
+        };
+        // SAFETY: caller buffer writable.
+        let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+        // SAFETY: `pwd` writable.
+        let pwd_ref = unsafe { &mut *pwd };
+        return match fill_passwd_buf(&entry, pwd_ref, slice) {
+            Ok(()) => {
+                // SAFETY: `result` writable.
+                unsafe { *result = pwd };
+                0
+            }
+            Err(err) => err,
+        };
+    }
+}
+
+/// Reads the next passwd entry from an open stream (`fgetpwent(3)`).
+///
+/// # Safety
+///
+/// `stream` must be a live `FILE *`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fgetpwent(stream: *mut FILE) -> *mut passwd {
+    let _guard = PW_LOCK.lock();
+    let mut res: *mut passwd = null_mut();
+    // SAFETY: static buffers under `PW_LOCK`; `stream` per caller.
+    let rc = unsafe {
+        fgetpwent_r(
+            stream,
+            PW_STATIC.as_ptr(),
+            PW_STATIC_BUF.as_ptr().cast(),
+            2048,
+            &mut res,
+        )
+    };
+    if rc != 0 {
+        set_errno(rc);
+        return null_mut();
+    }
+    res
+}
+
+/// Writes a passwd entry as a traditional `/etc/passwd` line (`putpwent(3)`).
+///
+/// # Safety
+///
+/// `p` must point to a readable entry with NUL-terminated string fields; `stream` is a live `FILE *`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn putpwent(p: *const passwd, stream: *mut FILE) -> c_int {
+    if p.is_null() || stream.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: `p` readable.
+    let pw = unsafe { &*p };
+    if pw.pw_name.is_null()
+        || pw.pw_passwd.is_null()
+        || pw.pw_gecos.is_null()
+        || pw.pw_dir.is_null()
+        || pw.pw_shell.is_null()
+    {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: format string and field pointers are NUL-terminated; `stream` live.
+    let n = unsafe {
+        fprintf(
+            stream,
+            c"%s:%s:%u:%u:%s:%s:%s\n".as_ptr(),
+            pw.pw_name,
+            pw.pw_passwd,
+            pw.pw_uid as core::ffi::c_uint,
+            pw.pw_gid as core::ffi::c_uint,
+            pw.pw_gecos,
+            pw.pw_dir,
+            pw.pw_shell,
+        )
+    };
+    if n < 0 { -1 } else { 0 }
 }
 
 #[cfg(test)]

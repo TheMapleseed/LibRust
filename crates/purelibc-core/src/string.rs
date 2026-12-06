@@ -66,12 +66,9 @@ pub fn casecmp_bytes_n(a: &[u8], b: &[u8], n: usize) -> c_int {
     0
 }
 
-/// Finds the first offset of `needle` inside `haystack`.
+/// Finds the first offset of `needle` inside `haystack` in linear time (Two-Way).
 pub fn memmem_offset(hay: &[u8], ndl: &[u8]) -> Option<usize> {
-    if ndl.is_empty() {
-        return Some(0);
-    }
-    hay.windows(ndl.len()).position(|w| w == ndl)
+    crate::two_way::find(hay, ndl)
 }
 
 /// Case-insensitive substring search returning byte offset inside `hay`.

@@ -140,6 +140,85 @@ int vscanf(const char *format, va_list ap);
 int vfscanf(FILE *stream, const char *format, va_list ap);
 int vsscanf(const char *str, const char *format, va_list ap);
 
+/* C99 scanf redirects (glibc ABI). */
+int __isoc99_scanf(const char *format, ...);
+int __isoc99_fscanf(FILE *stream, const char *format, ...);
+int __isoc99_sscanf(const char *str, const char *format, ...);
+int __isoc99_vscanf(const char *format, va_list ap);
+int __isoc99_vfscanf(FILE *stream, const char *format, va_list ap);
+int __isoc99_vsscanf(const char *str, const char *format, va_list ap);
+
+/* C23 scanf redirects (glibc ABI): `%i` also accepts the `0b` binary prefix. */
+int __isoc23_scanf(const char *format, ...);
+int __isoc23_fscanf(FILE *stream, const char *format, ...);
+int __isoc23_sscanf(const char *str, const char *format, ...);
+int __isoc23_vscanf(const char *format, va_list ap);
+int __isoc23_vfscanf(FILE *stream, const char *format, va_list ap);
+int __isoc23_vsscanf(const char *str, const char *format, va_list ap);
+
+/* Fortify drop-ins (also callable directly). */
+int __printf_chk(int flag, const char *format, ...);
+int __vprintf_chk(int flag, const char *format, va_list ap);
+int __fprintf_chk(FILE *stream, int flag, const char *format, ...);
+int __vfprintf_chk(FILE *stream, int flag, const char *format, va_list ap);
+int __sprintf_chk(char *s, int flag, size_t slen, const char *format, ...);
+int __vsprintf_chk(char *s, int flag, size_t slen, const char *format, va_list ap);
+int __snprintf_chk(char *s, size_t n, int flag, size_t maxlen, const char *format, ...);
+int __vsnprintf_chk(char *s, size_t n, int flag, size_t maxlen, const char *format, va_list ap);
+int __scanf_chk(int flag, const char *format, ...);
+int __fscanf_chk(FILE *stream, int flag, const char *format, ...);
+/* Second arg is `__builtin_object_size(s, 0)` (object size), not a fortify flag. */
+int __sscanf_chk(const char *s, size_t slen, const char *format, ...);
+
+#if defined(_FORTIFY_SOURCE) && _FORTIFY_SOURCE > 0 \
+    && (defined(__GNUC__) || defined(__clang__))
+#  ifndef _PURELIBC_FORTIFY_STDIO
+#  define _PURELIBC_FORTIFY_STDIO 1
+#  define _PURELIBC_FORTIFY_FLAG 1
+#  define sprintf(s, ...) \
+    __sprintf_chk(s, _PURELIBC_FORTIFY_FLAG, __builtin_object_size(s, 0), __VA_ARGS__)
+#  define vsprintf(s, fmt, ap) \
+    __vsprintf_chk(s, _PURELIBC_FORTIFY_FLAG, __builtin_object_size(s, 0), fmt, ap)
+#  define snprintf(s, n, ...) \
+    __snprintf_chk(s, n, _PURELIBC_FORTIFY_FLAG, __builtin_object_size(s, 0), __VA_ARGS__)
+#  define vsnprintf(s, n, fmt, ap) \
+    __vsnprintf_chk(s, n, _PURELIBC_FORTIFY_FLAG, __builtin_object_size(s, 0), fmt, ap)
+#  define printf(...) \
+    __printf_chk(_PURELIBC_FORTIFY_FLAG, __VA_ARGS__)
+#  define vprintf(fmt, ap) \
+    __vprintf_chk(_PURELIBC_FORTIFY_FLAG, fmt, ap)
+#  define fprintf(fp, ...) \
+    __fprintf_chk(fp, _PURELIBC_FORTIFY_FLAG, __VA_ARGS__)
+#  define vfprintf(fp, fmt, ap) \
+    __vfprintf_chk(fp, _PURELIBC_FORTIFY_FLAG, fmt, ap)
+#  define scanf(...) \
+    __scanf_chk(_PURELIBC_FORTIFY_FLAG, __VA_ARGS__)
+#  define fscanf(fp, ...) \
+    __fscanf_chk(fp, _PURELIBC_FORTIFY_FLAG, __VA_ARGS__)
+#  define sscanf(s, ...) \
+    __sscanf_chk(s, __builtin_object_size(s, 0), __VA_ARGS__)
+#  endif
+#elif !defined(_PURELIBC_ISOC99_SCANF)
+/* Without fortify, redirect to the C99 or C23 scanf entry points (glibc ABI).
+ * C23 (`_ISOC23_SOURCE`) accepts the `0b` binary prefix in `%i`. */
+#  define _PURELIBC_ISOC99_SCANF 1
+#  if __GLIBC_USE_C23_STRTOL
+#  define scanf __isoc23_scanf
+#  define fscanf __isoc23_fscanf
+#  define sscanf __isoc23_sscanf
+#  define vscanf __isoc23_vscanf
+#  define vfscanf __isoc23_vfscanf
+#  define vsscanf __isoc23_vsscanf
+#  else
+#  define scanf __isoc99_scanf
+#  define fscanf __isoc99_fscanf
+#  define sscanf __isoc99_sscanf
+#  define vscanf __isoc99_vscanf
+#  define vfscanf __isoc99_vfscanf
+#  define vsscanf __isoc99_vsscanf
+#  endif
+#endif
+
 #ifdef __cplusplus
 }
 #endif

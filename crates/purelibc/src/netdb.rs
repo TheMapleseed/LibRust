@@ -19,8 +19,7 @@ pub use purelibc_core::net::{
     NI_NUMERICSERV, addrinfo, hostent, netent, protoent, servent,
 };
 
-use crate::errno::{EINVAL, set_errno};
-use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_RDONLY, openat_raw};
+use crate::errno::{EADDRINUSE, EINVAL, ENOENT, ERANGE, get_errno, set_errno};
 use crate::ffi::{SyncCell, cstr};
 use crate::net::if_::{IF_NAMESIZE, if_indextoname, if_nametoindex};
 use crate::netinet::in_::{in_addr, in6_addr, sockaddr_in, sockaddr_in6};
@@ -29,57 +28,97 @@ use crate::sync::SpinLock;
 use crate::sys::random::getrandom;
 use crate::sys::socket::{SOCK_CLOEXEC, bind, connect, recv, sa_family_t, send, sockaddr, socket};
 use crate::types::{size_t, socklen_t};
-use crate::unistd::{close, read};
+use crate::unistd::close;
 
 const MAX_CANDIDATES: usize = 32;
 const MAX_DNS_NAMESERVERS: usize = 3;
 
-struct MallocSlice {
-    ptr: *mut u8,
-    len: usize,
-}
-
-impl MallocSlice {
-    fn read_file(path: &CStr, max_bytes: usize) -> Option<Self> {
-        // SAFETY: `path` is NUL-terminated.
-        let fd = unsafe { openat_raw(AT_FDCWD, path.as_ptr(), O_RDONLY | O_CLOEXEC, 0) };
-        if fd < 0 {
-            return None;
-        }
-        let buf = malloc(max_bytes).cast::<u8>();
-        if buf.is_null() {
-            // SAFETY: `fd` opened above.
-            let _ = unsafe { close(fd) };
-            return None;
-        }
-        let mut total = 0usize;
-        while total < max_bytes {
-            // SAFETY: `buf.add(total)` has `max_bytes - total` writable bytes.
-            let n = unsafe { read(fd, buf.add(total).cast(), max_bytes - total) };
-            if n <= 0 {
-                break;
+/// True when `family` appears locally configured (UDP connect route probe).
+fn family_configured(family: c_int) -> bool {
+    let fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if fd < 0 {
+        return false;
+    }
+    let ok = match family {
+        AF_INET => {
+            let sa = sockaddr_in {
+                sin_family: AF_INET as sa_family_t,
+                sin_port: htons_u16(53),
+                // 192.0.2.1 (TEST-NET-1); connect does not send for UDP.
+                sin_addr: in_addr {
+                    s_addr: u32::from_be_bytes([192, 0, 2, 1]),
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: `sa` is a valid `sockaddr_in`.
+            unsafe {
+                connect(
+                    fd,
+                    (&raw const sa).cast::<sockaddr>(),
+                    core::mem::size_of::<sockaddr_in>() as socklen_t,
+                ) == 0
             }
-            total += n as usize;
         }
-        // SAFETY: `fd` opened above.
-        let _ = unsafe { close(fd) };
-        Some(Self {
-            ptr: buf,
-            len: total,
-        })
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: `ptr` has `len` initialized bytes while `self` is alive.
-        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
-    }
+        AF_INET6 => {
+            let mut sa = sockaddr_in6 {
+                sin6_family: AF_INET6 as sa_family_t,
+                sin6_port: htons_u16(53),
+                sin6_flowinfo: 0,
+                sin6_addr: in6_addr { s6_addr: [0; 16] },
+                sin6_scope_id: 0,
+            };
+            // 2001:db8::1 (documentation prefix).
+            sa.sin6_addr.s6_addr[0] = 0x20;
+            sa.sin6_addr.s6_addr[1] = 0x01;
+            sa.sin6_addr.s6_addr[2] = 0x0d;
+            sa.sin6_addr.s6_addr[3] = 0xb8;
+            sa.sin6_addr.s6_addr[15] = 1;
+            // SAFETY: `sa` is a valid `sockaddr_in6`.
+            unsafe {
+                connect(
+                    fd,
+                    (&raw const sa).cast::<sockaddr>(),
+                    core::mem::size_of::<sockaddr_in6>() as socklen_t,
+                ) == 0
+            }
+        }
+        _ => false,
+    };
+    // SAFETY: `fd` is an open socket from `socket` above.
+    let _ = unsafe { close(fd) };
+    ok
 }
 
-impl Drop for MallocSlice {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` came from `malloc`.
-            unsafe { free(self.ptr.cast()) };
+/// Converts A results to IPv4-mapped IPv6 when `AI_V4MAPPED` is in effect.
+fn apply_v4mapped(addrs: &mut [ResolvedAddr; MAX_CANDIDATES], addr_cnt: &mut usize, ai_all: bool) {
+    let has_native_v6 = addrs[..*addr_cnt]
+        .iter()
+        .any(|a| matches!(a, ResolvedAddr::V6(_, _)));
+    if has_native_v6 && !ai_all {
+        // Prefer native AAAA; drop A records.
+        let mut write = 0usize;
+        for i in 0..*addr_cnt {
+            if matches!(addrs[i], ResolvedAddr::V4(_)) {
+                continue;
+            }
+            if write != i {
+                addrs[write] = addrs[i];
+            }
+            write += 1;
+        }
+        for slot in addrs.iter_mut().take(*addr_cnt).skip(write) {
+            *slot = ResolvedAddr::None;
+        }
+        *addr_cnt = write;
+        return;
+    }
+    for slot in addrs.iter_mut().take(*addr_cnt) {
+        if let ResolvedAddr::V4(ip) = *slot {
+            let mut mapped = [0u8; 16];
+            mapped[10] = 0xff;
+            mapped[11] = 0xff;
+            mapped[12..16].copy_from_slice(&ip);
+            *slot = ResolvedAddr::V6(mapped, 0);
         }
     }
 }
@@ -156,17 +195,96 @@ fn is_localhost_ascii(name: &[u8]) -> bool {
 }
 
 #[allow(clippy::undocumented_unsafe_blocks)]
-fn ephemeral_port() -> u16 {
+fn ephemeral_port() -> Option<u16> {
     let mut b = [0u8; 2];
     // SAFETY: stack buffer.
     let n = unsafe { getrandom(b.as_mut_ptr().cast(), b.len() as size_t, 0) };
-    let v = if n as usize >= 2 {
-        u16::from_ne_bytes(b)
-    } else {
-        0
-    };
+    // Signed: `getrandom` returns `-1` on error; `(n as usize) < 2` would treat
+    // that as success (`usize::MAX`) and proceed with a zeroed buffer.
+    if n < 2 {
+        // Fail closed: a fixed fallback port weakens Kaminsky mitigation.
+        return None;
+    }
+    let v = u16::from_ne_bytes(b);
     // Ephemeral range 49152–65535.
-    49152 + (v % (65535 - 49152 + 1))
+    Some(49152 + (v % (65535 - 49152 + 1)))
+}
+
+/// Bind an ephemeral source port with collision retries; fall back to kernel port 0.
+#[allow(clippy::undocumented_unsafe_blocks)]
+fn bind_ephemeral(fd: c_int, family: c_int) -> bool {
+    for _ in 0..16 {
+        let Some(sport) = ephemeral_port() else {
+            return false;
+        };
+        let rc = if family == AF_INET {
+            let bind_sa = sockaddr_in {
+                sin_family: AF_INET as sa_family_t,
+                sin_port: htons_u16(sport),
+                sin_addr: in_addr { s_addr: 0 },
+                sin_zero: [0; 8],
+            };
+            unsafe {
+                bind(
+                    fd,
+                    (&raw const bind_sa).cast(),
+                    core::mem::size_of::<sockaddr_in>() as socklen_t,
+                )
+            }
+        } else {
+            let bind_sa = sockaddr_in6 {
+                sin6_family: AF_INET6 as sa_family_t,
+                sin6_port: htons_u16(sport),
+                sin6_flowinfo: 0,
+                sin6_addr: in6_addr { s6_addr: [0; 16] },
+                sin6_scope_id: 0,
+            };
+            unsafe {
+                bind(
+                    fd,
+                    (&raw const bind_sa).cast(),
+                    core::mem::size_of::<sockaddr_in6>() as socklen_t,
+                )
+            }
+        };
+        if rc == 0 {
+            return true;
+        }
+        if get_errno() != EADDRINUSE {
+            break;
+        }
+    }
+    // Kernel-chosen ephemeral port as last resort.
+    if family == AF_INET {
+        let bind_sa = sockaddr_in {
+            sin_family: AF_INET as sa_family_t,
+            sin_port: 0,
+            sin_addr: in_addr { s_addr: 0 },
+            sin_zero: [0; 8],
+        };
+        unsafe {
+            bind(
+                fd,
+                (&raw const bind_sa).cast(),
+                core::mem::size_of::<sockaddr_in>() as socklen_t,
+            ) == 0
+        }
+    } else {
+        let bind_sa = sockaddr_in6 {
+            sin6_family: AF_INET6 as sa_family_t,
+            sin6_port: 0,
+            sin6_flowinfo: 0,
+            sin6_addr: in6_addr { s6_addr: [0; 16] },
+            sin6_scope_id: 0,
+        };
+        unsafe {
+            bind(
+                fd,
+                (&raw const bind_sa).cast(),
+                core::mem::size_of::<sockaddr_in6>() as socklen_t,
+            ) == 0
+        }
+    }
 }
 
 #[allow(clippy::undocumented_unsafe_blocks)]
@@ -245,6 +363,7 @@ fn take_dns_canon(src: &[u8], src_len: usize, dest: &mut [u8], dest_len: &mut us
 fn send_dns_tcp(
     ns: ResolvedAddr,
     pkt: &[u8],
+    qname: &[u8],
     txid: u16,
     qtype: u16,
     out: &mut [ResolvedAddr; MAX_CANDIDATES],
@@ -288,17 +407,37 @@ fn send_dns_tcp(
         return Ok(false);
     }
     let mut hdr = [0u8; 2];
-    // SAFETY: `hdr` writable.
-    if unsafe { recv(fd, hdr.as_mut_ptr().cast(), 2, 0) } != 2 {
-        let _ = unsafe { close(fd) };
-        return Ok(false);
+    let mut hdr_got = 0usize;
+    while hdr_got < 2 {
+        let mut pfd_h = pollfd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd_h` writable.
+        if unsafe { poll(&mut pfd_h, 1, 3000) } <= 0 {
+            let _ = unsafe { close(fd) };
+            return Ok(false);
+        }
+        // SAFETY: remainder of `hdr` is writable.
+        let n = unsafe { recv(fd, hdr.as_mut_ptr().add(hdr_got).cast(), 2 - hdr_got, 0) };
+        if n <= 0 {
+            let _ = unsafe { close(fd) };
+            return Ok(false);
+        }
+        hdr_got += n as usize;
     }
     let resp_len = u16::from_be_bytes(hdr) as usize;
-    if resp_len == 0 || resp_len > 4096 {
+    // RFC 1035 TCP framing: length is a u16, so up to 65535 octets.
+    if resp_len == 0 {
         let _ = unsafe { close(fd) };
         return Ok(false);
     }
-    let mut resp = [0u8; 4096];
+    let resp_buf = malloc(resp_len).cast::<u8>();
+    if resp_buf.is_null() {
+        let _ = unsafe { close(fd) };
+        return Err(EAI_MEMORY);
+    }
     let mut got = 0usize;
     while got < resp_len {
         let mut pfd2 = pollfd {
@@ -309,7 +448,7 @@ fn send_dns_tcp(
         if unsafe { poll(&mut pfd2, 1, 3000) } <= 0 {
             break;
         }
-        let n = unsafe { recv(fd, resp.as_mut_ptr().add(got).cast(), resp_len - got, 0) };
+        let n = unsafe { recv(fd, resp_buf.add(got).cast(), resp_len - got, 0) };
         if n <= 0 {
             break;
         }
@@ -317,15 +456,19 @@ fn send_dns_tcp(
     }
     let _ = unsafe { close(fd) };
     if got < resp_len {
+        unsafe { free(resp_buf.cast()) };
         return Ok(false);
     }
+    // SAFETY: `resp_buf` holds `resp_len` bytes just received.
+    let resp = unsafe { core::slice::from_raw_parts(resp_buf, resp_len) };
     let mut recs = [ResolvedAddr::None; 16];
     let mut cbuf = [0u8; 256];
     let mut clen = 0usize;
-    match decode_dns_response_ex(
-        &resp[..resp_len],
+    let decoded = match decode_dns_response_ex(
+        resp,
         txid,
         qtype,
+        Some(qname),
         &mut recs,
         &mut cbuf,
         &mut clen,
@@ -336,7 +479,10 @@ fn send_dns_tcp(
         }
         DnsStatus::NxDomain => Err(EAI_NONAME),
         DnsStatus::TryAgain | DnsStatus::Truncated | DnsStatus::Fail => Ok(false),
-    }
+    };
+    // SAFETY: `resp_buf` was allocated above for this response.
+    unsafe { free(resp_buf.cast()) };
+    decoded
 }
 
 #[allow(
@@ -368,41 +514,9 @@ fn send_dns_udp(
     }
 
     // Explicit ephemeral source port (Kaminsky: port + txid entropy).
-    let sport = ephemeral_port();
-    let bind_rc = if family == AF_INET {
-        let bind_sa = sockaddr_in {
-            sin_family: AF_INET as sa_family_t,
-            sin_port: htons_u16(sport),
-            sin_addr: in_addr { s_addr: 0 },
-            sin_zero: [0; 8],
-        };
-        unsafe {
-            bind(
-                fd,
-                (&raw const bind_sa).cast(),
-                core::mem::size_of::<sockaddr_in>() as socklen_t,
-            )
-        }
-    } else {
-        let bind_sa = sockaddr_in6 {
-            sin6_family: AF_INET6 as sa_family_t,
-            sin6_port: htons_u16(sport),
-            sin6_flowinfo: 0,
-            sin6_addr: in6_addr { s6_addr: [0; 16] },
-            sin6_scope_id: 0,
-        };
-        // SAFETY: `bind_sa` is a valid IPv6 sockaddr for this socket.
-        unsafe {
-            bind(
-                fd,
-                (&raw const bind_sa).cast(),
-                core::mem::size_of::<sockaddr_in6>() as socklen_t,
-            )
-        }
-    };
-    if bind_rc != 0 {
-        // Fall back to kernel-chosen port.
-        let _ = bind_rc;
+    if !bind_ephemeral(fd, family) {
+        let _ = unsafe { close(fd) };
+        return Ok(false);
     }
 
     // Connect so the kernel drops replies from anyone other than this nameserver.
@@ -441,6 +555,7 @@ fn send_dns_udp(
             &resp[..n as usize],
             txid,
             qtype,
+            Some(qname),
             &mut recs,
             &mut cbuf,
             &mut clen,
@@ -459,6 +574,7 @@ fn send_dns_udp(
                 return send_dns_tcp(
                     ns,
                     &pkt[..pkt_len],
+                    qname,
                     txid,
                     qtype,
                     out,
@@ -485,7 +601,7 @@ fn query_dns_nameservers(
 ) -> c_int {
     let mut ns_list = [ResolvedAddr::None; MAX_DNS_NAMESERVERS];
     let mut ns_cnt = 0usize;
-    if let Some(resolv) = MallocSlice::read_file(c"/etc/resolv.conf", 8192) {
+    if let Some(resolv) = crate::owned::OwnedBytes::read_path_opt(c"/etc/resolv.conf", 8192) {
         ns_cnt = parse_resolv_conf(resolv.as_slice(), &mut ns_list);
     }
     if ns_cnt == 0 {
@@ -493,18 +609,26 @@ fn query_dns_nameservers(
         ns_cnt = 1;
     }
 
-    // Independent random transaction IDs (not clock/pid-derived). Fail closed
-    // if the kernel cannot provide entropy — never fall back to txid 0.
-    let mut id_bytes = [0u8; 2];
+    // Independent random transaction IDs per query (A and AAAA are uncorrelated).
+    // Fail closed if the kernel cannot provide entropy.
+    let mut id_bytes = [0u8; 4];
     // SAFETY: `id_bytes` is a writable stack buffer.
     let n = unsafe { getrandom(id_bytes.as_mut_ptr().cast(), id_bytes.len() as size_t, 0) };
-    if (n as usize) < id_bytes.len() {
+    // Signed compare so `-1` (error) fails closed instead of casting to `usize::MAX`.
+    if n < id_bytes.len() as isize {
         return EAI_AGAIN;
     }
-    let base_id = {
-        let v = u16::from_ne_bytes(id_bytes);
-        if v == 0 { 0xA5A5 } else { v }
-    };
+    let mut a_id = u16::from_ne_bytes([id_bytes[0], id_bytes[1]]);
+    let mut aaaa_id = u16::from_ne_bytes([id_bytes[2], id_bytes[3]]);
+    if a_id == 0 {
+        a_id = 0xA5A5;
+    }
+    if aaaa_id == 0 {
+        aaaa_id = 0x5A5A;
+    }
+    if aaaa_id == a_id {
+        aaaa_id = aaaa_id.wrapping_add(0x9E37);
+    }
 
     let mut any_nxdomain = false;
     let mut any_fail = false;
@@ -512,16 +636,12 @@ fn query_dns_nameservers(
     // (each NS does ≤2 UDP attempts at ≤1.2s plus optional TCP).
     for (idx, &ns) in ns_list.iter().take(ns_cnt.min(2)).enumerate() {
         let mut answered = false;
+        // Mix nameserver index without correlating A and AAAA.
+        let q_a = a_id.wrapping_add((idx as u16).wrapping_mul(0x9E37));
+        let q_aaaa = aaaa_id.wrapping_add((idx as u16).wrapping_mul(0x85EB));
         if want_v4 {
             match send_dns_udp(
-                ns,
-                host,
-                DNS_TYPE_A,
-                base_id.wrapping_add((idx as u16).wrapping_mul(2)),
-                out,
-                out_len,
-                canon_out,
-                canon_len,
+                ns, host, DNS_TYPE_A, q_a, out, out_len, canon_out, canon_len,
             ) {
                 Ok(found) => answered |= found,
                 Err(EAI_NONAME) => any_nxdomain = true,
@@ -533,7 +653,7 @@ fn query_dns_nameservers(
                 ns,
                 host,
                 DNS_TYPE_AAAA,
-                base_id.wrapping_add((idx as u16).wrapping_mul(2).wrapping_add(1)),
+                q_aaaa,
                 out,
                 out_len,
                 canon_out,
@@ -712,7 +832,9 @@ pub unsafe extern "C" fn getaddrinfo(
                 p
             } else if (hint.ai_flags & AI_NUMERICSERV) != 0 {
                 return EAI_NONAME;
-            } else if let Some(services) = MallocSlice::read_file(c"/etc/services", 512 * 1024) {
+            } else if let Some(services) =
+                crate::owned::OwnedBytes::read_path_opt(c"/etc/services", 512 * 1024)
+            {
                 if let Some((p, st, pr)) =
                     lookup_services(services.as_slice(), sb, hint.ai_socktype, hint.ai_protocol)
                 {
@@ -732,8 +854,20 @@ pub unsafe extern "C" fn getaddrinfo(
         }
     };
 
-    let want_v4 = hint.ai_family == AF_UNSPEC || hint.ai_family == AF_INET;
-    let want_v6 = hint.ai_family == AF_UNSPEC || hint.ai_family == AF_INET6;
+    let mut want_v4 = hint.ai_family == AF_UNSPEC || hint.ai_family == AF_INET;
+    let mut want_v6 = hint.ai_family == AF_UNSPEC || hint.ai_family == AF_INET6;
+    let v4mapped = hint.ai_family == AF_INET6 && (hint.ai_flags & AI_V4MAPPED) != 0;
+    let ai_all = (hint.ai_flags & AI_ALL) != 0;
+    if (hint.ai_flags & AI_ADDRCONFIG) != 0 {
+        if !family_configured(AF_INET) {
+            want_v4 = false;
+        }
+        if !family_configured(AF_INET6) {
+            want_v6 = false;
+        }
+    }
+    // `AI_V4MAPPED` may still need A-record queries even when only AF_INET6 is requested.
+    let dns_want_v4 = want_v4 || v4mapped;
 
     let mut addrs = [ResolvedAddr::None; MAX_CANDIDATES];
     let mut addr_cnt = 0usize;
@@ -790,22 +924,76 @@ pub unsafe extern "C" fn getaddrinfo(
                 } else if (hint.ai_flags & AI_NUMERICHOST) != 0 {
                     return EAI_NONAME;
                 } else {
-                    if let Some(hosts_file) = MallocSlice::read_file(c"/etc/hosts", 64 * 1024) {
-                        let mut raw_hosts = [ResolvedAddr::None; 16];
-                        let hcnt = lookup_hosts(
-                            hosts_file.as_slice(),
-                            host,
-                            hint.ai_family,
-                            &mut raw_hosts,
-                        );
-                        for &rec in raw_hosts.iter().take(hcnt) {
-                            push_unique(&mut addrs, &mut addr_cnt, rec);
+                    let mut sources = [purelibc_core::nsswitch::NssEntry {
+                        source: purelibc_core::nsswitch::NssSource::Files,
+                        stop_on_unavail: false,
+                        stop_on_notfound: false,
+                    };
+                        purelibc_core::nsswitch::MAX_NSS_SOURCES];
+                    let nsrc = crate::nss::hosts_sources(&mut sources);
+                    let mut last_dns_rc = 0;
+                    for nss_ent in sources.iter().take(nsrc) {
+                        if addr_cnt != 0 {
+                            break;
                         }
-                        if (hint.ai_flags & AI_CANONNAME) != 0
-                            && let Some(n) =
-                                lookup_hosts_canon(hosts_file.as_slice(), host, &mut canon_buf)
-                        {
-                            canon_len = n;
+                        match nss_ent.source {
+                            purelibc_core::nsswitch::NssSource::Files
+                            | purelibc_core::nsswitch::NssSource::Compat => {
+                                if let Some(hosts_file) = crate::owned::OwnedBytes::read_path_opt(
+                                    c"/etc/hosts",
+                                    64 * 1024,
+                                ) {
+                                    let mut raw_hosts = [ResolvedAddr::None; 16];
+                                    let hcnt = lookup_hosts(
+                                        hosts_file.as_slice(),
+                                        host,
+                                        hint.ai_family,
+                                        &mut raw_hosts,
+                                    );
+                                    for &rec in raw_hosts.iter().take(hcnt) {
+                                        push_unique(&mut addrs, &mut addr_cnt, rec);
+                                    }
+                                    if (hint.ai_flags & AI_CANONNAME) != 0
+                                        && let Some(n) = lookup_hosts_canon(
+                                            hosts_file.as_slice(),
+                                            host,
+                                            &mut canon_buf,
+                                        )
+                                    {
+                                        canon_len = n;
+                                    }
+                                } else if nss_ent.stop_on_unavail {
+                                    return EAI_AGAIN;
+                                }
+                                if addr_cnt == 0 && nss_ent.stop_on_notfound {
+                                    break;
+                                }
+                            }
+                            purelibc_core::nsswitch::NssSource::Dns => {
+                                let rc = query_dns_nameservers(
+                                    host,
+                                    dns_want_v4,
+                                    want_v6,
+                                    &mut addrs,
+                                    &mut addr_cnt,
+                                    &mut canon_buf,
+                                    &mut canon_len,
+                                );
+                                last_dns_rc = rc;
+                                if addr_cnt == 0 {
+                                    if rc != 0 && nss_ent.stop_on_unavail {
+                                        return rc;
+                                    }
+                                    if nss_ent.stop_on_notfound {
+                                        break;
+                                    }
+                                }
+                            }
+                            purelibc_core::nsswitch::NssSource::Unsupported => {
+                                if nss_ent.stop_on_unavail {
+                                    break;
+                                }
+                            }
                         }
                     }
                     if addr_cnt == 0 && is_localhost_ascii(host) {
@@ -822,19 +1010,8 @@ pub unsafe extern "C" fn getaddrinfo(
                             push_unique(&mut addrs, &mut addr_cnt, ResolvedAddr::V6(lo6, 0));
                         }
                     }
-                    if addr_cnt == 0 {
-                        let rc = query_dns_nameservers(
-                            host,
-                            want_v4,
-                            want_v6,
-                            &mut addrs,
-                            &mut addr_cnt,
-                            &mut canon_buf,
-                            &mut canon_len,
-                        );
-                        if rc != 0 && addr_cnt == 0 {
-                            return rc;
-                        }
+                    if addr_cnt == 0 && last_dns_rc != 0 {
+                        return last_dns_rc;
                     }
                 }
             }
@@ -845,6 +1022,10 @@ pub unsafe extern "C" fn getaddrinfo(
                 canon_len = host.len();
             }
         }
+    }
+
+    if v4mapped {
+        apply_v4mapped(&mut addrs, &mut addr_cnt, ai_all);
     }
 
     if addr_cnt == 0 {
@@ -986,7 +1167,8 @@ pub unsafe extern "C" fn getnameinfo(
         let mut resolved = false;
         let mut host_buf = [0u8; 256];
         if (flags & NI_NUMERICHOST) == 0
-            && let Some(hosts_file) = MallocSlice::read_file(c"/etc/hosts", 64 * 1024)
+            && let Some(hosts_file) =
+                crate::owned::OwnedBytes::read_path_opt(c"/etc/hosts", 64 * 1024)
             && let Some(n) = reverse_hosts(hosts_file.as_slice(), host_addr, &mut host_buf)
         {
             let slice = if (flags & NI_NOFQDN) != 0
@@ -1057,7 +1239,8 @@ pub unsafe extern "C" fn getnameinfo(
         let mut svc_buf = [0u8; 64];
         let is_udp = (flags & NI_DGRAM) != 0;
         if (flags & NI_NUMERICSERV) == 0
-            && let Some(services) = MallocSlice::read_file(c"/etc/services", 512 * 1024)
+            && let Some(services) =
+                crate::owned::OwnedBytes::read_path_opt(c"/etc/services", 512 * 1024)
             && let Some(n) = reverse_services(services.as_slice(), port, is_udp, &mut svc_buf)
         {
             if let Err(e) = copy_c_slice_checked(&svc_buf[..n], serv, servlen) {
@@ -1116,18 +1299,18 @@ impl EtcCursor {
         self.stayopen = stayopen;
         self.pos = 0;
         if self.buf.is_null()
-            && let Some(data) = MallocSlice::read_file(path, max_bytes)
+            && let Some(data) = crate::owned::OwnedBytes::read_path_opt(path, max_bytes)
         {
-            self.buf = data.ptr;
-            self.len = data.len;
-            core::mem::forget(data);
+            let (ptr, len) = data.into_raw();
+            self.buf = ptr;
+            self.len = len;
         }
     }
 
     fn close(&mut self) {
         if !self.buf.is_null() {
-            // SAFETY: `self.buf` came from `MallocSlice::read_file`.
-            unsafe { free(self.buf.cast()) };
+            // SAFETY: `self.buf` came from `OwnedBytes::into_raw`.
+            drop(unsafe { crate::owned::OwnedBytes::from_raw(self.buf, self.len) });
             self.buf = null_mut();
         }
         self.len = 0;
@@ -1137,10 +1320,10 @@ impl EtcCursor {
 
     fn next_line(&mut self, path: &CStr, max_bytes: usize) -> Option<&[u8]> {
         if self.buf.is_null() {
-            let data = MallocSlice::read_file(path, max_bytes)?;
-            self.buf = data.ptr;
-            self.len = data.len;
-            core::mem::forget(data);
+            let data = crate::owned::OwnedBytes::read_path_opt(path, max_bytes)?;
+            let (ptr, len) = data.into_raw();
+            self.buf = ptr;
+            self.len = len;
             self.pos = 0;
         }
         while self.pos < self.len {
@@ -1268,6 +1451,444 @@ pub extern "C" fn sethostent(stayopen: c_int) {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn endhostent() {
     HOST_CUR.lock().close();
+}
+
+/// Host lookup error: host not found (`HOST_NOT_FOUND`).
+pub const HOST_NOT_FOUND: c_int = 1;
+/// Host lookup error: try again (`TRY_AGAIN`).
+pub const TRY_AGAIN: c_int = 2;
+/// Host lookup error: non-recoverable (`NO_RECOVERY`).
+pub const NO_RECOVERY: c_int = 3;
+/// Host lookup error: no address (`NO_DATA` / `NO_ADDRESS`).
+pub const NO_DATA: c_int = 4;
+/// Alias for [`NO_DATA`].
+pub const NO_ADDRESS: c_int = NO_DATA;
+
+static H_ERRNO: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+/// Returns a pointer to the process-global `h_errno` (`__h_errno_location`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn __h_errno_location() -> *mut c_int {
+    H_ERRNO.as_ptr()
+}
+
+fn set_h_errno(v: c_int) {
+    H_ERRNO.store(v, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Resolves `name` via `getaddrinfo` into a static `hostent` (`gethostbyname(3)`).
+///
+/// # Safety
+///
+/// `name` must be a valid NUL-terminated string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn gethostbyname(name: *const c_char) -> *mut hostent {
+    if name.is_null() {
+        set_h_errno(HOST_NOT_FOUND);
+        return null_mut();
+    }
+    // POSIX/glibc `gethostbyname` is IPv4-only; never return AF_INET6 (overflow hazard).
+    let hints = addrinfo {
+        ai_flags: AI_ADDRCONFIG,
+        ai_family: AF_INET,
+        ai_socktype: SOCK_STREAM,
+        ai_protocol: 0,
+        ai_addrlen: 0,
+        ai_addr: null_mut(),
+        ai_canonname: null_mut(),
+        ai_next: null_mut(),
+    };
+    let mut res: *mut addrinfo = null_mut();
+    // SAFETY: `name` is NUL-terminated; `res` out-param.
+    let rc = unsafe { getaddrinfo(name, null_mut(), &hints, &mut res) };
+    if rc != 0 || res.is_null() {
+        set_h_errno(match rc {
+            EAI_AGAIN => TRY_AGAIN,
+            EAI_FAIL => NO_RECOVERY,
+            EAI_NODATA | EAI_ADDRFAMILY => NO_DATA,
+            _ => HOST_NOT_FOUND,
+        });
+        return null_mut();
+    }
+    // SAFETY: `res` from getaddrinfo.
+    let mut ai = res;
+    let mut chosen: *mut addrinfo = null_mut();
+    while !ai.is_null() {
+        // SAFETY: linked list from getaddrinfo.
+        let fam = unsafe { (*ai).ai_family };
+        if fam == AF_INET {
+            chosen = ai;
+            break;
+        }
+        // SAFETY: linked list from getaddrinfo.
+        ai = unsafe { (*ai).ai_next };
+    }
+    if chosen.is_null() {
+        // SAFETY: free list.
+        unsafe { freeaddrinfo(res) };
+        set_h_errno(NO_DATA);
+        return null_mut();
+    }
+    // SAFETY: static POSIX hostent buffer.
+    let hb = unsafe { &mut *HOST_BUF.as_ptr() };
+    // SAFETY: chosen entry valid until freeaddrinfo; AF_INET only.
+    let (raw_addr, cname) = unsafe {
+        let addr = (*chosen).ai_addr;
+        let mut raw = [0u8; 16];
+        let sin = addr.cast::<sockaddr_in>();
+        raw[..4].copy_from_slice(&(*sin).sin_addr.s_addr.to_ne_bytes());
+        let cname = if !(*chosen).ai_canonname.is_null() {
+            (*chosen).ai_canonname
+        } else {
+            name
+        };
+        (raw, cname)
+    };
+    let atype = AF_INET;
+    let alen = 4;
+    // SAFETY: copy C string into static buffer.
+    let cname_bytes = unsafe { CStr::from_ptr(cname) }.to_bytes();
+    hb.addr_bytes = raw_addr;
+    hb.addr_list[0] = hb.addr_bytes.as_mut_ptr().cast();
+    hb.addr_list[1] = null_mut();
+    hb.ent.h_name = copy_cstr_buf(&mut hb.name, cname_bytes);
+    hb.aliases_ptrs[0] = null_mut();
+    hb.ent.h_aliases = hb.aliases_ptrs.as_mut_ptr();
+    hb.ent.h_addrtype = atype;
+    hb.ent.h_length = alen;
+    hb.ent.h_addr_list = hb.addr_list.as_mut_ptr();
+    // SAFETY: free temporary list after copying into static buffer.
+    unsafe { freeaddrinfo(res) };
+    set_h_errno(0);
+    &raw mut hb.ent
+}
+
+/// Resolves address `addr` of length `len` / type `type_` (`gethostbyaddr(3)`).
+///
+/// # Safety
+///
+/// `addr` must point to `len` readable address bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn gethostbyaddr(
+    addr: *const core::ffi::c_void,
+    len: socklen_t,
+    type_: c_int,
+) -> *mut hostent {
+    if addr.is_null() || len == 0 {
+        set_h_errno(HOST_NOT_FOUND);
+        return null_mut();
+    }
+    let mut host_buf = [0u8; NI_MAXHOST];
+    let mut sa_storage = [0u8; 128];
+    let (sa_ptr, sa_len) = if type_ == AF_INET && len >= 4 {
+        // SAFETY: write sockaddr_in into storage.
+        let sin = sa_storage.as_mut_ptr().cast::<sockaddr_in>();
+        // SAFETY: write sockaddr_in into local storage from caller address bytes.
+        unsafe {
+            core::ptr::write_bytes(sin.cast::<u8>(), 0, core::mem::size_of::<sockaddr_in>());
+            (*sin).sin_family = AF_INET as sa_family_t;
+            let mut a = [0u8; 4];
+            core::ptr::copy_nonoverlapping(addr.cast::<u8>(), a.as_mut_ptr(), 4);
+            (*sin).sin_addr.s_addr = u32::from_ne_bytes(a);
+        }
+        (
+            sa_storage.as_ptr().cast::<sockaddr>(),
+            core::mem::size_of::<sockaddr_in>() as socklen_t,
+        )
+    } else if type_ == AF_INET6 && len >= 16 {
+        let sin6 = sa_storage.as_mut_ptr().cast::<sockaddr_in6>();
+        // SAFETY: write sockaddr_in6 into local storage from caller address bytes.
+        unsafe {
+            core::ptr::write_bytes(sin6.cast::<u8>(), 0, core::mem::size_of::<sockaddr_in6>());
+            (*sin6).sin6_family = AF_INET6 as sa_family_t;
+            core::ptr::copy_nonoverlapping(
+                addr.cast::<u8>(),
+                (*sin6).sin6_addr.s6_addr.as_mut_ptr(),
+                16,
+            );
+        }
+        (
+            sa_storage.as_ptr().cast::<sockaddr>(),
+            core::mem::size_of::<sockaddr_in6>() as socklen_t,
+        )
+    } else {
+        set_h_errno(HOST_NOT_FOUND);
+        return null_mut();
+    };
+    // SAFETY: sockaddr built above; host_buf writable.
+    let rc = unsafe {
+        getnameinfo(
+            sa_ptr,
+            sa_len,
+            host_buf.as_mut_ptr().cast(),
+            host_buf.len() as socklen_t,
+            null_mut(),
+            0,
+            0,
+        )
+    };
+    if rc != 0 {
+        set_h_errno(HOST_NOT_FOUND);
+        return null_mut();
+    }
+    // SAFETY: host_buf NUL-terminated by getnameinfo.
+    unsafe { gethostbyname(host_buf.as_ptr().cast()) }
+}
+
+fn pack_hostent_ipv4(
+    ret: &mut hostent,
+    buf: &mut [u8],
+    name_bytes: &[u8],
+    addr4: [u8; 4],
+) -> Result<(), c_int> {
+    let ptr_size = core::mem::size_of::<*mut c_char>();
+    let base_addr = buf.as_ptr() as usize;
+    let align = (ptr_size - (base_addr % ptr_size)) % ptr_size;
+    // Layout: [align][aliases:1null][addr_list:2ptrs][addr4][name]
+    let need_ptrs = align + ptr_size + 2 * ptr_size;
+    let need_total = need_ptrs + 4 + name_bytes.len() + 1;
+    if need_total > buf.len() {
+        return Err(ERANGE);
+    }
+    let base = buf.as_mut_ptr();
+    // SAFETY: `align` keeps pointer arrays aligned inside `buf`.
+    let aliases = unsafe { base.add(align).cast::<*mut c_char>() };
+    // SAFETY: second pointer array immediately after aliases (1 slot).
+    let addr_list = unsafe { base.add(align + ptr_size).cast::<*mut c_char>() };
+    let addr_off = align + ptr_size + 2 * ptr_size;
+    let name_off = addr_off + 4;
+    // SAFETY: offsets computed to fit in `buf`.
+    unsafe {
+        *aliases = null_mut();
+        core::ptr::copy_nonoverlapping(addr4.as_ptr(), base.add(addr_off), 4);
+        *addr_list = base.add(addr_off).cast();
+        *addr_list.add(1) = null_mut();
+        core::ptr::copy_nonoverlapping(name_bytes.as_ptr(), base.add(name_off), name_bytes.len());
+        *base.add(name_off + name_bytes.len()) = 0;
+        ret.h_name = base.add(name_off).cast();
+        ret.h_aliases = aliases;
+        ret.h_addrtype = AF_INET;
+        ret.h_length = 4;
+        ret.h_addr_list = addr_list;
+    }
+    Ok(())
+}
+
+/// Reentrant IPv4 host lookup (`gethostbyname_r(3)`).
+///
+/// # Safety
+///
+/// `name` must be NUL-terminated; `ret`, `buf` (`buflen` bytes), `result`, and `h_errnop`
+/// must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn gethostbyname_r(
+    name: *const c_char,
+    ret: *mut hostent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut hostent,
+    h_errnop: *mut c_int,
+) -> c_int {
+    if ret.is_null() || buf.is_null() || result.is_null() || h_errnop.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: out-params are writable.
+    unsafe {
+        *result = null_mut();
+        *h_errnop = HOST_NOT_FOUND;
+    }
+    if name.is_null() {
+        return 0;
+    }
+    let hints = addrinfo {
+        ai_flags: AI_ADDRCONFIG,
+        ai_family: AF_INET,
+        ai_socktype: SOCK_STREAM,
+        ai_protocol: 0,
+        ai_addrlen: 0,
+        ai_addr: null_mut(),
+        ai_canonname: null_mut(),
+        ai_next: null_mut(),
+    };
+    let mut res: *mut addrinfo = null_mut();
+    // SAFETY: `name` NUL-terminated; `res` out-param.
+    let rc = unsafe { getaddrinfo(name, null_mut(), &hints, &mut res) };
+    if rc != 0 || res.is_null() {
+        // SAFETY: `h_errnop` writable.
+        unsafe {
+            *h_errnop = match rc {
+                EAI_AGAIN => TRY_AGAIN,
+                EAI_FAIL => NO_RECOVERY,
+                EAI_NODATA | EAI_ADDRFAMILY => NO_DATA,
+                _ => HOST_NOT_FOUND,
+            };
+        }
+        return 0;
+    }
+    let mut ai = res;
+    let mut chosen: *mut addrinfo = null_mut();
+    while !ai.is_null() {
+        // SAFETY: linked list from getaddrinfo.
+        if unsafe { (*ai).ai_family } == AF_INET {
+            chosen = ai;
+            break;
+        }
+        // SAFETY: walk list.
+        ai = unsafe { (*ai).ai_next };
+    }
+    if chosen.is_null() {
+        // SAFETY: free temporary list.
+        unsafe { freeaddrinfo(res) };
+        // SAFETY: writable.
+        unsafe { *h_errnop = NO_DATA };
+        return 0;
+    }
+    // SAFETY: chosen AF_INET entry valid until freeaddrinfo.
+    let (addr4, cname_bytes) = unsafe {
+        let sin = (*chosen).ai_addr.cast::<sockaddr_in>();
+        let a = (*sin).sin_addr.s_addr.to_ne_bytes();
+        let cname = if !(*chosen).ai_canonname.is_null() {
+            CStr::from_ptr((*chosen).ai_canonname).to_bytes()
+        } else {
+            CStr::from_ptr(name).to_bytes()
+        };
+        (a, cname)
+    };
+    // SAFETY: `buf` writable for `buflen`.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+    // SAFETY: `ret` writable.
+    let ret_ref = unsafe { &mut *ret };
+    if let Err(err) = pack_hostent_ipv4(ret_ref, slice, cname_bytes, addr4) {
+        // SAFETY: free temporary list.
+        unsafe { freeaddrinfo(res) };
+        // SAFETY: writable.
+        unsafe { *h_errnop = NO_RECOVERY };
+        return err;
+    }
+    // SAFETY: free temporary list after packing.
+    unsafe { freeaddrinfo(res) };
+    // SAFETY: out-params writable.
+    unsafe {
+        *h_errnop = 0;
+        *result = ret;
+    }
+    0
+}
+
+/// Reentrant reverse host lookup (`gethostbyaddr_r(3)`).
+///
+/// # Safety
+///
+/// `addr` must point to `len` readable address bytes; `ret`, `buf`, `result`, and `h_errnop`
+/// must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn gethostbyaddr_r(
+    addr: *const core::ffi::c_void,
+    len: socklen_t,
+    type_: c_int,
+    ret: *mut hostent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut hostent,
+    h_errnop: *mut c_int,
+) -> c_int {
+    if ret.is_null() || buf.is_null() || result.is_null() || h_errnop.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: out-params writable.
+    unsafe {
+        *result = null_mut();
+        *h_errnop = HOST_NOT_FOUND;
+    }
+    if addr.is_null() || len == 0 {
+        return 0;
+    }
+    let mut host_buf = [0u8; NI_MAXHOST];
+    let mut sa_storage = [0u8; 128];
+    let (sa_ptr, sa_len) = if type_ == AF_INET && len >= 4 {
+        let sin = sa_storage.as_mut_ptr().cast::<sockaddr_in>();
+        // SAFETY: local sockaddr_in written from caller bytes.
+        unsafe {
+            core::ptr::write_bytes(sin.cast::<u8>(), 0, core::mem::size_of::<sockaddr_in>());
+            (*sin).sin_family = AF_INET as sa_family_t;
+            let mut a = [0u8; 4];
+            core::ptr::copy_nonoverlapping(addr.cast::<u8>(), a.as_mut_ptr(), 4);
+            (*sin).sin_addr.s_addr = u32::from_ne_bytes(a);
+        }
+        (
+            sa_storage.as_ptr().cast::<sockaddr>(),
+            core::mem::size_of::<sockaddr_in>() as socklen_t,
+        )
+    } else if type_ == AF_INET6 && len >= 16 {
+        let sin6 = sa_storage.as_mut_ptr().cast::<sockaddr_in6>();
+        // SAFETY: local sockaddr_in6 written from caller bytes.
+        unsafe {
+            core::ptr::write_bytes(sin6.cast::<u8>(), 0, core::mem::size_of::<sockaddr_in6>());
+            (*sin6).sin6_family = AF_INET6 as sa_family_t;
+            core::ptr::copy_nonoverlapping(
+                addr.cast::<u8>(),
+                (*sin6).sin6_addr.s6_addr.as_mut_ptr(),
+                16,
+            );
+        }
+        (
+            sa_storage.as_ptr().cast::<sockaddr>(),
+            core::mem::size_of::<sockaddr_in6>() as socklen_t,
+        )
+    } else {
+        return 0;
+    };
+    // SAFETY: sockaddr built above; host_buf writable.
+    let rc = unsafe {
+        getnameinfo(
+            sa_ptr,
+            sa_len,
+            host_buf.as_mut_ptr().cast(),
+            host_buf.len() as socklen_t,
+            null_mut(),
+            0,
+            0,
+        )
+    };
+    if rc != 0 {
+        return 0;
+    }
+    // SAFETY: host_buf NUL-terminated; forward to reentrant forward lookup.
+    unsafe { gethostbyname_r(host_buf.as_ptr().cast(), ret, buf, buflen, result, h_errnop) }
+}
+
+/// Returns a static string for `h_errno` values (`hstrerror(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn hstrerror(err: c_int) -> *const c_char {
+    match err {
+        0 => c"Success".as_ptr(),
+        HOST_NOT_FOUND => c"Unknown host".as_ptr(),
+        TRY_AGAIN => c"Host name lookup failure".as_ptr(),
+        NO_RECOVERY => c"Unknown server error".as_ptr(),
+        NO_DATA => c"No address associated with name".as_ptr(),
+        _ => c"Unknown resolver error".as_ptr(),
+    }
+}
+
+/// Prints `h_errno` message to stderr (`herror(3)`).
+///
+/// # Safety
+///
+/// `s`, if non-null, must be NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn herror(s: *const c_char) {
+    let err = H_ERRNO.load(core::sync::atomic::Ordering::Relaxed);
+    let msg = hstrerror(err);
+    if !s.is_null() {
+        // SAFETY: `s` is NUL-terminated per caller contract; stderr fd 2.
+        let _ = unsafe { crate::unistd::write(2, s.cast(), crate::string::strlen(s)) };
+        // SAFETY: static 2-byte `": "` literal.
+        let _ = unsafe { crate::unistd::write(2, c": ".as_ptr().cast(), 2) };
+    }
+    // SAFETY: `msg` is a static C string from `hstrerror`.
+    let _ = unsafe { crate::unistd::write(2, msg.cast(), crate::string::strlen(msg)) };
+    // SAFETY: static newline literal.
+    let _ = unsafe { crate::unistd::write(2, c"\n".as_ptr().cast(), 1) };
 }
 
 /// Reads next entry from `/etc/hosts` (`gethostent(3)`).
@@ -1650,6 +2271,234 @@ pub extern "C" fn getprotobynumber(proto: c_int) -> *mut protoent {
     found
 }
 
+fn pack_protoent(
+    ret: &mut protoent,
+    buf: &mut [u8],
+    name: &[u8],
+    proto: c_int,
+    aliases: &[&[u8]],
+) -> Result<(), c_int> {
+    let ptr_size = core::mem::size_of::<*mut c_char>();
+    let base_addr = buf.as_ptr() as usize;
+    let align = (ptr_size - (base_addr % ptr_size)) % ptr_size;
+    let alias_bytes = (aliases.len() + 1) * ptr_size;
+    if align + alias_bytes > buf.len() {
+        return Err(ERANGE);
+    }
+    let mut off = align + alias_bytes;
+    let name_off = {
+        let start = off;
+        if start + name.len() + 1 > buf.len() {
+            return Err(ERANGE);
+        }
+        buf[start..start + name.len()].copy_from_slice(name);
+        buf[start + name.len()] = 0;
+        off = start + name.len() + 1;
+        start
+    };
+    let mut alias_offs = [0usize; 8];
+    if aliases.len() > alias_offs.len() {
+        return Err(ERANGE);
+    }
+    for (i, al) in aliases.iter().enumerate() {
+        let start = off;
+        if start + al.len() + 1 > buf.len() {
+            return Err(ERANGE);
+        }
+        buf[start..start + al.len()].copy_from_slice(al);
+        buf[start + al.len()] = 0;
+        off = start + al.len() + 1;
+        alias_offs[i] = start;
+    }
+    let base = buf.as_mut_ptr();
+    // SAFETY: `align` keeps the alias pointer array aligned inside `buf`.
+    let alias_ptrs = unsafe { base.add(align).cast::<*mut c_char>() };
+    for (i, &aoff) in alias_offs.iter().enumerate().take(aliases.len()) {
+        // SAFETY: offsets inside `buf`.
+        unsafe { *alias_ptrs.add(i) = base.add(aoff).cast() };
+    }
+    // SAFETY: terminating NULL.
+    unsafe { *alias_ptrs.add(aliases.len()) = null_mut() };
+    // SAFETY: name offset inside `buf`.
+    unsafe {
+        ret.p_name = base.add(name_off).cast();
+        ret.p_aliases = alias_ptrs;
+        ret.p_proto = proto;
+    }
+    Ok(())
+}
+
+fn protocols_lookup(
+    pred: impl Fn(&[u8], c_int, &[&[u8]]) -> bool,
+    ret: *mut protoent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut protoent,
+) -> c_int {
+    if ret.is_null() || buf.is_null() || result.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `result` writable.
+    unsafe { *result = null_mut() };
+    // SAFETY: caller buffer writable.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+    // SAFETY: `ret` writable.
+    let ret_ref = unsafe { &mut *ret };
+
+    let mut try_pack = |name: &[u8], num: c_int, aliases: &[&[u8]]| -> c_int {
+        match pack_protoent(ret_ref, slice, name, num, aliases) {
+            Ok(()) => {
+                // SAFETY: `result` writable.
+                unsafe { *result = ret };
+                0
+            }
+            Err(err) => err,
+        }
+    };
+
+    match crate::owned::OwnedBytes::read_path(c"/etc/protocols", 4096, 1024 * 1024) {
+        Ok(file) => {
+            for line in file.as_slice().split(|&b| b == b'\n') {
+                let mut fields: [&[u8]; 16] = [&[]; 16];
+                let nf = split_fields(line, &mut fields);
+                if nf < 2 {
+                    continue;
+                }
+                let Some(num) = parse_u32_ascii(fields[1]) else {
+                    continue;
+                };
+                let acnt = (nf - 2).min(8);
+                let mut aliases = [b"".as_slice(); 8];
+                aliases[..acnt].copy_from_slice(&fields[2..2 + acnt]);
+                let alias_slice = &aliases[..acnt];
+                if pred(fields[0], num as c_int, alias_slice) {
+                    return try_pack(fields[0], num as c_int, alias_slice);
+                }
+            }
+        }
+        Err(ENOENT) => {}
+        Err(err) => return err,
+    }
+
+    for &(name, alias, num) in BUILTIN_PROTOS {
+        let aliases = [alias];
+        if pred(name, num, &aliases) {
+            return try_pack(name, num, &aliases);
+        }
+    }
+    0
+}
+
+/// Reentrant next protocol entry (`getprotoent_r(3)`).
+///
+/// # Safety
+///
+/// `result_buf`, `buf`, and `result` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getprotoent_r(
+    result_buf: *mut protoent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut protoent,
+) -> c_int {
+    if result_buf.is_null() || buf.is_null() || result.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `result` writable.
+    unsafe { *result = null_mut() };
+    let ent = getprotoent();
+    if ent.is_null() {
+        return 0;
+    }
+    // SAFETY: `ent` points at static `PROTO_BUF.ent`.
+    let e = unsafe { &*ent };
+    // SAFETY: `p_name` is NUL-terminated inside `PROTO_BUF`.
+    let name = unsafe { CStr::from_ptr(e.p_name) }.to_bytes();
+    let mut aliases = [b"".as_slice(); 8];
+    let mut acnt = 0usize;
+    let mut idx = 0isize;
+    loop {
+        // SAFETY: `p_aliases` is NULL-terminated.
+        let al = unsafe { *e.p_aliases.offset(idx) };
+        if al.is_null() || acnt >= aliases.len() {
+            break;
+        }
+        // SAFETY: alias is NUL-terminated.
+        aliases[acnt] = unsafe { CStr::from_ptr(al) }.to_bytes();
+        acnt += 1;
+        idx += 1;
+    }
+    // SAFETY: caller buffer writable.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+    // SAFETY: `result_buf` writable.
+    let ret_ref = unsafe { &mut *result_buf };
+    match pack_protoent(ret_ref, slice, name, e.p_proto, &aliases[..acnt]) {
+        Ok(()) => {
+            // SAFETY: `result` writable.
+            unsafe { *result = result_buf };
+            0
+        }
+        Err(err) => err,
+    }
+}
+
+/// Reentrant protocol lookup by name (`getprotobyname_r(3)`).
+///
+/// # Safety
+///
+/// `name` must be NUL-terminated; `result_buf`, `buf`, and `result` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getprotobyname_r(
+    name: *const c_char,
+    result_buf: *mut protoent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut protoent,
+) -> c_int {
+    // SAFETY: null or NUL-terminated.
+    let Some(target) = (unsafe { cstr(name) }) else {
+        if !result.is_null() {
+            // SAFETY: writable.
+            unsafe { *result = null_mut() };
+        }
+        return EINVAL;
+    };
+    protocols_lookup(
+        |p_name, _num, aliases| {
+            if p_name.eq_ignore_ascii_case(target) {
+                return true;
+            }
+            aliases.iter().any(|a| a.eq_ignore_ascii_case(target))
+        },
+        result_buf,
+        buf,
+        buflen,
+        result,
+    )
+}
+
+/// Reentrant protocol lookup by number (`getprotobynumber_r(3)`).
+///
+/// # Safety
+///
+/// `result_buf`, `buf`, and `result` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getprotobynumber_r(
+    proto: c_int,
+    result_buf: *mut protoent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut protoent,
+) -> c_int {
+    protocols_lookup(
+        |_name, num, _aliases| num == proto,
+        result_buf,
+        buf,
+        buflen,
+        result,
+    )
+}
+
 struct ServDbBuf {
     name: [u8; 64],
     proto: [u8; 32],
@@ -1820,6 +2669,214 @@ pub unsafe extern "C" fn getservbyport(port: c_int, proto: *const c_char) -> *mu
         endservent();
     }
     found
+}
+
+fn pack_servent(
+    ret: &mut servent,
+    buf: &mut [u8],
+    name: &[u8],
+    proto: &[u8],
+    port: c_int,
+    aliases: &[&[u8]],
+) -> Result<(), c_int> {
+    let ptr_size = core::mem::size_of::<*mut c_char>();
+    let base_addr = buf.as_ptr() as usize;
+    let align = (ptr_size - (base_addr % ptr_size)) % ptr_size;
+    let alias_slots = aliases.len() + 1;
+    let need_ptrs = align + alias_slots * ptr_size;
+    if need_ptrs > buf.len() {
+        return Err(ERANGE);
+    }
+    let mut off = need_ptrs;
+    let name_off = {
+        let start = off;
+        if start + name.len() + 1 > buf.len() {
+            return Err(ERANGE);
+        }
+        buf[start..start + name.len()].copy_from_slice(name);
+        buf[start + name.len()] = 0;
+        off = start + name.len() + 1;
+        start
+    };
+    let proto_off = {
+        let start = off;
+        if start + proto.len() + 1 > buf.len() {
+            return Err(ERANGE);
+        }
+        buf[start..start + proto.len()].copy_from_slice(proto);
+        buf[start + proto.len()] = 0;
+        off = start + proto.len() + 1;
+        start
+    };
+    let mut alias_offs = [0usize; 8];
+    if aliases.len() > alias_offs.len() {
+        return Err(ERANGE);
+    }
+    for (i, al) in aliases.iter().enumerate() {
+        let start = off;
+        if start + al.len() + 1 > buf.len() {
+            return Err(ERANGE);
+        }
+        buf[start..start + al.len()].copy_from_slice(al);
+        buf[start + al.len()] = 0;
+        off = start + al.len() + 1;
+        alias_offs[i] = start;
+    }
+    let base = buf.as_mut_ptr();
+    // SAFETY: `align` keeps the alias pointer array aligned inside `buf`.
+    let alias_ptrs = unsafe { base.add(align).cast::<*mut c_char>() };
+    for (i, &aoff) in alias_offs.iter().enumerate().take(aliases.len()) {
+        // SAFETY: offsets inside `buf`.
+        unsafe { *alias_ptrs.add(i) = base.add(aoff).cast() };
+    }
+    // SAFETY: terminating NULL.
+    unsafe { *alias_ptrs.add(aliases.len()) = null_mut() };
+    // SAFETY: name/proto offsets inside `buf`.
+    unsafe {
+        ret.s_name = base.add(name_off).cast();
+        ret.s_proto = base.add(proto_off).cast();
+        ret.s_port = port;
+        ret.s_aliases = alias_ptrs;
+    }
+    Ok(())
+}
+
+fn services_file_lookup(
+    pred: impl Fn(&[u8], &[u8], c_int, &[&[u8]]) -> bool,
+    ret: *mut servent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut servent,
+) -> c_int {
+    if ret.is_null() || buf.is_null() || result.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `result` writable.
+    unsafe { *result = null_mut() };
+    let file =
+        match crate::owned::OwnedBytes::read_path(c"/etc/services", 64 * 1024, 8 * 1024 * 1024) {
+            Ok(f) => f,
+            Err(crate::errno::ENOENT) => return 0,
+            Err(err) => return err,
+        };
+    let text = file.as_slice();
+    let mut rc = 0;
+    for line in text.split(|&b| b == b'\n') {
+        let mut fields: [&[u8]; 16] = [&[]; 16];
+        let nf = split_fields(line, &mut fields);
+        if nf < 2 {
+            continue;
+        }
+        let Some(slash) = fields[1].iter().position(|&b| b == b'/') else {
+            continue;
+        };
+        let Some(port_num) = parse_u32_ascii(&fields[1][..slash]).filter(|&p| p <= 65535) else {
+            continue;
+        };
+        let proto = &fields[1][slash + 1..];
+        if proto.is_empty() {
+            continue;
+        }
+        let port = c_int::from(htons_u16(port_num as u16));
+        let alias_count = (nf - 2).min(8);
+        let mut aliases = [b"".as_slice(); 8];
+        aliases[..alias_count].copy_from_slice(&fields[2..2 + alias_count]);
+        let alias_slice = &aliases[..alias_count];
+        if !pred(fields[0], proto, port, alias_slice) {
+            continue;
+        }
+        // SAFETY: caller buffer writable.
+        let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+        // SAFETY: `ret` writable.
+        let ret_ref = unsafe { &mut *ret };
+        match pack_servent(ret_ref, slice, fields[0], proto, port, alias_slice) {
+            Ok(()) => {
+                // SAFETY: `result` writable.
+                unsafe { *result = ret };
+                rc = 0;
+            }
+            Err(err) => rc = err,
+        }
+        break;
+    }
+    rc
+}
+
+/// Reentrant service lookup by name (`getservbyname_r(3)`).
+///
+/// # Safety
+///
+/// `name` must be NUL-terminated; `proto` may be null; `ret`, `buf`, and `result` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getservbyname_r(
+    name: *const c_char,
+    proto: *const c_char,
+    ret: *mut servent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut servent,
+) -> c_int {
+    // SAFETY: null or NUL-terminated per contract.
+    let Some(target) = (unsafe { cstr(name) }) else {
+        if !result.is_null() {
+            // SAFETY: writable.
+            unsafe { *result = null_mut() };
+        }
+        return EINVAL;
+    };
+    // SAFETY: null or NUL-terminated.
+    let proto_bytes = unsafe { cstr(proto) };
+    services_file_lookup(
+        |s_name, s_proto, _port, aliases| {
+            if let Some(pb) = proto_bytes
+                && s_proto != pb
+            {
+                return false;
+            }
+            if s_name == target {
+                return true;
+            }
+            aliases.contains(&target)
+        },
+        ret,
+        buf,
+        buflen,
+        result,
+    )
+}
+
+/// Reentrant service lookup by port (`getservbyport_r(3)`).
+///
+/// # Safety
+///
+/// `proto` may be null; `ret`, `buf`, and `result` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getservbyport_r(
+    port: c_int,
+    proto: *const c_char,
+    ret: *mut servent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut servent,
+) -> c_int {
+    // SAFETY: null or NUL-terminated.
+    let proto_bytes = unsafe { cstr(proto) };
+    services_file_lookup(
+        |_name, s_proto, s_port, _aliases| {
+            if s_port != port {
+                return false;
+            }
+            if let Some(pb) = proto_bytes {
+                s_proto == pb
+            } else {
+                true
+            }
+        },
+        ret,
+        buf,
+        buflen,
+        result,
+    )
 }
 
 #[cfg(test)]
