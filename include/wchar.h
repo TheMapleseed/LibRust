@@ -5,6 +5,7 @@
 #include <bits/locale_t.h>
 #include <bits/types.h>
 #include <features.h>
+#include <sys/cdefs.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -53,7 +54,6 @@ wchar_t *wcsdup(const wchar_t *s);
 wchar_t *wcschr(const wchar_t *wcs, wchar_t wc);
 #if defined(_GNU_SOURCE)
 wchar_t *wcschrnul(const wchar_t *wcs, wchar_t wc);
-size_t __wcslcpy_chk(wchar_t *dst, const wchar_t *src, size_t size, size_t destlen);
 size_t wcsftime_l(wchar_t *wcs, size_t maxsize, const wchar_t *format, const struct tm *timeptr, locale_t locale);
 #endif
 wchar_t *wcsrchr(const wchar_t *wcs, wchar_t wc);
@@ -74,6 +74,28 @@ wchar_t *wmemchr(const wchar_t *s, wchar_t wc, size_t n);
 /* glibc extension: like wmemcpy but returns pointer to end of dest. */
 wchar_t *wmempcpy(wchar_t *dest, const wchar_t *src, size_t n);
 
+/* Fortify helpers (glibc `bits/wchar2.h`): only with a fortify level. */
+#if defined(_FORTIFY_SOURCE) && _FORTIFY_SOURCE > 0
+size_t __wcslcpy_chk(wchar_t *dst, const wchar_t *src, size_t size, size_t destlen);
+size_t __wcslcat_chk(wchar_t *dst, const wchar_t *src, size_t dstsize, size_t destlen);
+#endif
+
+/* C23 const-generic wrappers (glibc `__GLIBC_USE (ISOC23)`): a `const` input
+   yields a `const` result, a non-`const` input a non-`const` result. Each macro
+   is defined after its prototype; the inner call is not re-expanded. */
+#if __GLIBC_USE_ISOC23 && defined(__glibc_const_generic)
+#define wcschr(WCS, WC) \
+  __glibc_const_generic(WCS, const wchar_t *, wcschr(WCS, WC))
+#define wcsrchr(WCS, WC) \
+  __glibc_const_generic(WCS, const wchar_t *, wcsrchr(WCS, WC))
+#define wcspbrk(WCS, ACCEPT) \
+  __glibc_const_generic(WCS, const wchar_t *, wcspbrk(WCS, ACCEPT))
+#define wcsstr(HAYSTACK, NEEDLE) \
+  __glibc_const_generic(HAYSTACK, const wchar_t *, wcsstr(HAYSTACK, NEEDLE))
+#define wmemchr(S, C, N) \
+  __glibc_const_generic(S, const wchar_t *, wmemchr(S, C, N))
+#endif
+
 long wcstol(const wchar_t *nptr, wchar_t **endptr, int base);
 long long wcstoll(const wchar_t *nptr, wchar_t **endptr, int base);
 long long wcstoq(const wchar_t *nptr, wchar_t **endptr, int base);
@@ -84,11 +106,26 @@ long __isoc23_wcstol(const wchar_t *nptr, wchar_t **endptr, int base);
 long long __isoc23_wcstoll(const wchar_t *nptr, wchar_t **endptr, int base);
 unsigned long __isoc23_wcstoul(const wchar_t *nptr, wchar_t **endptr, int base);
 unsigned long long __isoc23_wcstoull(const wchar_t *nptr, wchar_t **endptr, int base);
+#if defined(_GNU_SOURCE)
+long __isoc23_wcstol_l(const wchar_t *nptr, wchar_t **endptr, int base, locale_t loc);
+unsigned long __isoc23_wcstoul_l(const wchar_t *nptr, wchar_t **endptr, int base, locale_t loc);
+long long __isoc23_wcstoll_l(const wchar_t *nptr, wchar_t **endptr, int base, locale_t loc);
+unsigned long long __isoc23_wcstoull_l(const wchar_t *nptr, wchar_t **endptr, int base, locale_t loc);
+#endif
 #if __GLIBC_USE_C23_STRTOL
 #define wcstol __isoc23_wcstol
 #define wcstoll __isoc23_wcstoll
 #define wcstoul __isoc23_wcstoul
 #define wcstoull __isoc23_wcstoull
+/* BSD aliases of wcstoll/wcstoull follow the same C23 binary-prefix rules. */
+#define wcstoq __isoc23_wcstoll
+#define wcstouq __isoc23_wcstoull
+#if defined(_GNU_SOURCE)
+#define wcstol_l __isoc23_wcstol_l
+#define wcstoul_l __isoc23_wcstoul_l
+#define wcstoll_l __isoc23_wcstoll_l
+#define wcstoull_l __isoc23_wcstoull_l
+#endif
 #endif
 double wcstod(const wchar_t *nptr, wchar_t **endptr);
 float wcstof(const wchar_t *nptr, wchar_t **endptr);
@@ -109,28 +146,38 @@ int vfwprintf(FILE *stream, const wchar_t *format, va_list ap);
 int fwprintf(FILE *stream, const wchar_t *format, ...);
 int vwprintf(const wchar_t *format, va_list ap);
 int wprintf(const wchar_t *format, ...);
-int vfwscanf(FILE *stream, const wchar_t *format, va_list ap);
-int fwscanf(FILE *stream, const wchar_t *format, ...);
-int vwscanf(const wchar_t *format, va_list ap);
-int wscanf(const wchar_t *format, ...);
-int vswscanf(const wchar_t *ws, const wchar_t *format, va_list ap);
-int swscanf(const wchar_t *ws, const wchar_t *format, ...);
+/* Wide scanf family. glibc ABI: C99 and later use `__isoc99_*`; C23
+ * (`_ISOC23_SOURCE`) uses `__isoc23_*`, where `%i` also accepts `0b`. Asm labels,
+ * not macros, as in glibc (see <stdio.h>). */
+#if __GLIBC_USE_C23_STRTOL
+int vfwscanf(FILE *stream, const wchar_t *format, va_list ap) __asm__("__isoc23_vfwscanf");
+int fwscanf(FILE *stream, const wchar_t *format, ...) __asm__("__isoc23_fwscanf");
+int vwscanf(const wchar_t *format, va_list ap) __asm__("__isoc23_vwscanf");
+int wscanf(const wchar_t *format, ...) __asm__("__isoc23_wscanf");
+int vswscanf(const wchar_t *ws, const wchar_t *format, va_list ap) __asm__("__isoc23_vswscanf");
+int swscanf(const wchar_t *ws, const wchar_t *format, ...) __asm__("__isoc23_swscanf");
+#else
+int vfwscanf(FILE *stream, const wchar_t *format, va_list ap) __asm__("__isoc99_vfwscanf");
+int fwscanf(FILE *stream, const wchar_t *format, ...) __asm__("__isoc99_fwscanf");
+int vwscanf(const wchar_t *format, va_list ap) __asm__("__isoc99_vwscanf");
+int wscanf(const wchar_t *format, ...) __asm__("__isoc99_wscanf");
+int vswscanf(const wchar_t *ws, const wchar_t *format, va_list ap) __asm__("__isoc99_vswscanf");
+int swscanf(const wchar_t *ws, const wchar_t *format, ...) __asm__("__isoc99_swscanf");
+#endif
 
-/* C23 wide scanf redirects (glibc ABI): `%i` also accepts `0b`. */
+/* The C99 and C23 wide scanf entry points (glibc ABI). */
+int __isoc99_vfwscanf(FILE *stream, const wchar_t *format, va_list ap);
+int __isoc99_fwscanf(FILE *stream, const wchar_t *format, ...);
+int __isoc99_vwscanf(const wchar_t *format, va_list ap);
+int __isoc99_wscanf(const wchar_t *format, ...);
+int __isoc99_vswscanf(const wchar_t *ws, const wchar_t *format, va_list ap);
+int __isoc99_swscanf(const wchar_t *ws, const wchar_t *format, ...);
 int __isoc23_vfwscanf(FILE *stream, const wchar_t *format, va_list ap);
 int __isoc23_fwscanf(FILE *stream, const wchar_t *format, ...);
 int __isoc23_vwscanf(const wchar_t *format, va_list ap);
 int __isoc23_wscanf(const wchar_t *format, ...);
 int __isoc23_vswscanf(const wchar_t *ws, const wchar_t *format, va_list ap);
 int __isoc23_swscanf(const wchar_t *ws, const wchar_t *format, ...);
-#if __GLIBC_USE_C23_STRTOL
-#define fwscanf __isoc23_fwscanf
-#define vfwscanf __isoc23_vfwscanf
-#define wscanf __isoc23_wscanf
-#define vwscanf __isoc23_vwscanf
-#define swscanf __isoc23_swscanf
-#define vswscanf __isoc23_vswscanf
-#endif
 
 FILE *open_wmemstream(wchar_t **ptr, size_t *sizeloc);
 int fwide(FILE *stream, int mode);

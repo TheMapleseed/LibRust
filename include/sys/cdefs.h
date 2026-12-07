@@ -184,4 +184,29 @@
 # endif
 #endif
 
+/* C11 `_Generic` is available (glibc `__HAVE_GENERIC_SELECTION`). */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+# define __HAVE_GENERIC_SELECTION 1
+#else
+# define __HAVE_GENERIC_SELECTION 0
+#endif
+
+#if __HAVE_GENERIC_SELECTION
+/* If PTR is a pointer to const, return CALL cast to type CTYPE, otherwise
+   return CALL. Used by the C23 const-generic library functions (for example
+   `wcschr`), which return `const` results only for `const` input. */
+# define __glibc_const_generic(PTR, CTYPE, CALL)	\
+  _Generic (0 ? (PTR) : (void *) 1,			\
+	    const void *: (CTYPE) (CALL),		\
+	    default: CALL)
+#endif
+
+/* Prevents a function from being considered for inlining and cloning
+ * (glibc `misc/sys/cdefs.h`). */
+#ifdef __clang__
+# define __attribute_optimization_barrier__ __attribute__ ((optnone))
+#else
+# define __attribute_optimization_barrier__ __attribute__ ((noinline, noclone))
+#endif
+
 #endif /* _SYS_CDEFS_H */

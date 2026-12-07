@@ -309,6 +309,259 @@ pub unsafe extern "C" fn mbrtoc16(
     }
 }
 
+// ─── mbrtoc8 / c8rtomb (C23 char8_t = UTF-8 code unit) ──────────────────────
+
+/// C23 `char8_t`: one UTF-8 code unit.
+#[allow(non_camel_case_types)]
+pub type char8_t = u8;
+
+static DEFAULT_MBRTOC8_STATE: SyncCell<mbstate_t> = SyncCell::new(mbstate_t {
+    __count: 0,
+    __value: 0,
+});
+static DEFAULT_C8RTOMB_STATE: SyncCell<mbstate_t> = SyncCell::new(mbstate_t {
+    __count: 0,
+    __value: 0,
+});
+
+/// `mbrtoc8` state layout in `__count`: low bits hold how many bytes are held in
+/// `__value`; `MB8_OUT_FLAG` is set when those bytes are pending output code units
+/// (clear: partial input bytes of an incomplete character).
+const MB8_COUNT_MASK: u32 = 0xFF;
+const MB8_OUT_FLAG: u32 = 0x100;
+
+/// Whether `b` is a legal second byte after `lead` (RFC 3629 table: rejects
+/// overlong forms, surrogates, and code points above U+10FFFF).
+fn utf8_second_byte_ok(lead: u32, b: u32) -> bool {
+    match lead {
+        0xE0 => (0xA0..=0xBF).contains(&b),
+        0xED => (0x80..=0x9F).contains(&b),
+        0xF0 => (0x90..=0xBF).contains(&b),
+        0xF4 => (0x80..=0x8F).contains(&b),
+        _ => (0x80..=0xBF).contains(&b),
+    }
+}
+
+/// Length of a UTF-8 sequence from its lead byte, or `0` if `lead` cannot start one.
+fn utf8_seq_len(lead: u32) -> usize {
+    match lead {
+        0x00..=0x7F => 1,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 0,
+    }
+}
+
+/// Converts one multibyte character to a single `char8_t` per call (C23 `mbrtoc8`).
+///
+/// A character whose UTF-8 encoding is longer than one byte is consumed in
+/// full by the first call, which stores its first code unit; the remaining code
+/// units are returned by subsequent calls, which consume no input and return
+/// `(size_t)-3`.
+///
+/// # Safety
+///
+/// `pc8` must be null or point to a writable `char8_t`; `s` must be null or
+/// readable for `n` bytes; `ps` must be null or valid.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mbrtoc8(
+    pc8: *mut char8_t,
+    s: *const c_char,
+    n: size_t,
+    ps: *mut mbstate_t,
+) -> size_t {
+    let state_ptr = if ps.is_null() {
+        DEFAULT_MBRTOC8_STATE.as_ptr()
+    } else {
+        ps
+    };
+    // SAFETY: `state_ptr` is valid.
+    let state = unsafe { &mut *state_ptr };
+
+    let raw = state.__count as u32;
+    let held = (raw & MB8_COUNT_MASK) as usize;
+    let out_mode = raw & MB8_OUT_FLAG != 0;
+
+    // Emit the next pending code unit of a previously consumed character.
+    if out_mode && held > 0 {
+        let unit = (state.__value & 0xFF) as u8;
+        state.__value >>= 8;
+        let left = held - 1;
+        state.__count = if left == 0 {
+            0
+        } else {
+            (MB8_OUT_FLAG | left as u32) as _
+        };
+        if !pc8.is_null() {
+            // SAFETY: `pc8` is non-null and writable.
+            unsafe { *pc8 = unit };
+        }
+        return !0 - 2; // (size_t)-3: no input consumed
+    }
+
+    if s.is_null() {
+        state.__value = 0;
+        state.__count = 0;
+        return 0;
+    }
+
+    // Partial input from earlier calls (input mode) is prepended to the new bytes.
+    let prefix_len = if out_mode { 0 } else { held };
+    let new_take = n.min(4);
+    // SAFETY: `s` is readable for `n` bytes per caller contract.
+    let new_bytes = unsafe { core::slice::from_raw_parts(s.cast::<u8>(), new_take) };
+    let mut combined = [0u8; 8];
+    for (i, slot) in combined.iter_mut().enumerate().take(prefix_len) {
+        *slot = ((state.__value >> (8 * i)) & 0xFF) as u8;
+    }
+    combined[prefix_len..prefix_len + new_take].copy_from_slice(new_bytes);
+    let total = prefix_len + new_take;
+
+    let (cp, consumed) = decode_utf8(&combined[..total]);
+
+    if consumed == 0 {
+        // Incomplete: keep every byte of the input (C requires -2 with all n consumed).
+        let keep = prefix_len + n;
+        if keep > 4 {
+            state.__value = 0;
+            state.__count = 0;
+            set_errno(EILSEQ);
+            return !0;
+        }
+        let mut packed = 0u32;
+        // SAFETY: `s` is readable for `n` bytes per caller contract.
+        let all = unsafe { core::slice::from_raw_parts(s.cast::<u8>(), n) };
+        for i in 0..keep {
+            let b = if i < prefix_len {
+                combined[i]
+            } else {
+                all[i - prefix_len]
+            };
+            packed |= u32::from(b) << (8 * i);
+        }
+        state.__value = packed;
+        state.__count = keep as _;
+        return !0 - 1; // (size_t)-2: incomplete
+    }
+    if consumed == !0 || consumed < prefix_len {
+        state.__value = 0;
+        state.__count = 0;
+        set_errno(EILSEQ);
+        return !0;
+    }
+
+    let mut buf = [0u8; 4];
+    let len = encode_utf8(&mut buf, cp);
+    if !pc8.is_null() {
+        // SAFETY: `pc8` is non-null and writable.
+        unsafe { *pc8 = buf[0] };
+    }
+    // Keep code units 1..len for subsequent calls, packed one byte each.
+    let mut packed = 0u32;
+    for (i, &b) in buf.iter().enumerate().take(len).skip(1) {
+        packed |= u32::from(b) << (8 * (i - 1));
+    }
+    let pending = len - 1;
+    state.__value = packed;
+    state.__count = if pending == 0 {
+        0
+    } else {
+        (MB8_OUT_FLAG | pending as u32) as _
+    };
+
+    // Bytes consumed from the caller's input (excluding the buffered prefix).
+    let new_consumed = consumed - prefix_len;
+    if cp == 0 { 0 } else { new_consumed }
+}
+
+/// Converts one `char8_t` (UTF-8 code unit) to its multibyte form (C23 `c8rtomb`).
+///
+/// Bytes of a multi-byte character are buffered in `*ps` until the sequence is
+/// complete; the call that completes it writes the whole character to `s`.
+/// Incomplete calls return `0` and write nothing.
+///
+/// # Safety
+///
+/// `s` must be null or writable for at least 4 bytes; `ps` must be null or valid.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn c8rtomb(s: *mut c_char, c8: char8_t, ps: *mut mbstate_t) -> size_t {
+    let state_ptr = if ps.is_null() {
+        DEFAULT_C8RTOMB_STATE.as_ptr()
+    } else {
+        ps
+    };
+    // SAFETY: `state_ptr` is valid.
+    let state = unsafe { &mut *state_ptr };
+
+    // C23 7.28.3.3: a null `s` is equivalent to converting the NUL code unit into
+    // an internal buffer, so the state is advanced (and may be rejected) exactly
+    // as for `c8rtomb(buf, u8'\0', ps)`.
+    let mut scratch = [0 as c_char; 4];
+    let (s, unit) = if s.is_null() {
+        (scratch.as_mut_ptr(), 0u32)
+    } else {
+        (s, u32::from(c8))
+    };
+    let collected = state.__count as usize;
+
+    if collected == 0 {
+        if unit < 0x80 {
+            // SAFETY: `s` is writable for at least one byte.
+            unsafe { *s = unit as u8 as c_char };
+            return 1;
+        }
+        if utf8_seq_len(unit) == 0 {
+            set_errno(EILSEQ);
+            return !0;
+        }
+        state.__value = unit;
+        state.__count = 1;
+        return 0;
+    }
+
+    // Continuation byte required inside a multi-byte sequence; the second byte
+    // additionally has a lead-dependent range (overlong / surrogate rejection).
+    let lead_now = state.__value & 0xFF;
+    let continuation_ok = if collected == 1 {
+        utf8_second_byte_ok(lead_now, unit)
+    } else {
+        (0x80..=0xBF).contains(&unit)
+    };
+    if !continuation_ok {
+        state.__value = 0;
+        state.__count = 0;
+        set_errno(EILSEQ);
+        return !0;
+    }
+    state.__value |= unit << (8 * collected);
+    let collected = collected + 1;
+    state.__count = collected as _;
+
+    let lead = state.__value & 0xFF;
+    let expected = utf8_seq_len(lead);
+    if collected < expected {
+        return 0;
+    }
+
+    let mut buf = [0u8; 4];
+    for (i, slot) in buf.iter_mut().enumerate().take(expected) {
+        *slot = ((state.__value >> (8 * i)) & 0xFF) as u8;
+    }
+    state.__value = 0;
+    state.__count = 0;
+    let (_, consumed) = decode_utf8(&buf[..expected]);
+    if consumed != expected {
+        set_errno(EILSEQ);
+        return !0;
+    }
+    for (i, &b) in buf.iter().enumerate().take(expected) {
+        // SAFETY: `s` is writable for at least 4 bytes per caller contract.
+        unsafe { *s.add(i) = b as c_char };
+    }
+    expected
+}
+
 // ─── c16rtomb ────────────────────────────────────────────────────────────────
 
 /// Converts a `char16_t` (UTF-16 unit) to its multibyte representation.

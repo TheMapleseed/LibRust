@@ -5,6 +5,7 @@
 #include <bits/locale_t.h>
 #include <bits/sigevent.h>
 #include <bits/types.h>
+#include <features.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -25,10 +26,13 @@ extern "C" {
 
 /* C11 §7.27.1 — timebase constants for timespec_get/timespec_getres. */
 #define TIME_UTC       1
-/* C23 §7.27.1 — additional timebase constants. */
-#define TIME_MONOTONIC 2
-#define TIME_ACTIVE    3
-#define TIME_THREAD    4
+/* C23 §7.27.1 — additional timebase constants (glibc `__GLIBC_USE (ISOC23)`).
+   Values are one more than the matching CLOCK_* id. */
+#if __GLIBC_USE_ISOC23
+# define TIME_MONOTONIC     2
+# define TIME_ACTIVE        3
+# define TIME_THREAD_ACTIVE 4
+#endif
 
 struct tm {
     int tm_sec;
@@ -90,7 +94,17 @@ char *ctime(const time_t *timep);
 size_t strftime(char *s, size_t max, const char *format, const struct tm *tm);
 size_t strftime_l(char *s, size_t max, const char *format, const struct tm *tm, locale_t locale);
 char *strptime(const char *s, const char *format, struct tm *tm);
+
+#ifdef _GNU_SOURCE
+/* 64-bit time entry points (glibc names). On LP64, `time_t` is already 64-bit,
+   so these have the same behaviour as clock_gettime/clock_settime. */
+int __clock_gettime64(clockid_t clk_id, struct __timespec64 *tp);
+int __clock_settime64(clockid_t clk_id, const struct __timespec64 *tp);
+#endif
 struct tm *getdate(const char *string);
+#ifdef _GNU_SOURCE
+int getdate_r(const char *string, struct tm *resbufp);
+#endif
 
 #ifdef __cplusplus
 }

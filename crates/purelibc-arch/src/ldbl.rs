@@ -121,6 +121,80 @@ fn ldbl_complex_unary(
     (r.re.to_ldbl(), r.im.to_ldbl())
 }
 
+/// Shared `strfroml` glue for `x86_64` and `aarch64`: formats a `long double` the way
+/// C23 `strfromX` does. The format has no `L` modifier, so every floating conversion
+/// reads the `long double` value.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+mod strfrom_ld {
+    use super::*;
+    use purelibc_core::printf::{LenMod, PrintArgs, format_fp_into};
+
+    /// Single `long double` value as a printf argument source.
+    struct LdValue(LongDouble);
+
+    impl PrintArgs for LdValue {
+        fn next_cint(&mut self) -> c_int {
+            0
+        }
+        fn next_i64(&mut self, _: LenMod) -> i64 {
+            0
+        }
+        fn next_u64(&mut self, _: LenMod) -> u64 {
+            0
+        }
+        fn next_ptr_addr(&mut self) -> usize {
+            0
+        }
+        fn next_f64(&mut self) -> f64 {
+            0.0
+        }
+        fn next_ldbl(&mut self) -> LongDouble {
+            self.0
+        }
+        fn float_is_ldbl(&self) -> bool {
+            true
+        }
+        fn with_next_cstr(&mut self, _: Option<usize>, f: &mut dyn FnMut(&[u8])) {
+            f(b"");
+        }
+        fn write_count(&mut self, _: LenMod, _: usize) {}
+    }
+
+    /// Formats `value` into `s` (`n` bytes) with printf `format`; returns the full length.
+    ///
+    /// # Safety
+    ///
+    /// When `s` is non-null it must be writable for `n` bytes; `format` must be null or a
+    /// NUL-terminated string.
+    pub(super) unsafe fn strfrom_ld(
+        s: *mut c_char,
+        n: usize,
+        format: *const c_char,
+        value: LongDouble,
+    ) -> c_int {
+        let fmt: &[u8] = if format.is_null() {
+            b"%g"
+        } else {
+            // SAFETY: caller guarantees `format` is NUL-terminated.
+            unsafe { CStr::from_ptr(format) }.to_bytes()
+        };
+        // Reserve one byte for the NUL terminator.
+        let cap = n.saturating_sub(1);
+        let dst: &mut [u8] = if s.is_null() || cap == 0 {
+            &mut []
+        } else {
+            // SAFETY: `s` is writable for `n` bytes per caller contract; `cap < n`.
+            unsafe { core::slice::from_raw_parts_mut(s.cast::<u8>(), cap) }
+        };
+        let total = format_fp_into(dst, fmt, &mut LdValue(value));
+        if !s.is_null() && n > 0 {
+            // SAFETY: the NUL index is at most `cap < n`, inside the caller's buffer.
+            unsafe { *s.add(total.min(cap)).cast::<u8>() = 0 };
+        }
+        total as c_int
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 mod arch {
     use super::*;
@@ -232,6 +306,23 @@ mod arch {
         from_ld(unsafe { parse_ldbl_cstr(nptr, endptr) })
     }
 
+    /// glibc-internal `__strtold_internal`: `strtold` with a locale-grouping flag that
+    /// is ignored (C-locale semantics), on `aarch64`.
+    ///
+    /// # Safety
+    ///
+    /// See [`strtold`].
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn __strtold_internal(
+        nptr: *const c_char,
+        endptr: *mut *mut c_char,
+        _group: c_int,
+    ) -> uint64x2_t {
+        // SAFETY: forwarded with the caller's contract.
+        unsafe { strtold(nptr, endptr) }
+    }
+
     /// Converts wide string `nptr` to IEEE binary128 `long double` (`wcstold(3)`) on `aarch64`.
     ///
     /// # Safety
@@ -252,6 +343,26 @@ mod arch {
     #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
     pub extern "C" fn copysignl(x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
         from_u128(copysignl_f128_bits(to_u128(x), to_u128(y)))
+    }
+
+    /// TS 18661 `_Float64x` `copysign` (`copysignf64x`): `long double` on `aarch64`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn copysignf64x(x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
+        copysignl(x, y)
+    }
+
+    /// `strfroml` on `aarch64`: the `long double` (binary128) argument arrives in `v0`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn strfroml(
+        s: *mut c_char,
+        n: usize,
+        format: *const c_char,
+        fp: uint64x2_t,
+    ) -> c_int {
+        // SAFETY: forwarded; `s`/`format` meet the `strfroml` contract.
+        unsafe { super::strfrom_ld::strfrom_ld(s, n, format, to_ld(fp)) }
     }
 
     /// `long double` absolute value (`fabsl`) on `aarch64`.
@@ -1416,6 +1527,17 @@ mod arch {
         "fld tbyte ptr [rsp]",
         "add rsp, 24",
         "ret",
+        // glibc-internal `__strtold_internal(nptr, endptr, group)`: the group flag
+        // (rdx) is ignored, so the body is identical to `strtold`.
+        ".globl __strtold_internal",
+        ".type __strtold_internal,@function",
+        "__strtold_internal:",
+        "sub rsp, 24",
+        "lea rdx, [rsp]",
+        "call {strtold_bytes}",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 24",
+        "ret",
         ".globl wcstold",
         ".type wcstold,@function",
         "wcstold:",
@@ -1537,13 +1659,49 @@ mod arch {
         "ret",
     );
 
+    /// `strfroml` body on `x86_64`. `fp` is the address of the caller's 16-byte
+    /// `long double` argument slot (its first 10 bytes are the x87 image).
+    ///
+    /// # Safety
+    ///
+    /// Same as `strfroml`; `fp` must point at a readable `long double` slot.
+    unsafe extern "C" fn strfroml_body(
+        s: *mut c_char,
+        n: usize,
+        format: *const c_char,
+        fp: *const u8,
+    ) -> c_int {
+        // SAFETY: `fp` addresses the caller's `long double` argument (see the stub).
+        let bytes = unsafe { fp.cast::<[u8; 10]>().read() };
+        // SAFETY: forwarded; `s`/`format` meet the `strfroml` contract.
+        unsafe { super::strfrom_ld::strfrom_ld(s, n, format, from_x87_bytes(bytes)) }
+    }
+
+    // `strfroml(char *s, size_t n, const char *format, long double fp)`: on entry the
+    // 16-byte `long double` is in memory at `[rsp + 8]`. Pass its address as the fourth
+    // argument (`rcx`) and tail-jump, so the stack is unchanged for the callee.
+    global_asm!(
+        ".text",
+        ".globl purelibc_strfroml",
+        ".type purelibc_strfroml,@function",
+        "purelibc_strfroml:",
+        "lea rcx, [rsp + 8]",
+        "jmp {body}",
+        body = sym strfroml_body,
+    );
+
     #[cfg(feature = "export-symbols")]
     global_asm!(
         ".globl copysignl",
+        ".globl copysignf64x",
+        ".globl strfroml",
         ".globl fabsl",
         ".globl scalbnl",
         ".globl ldexpl",
         ".set copysignl, purelibc_copysignl",
+        // TS 18661 `_Float64x` is `long double` on this ABI.
+        ".set copysignf64x, purelibc_copysignl",
+        ".set strfroml, purelibc_strfroml",
         ".set fabsl, purelibc_fabsl",
         ".set scalbnl, purelibc_scalbnl",
         ".set ldexpl, purelibc_scalbnl",
@@ -1551,12 +1709,14 @@ mod arch {
 
     #[cfg(feature = "export-symbols")]
     unsafe extern "C" {
+        fn purelibc_strfroml();
         fn purelibc_copysignl();
         fn purelibc_fabsl();
         fn purelibc_scalbnl();
         fn ldexpl();
         fn scalblnl();
         fn strtold();
+        fn __strtold_internal();
         fn wcstold();
         fn nanl();
         fn sqrtl();
@@ -1642,13 +1802,15 @@ mod arch {
 
     #[cfg(feature = "export-symbols")]
     #[used]
-    static KEEP_X87_LDBL: [crate::KeepSym; 87] = [
+    static KEEP_X87_LDBL: [crate::KeepSym; 89] = [
+        crate::KeepSym(purelibc_strfroml as *const ()),
         crate::KeepSym(purelibc_copysignl as *const ()),
         crate::KeepSym(purelibc_fabsl as *const ()),
         crate::KeepSym(purelibc_scalbnl as *const ()),
         crate::KeepSym(ldexpl as *const ()),
         crate::KeepSym(scalblnl as *const ()),
         crate::KeepSym(strtold as *const ()),
+        crate::KeepSym(__strtold_internal as *const ()),
         crate::KeepSym(wcstold as *const ()),
         crate::KeepSym(nanl as *const ()),
         crate::KeepSym(sqrtl as *const ()),

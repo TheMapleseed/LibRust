@@ -45,6 +45,8 @@ pub const AT_RANDOM: c_ulong = 25;
 pub const AT_HWCAP2: c_ulong = 26;
 /// Filename of executed program (`AT_EXECFN`).
 pub const AT_EXECFN: c_ulong = 31;
+/// Minimum alternate signal stack size the kernel requires (`AT_MINSIGSTKSZ`).
+pub const AT_MINSIGSTKSZ: c_ulong = 51;
 
 /// Upper bound on entries read, so a malformed vector cannot make `getauxval` run away.
 /// The Linux kernel provides well under this many entries.

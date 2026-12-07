@@ -12,7 +12,7 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::hint;
 use core::ptr::{null, null_mut};
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering};
 
 use crate::errno::{ENOMEM, set_errno};
 use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_RDONLY, openat_raw};
@@ -27,7 +27,7 @@ use crate::sys::mman::{
     mprotect, munmap,
 };
 use crate::types::size_t;
-use crate::unistd::{SEEK_SET, close, lseek, read};
+use crate::unistd::{SEEK_END, SEEK_SET, close, lseek, read};
 
 /// Lazy function binding (`RTLD_LAZY`).
 pub const RTLD_LAZY: c_int = 0x00001;
@@ -157,6 +157,8 @@ static MODULE_COUNT: AtomicUsize = AtomicUsize::new(2); // 0 unused, 1 = main, 2
 /// `0` = uninitialized, `1` = building, `2` = ready. Avoids re-entering `DL_LOCK`
 /// when `ensure_main_module` runs from a load already holding the loader lock.
 static MAIN_MODULE_GATE: AtomicUsize = AtomicUsize::new(0);
+/// Thread id currently running main-module initialisation (valid while the gate is 1).
+static MAIN_MODULE_OWNER: AtomicI32 = AtomicI32::new(0);
 /// Per-modid TLS epoch. Bumped when a slot is (re)claimed or unloaded so each
 /// thread drops only that slot's DTV entry — not every live module's `__thread`
 /// state (a global generation wipe caused silent TLS resets + leaks).
@@ -2816,9 +2818,18 @@ fn ensure_main_module() {
     }
     loop {
         match MAIN_MODULE_GATE.compare_exchange_weak(0, 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => break,
+            Ok(_) => {
+                MAIN_MODULE_OWNER.store(crate::unistd::gettid(), Ordering::Release);
+                break;
+            }
             Err(2) => return,
             Err(1) => {
+                // Re-entry from the thread doing the initialisation (for example an
+                // interposed `malloc` that calls `dlsym` while we allocate) must not spin
+                // on a gate only it can open.
+                if MAIN_MODULE_OWNER.load(Ordering::Acquire) == crate::unistd::gettid() {
+                    return;
+                }
                 while MAIN_MODULE_GATE.load(Ordering::Acquire) == 1 {
                     hint::spin_loop();
                 }
@@ -2975,6 +2986,148 @@ fn search_next_symbol(name: &[u8], caller: *const c_void) -> Option<*mut c_void>
         if let Some(addr) = unsafe { lookup_symbol(other, name) } {
             return Some(addr);
         }
+    }
+    None
+}
+
+/// `RTLD_NEXT` inside a statically linked image.
+///
+/// A static executable has no `PT_DYNAMIC`, so the module table cannot see its symbols. The
+/// linker's own view of them is the executable's `.symtab`, which is mapped read-only from
+/// `/proc/self/exe` and scanned in link order. The next definition is the first defined
+/// global or weak definition of `name` that does not lie inside the caller's own symbol, which
+/// is the definition `RTLD_NEXT` selects for a dynamically linked object.
+///
+/// Allocation-free: interposed allocators call `dlsym` from inside `malloc`.
+fn search_static_next(name: &[u8], caller: *const c_void) -> Option<*mut c_void> {
+    let (bias, _) = main_load_bias_and_execfn();
+    let caller_off = (caller as usize).wrapping_sub(bias);
+    // SAFETY: NUL-terminated literal path.
+    let fd = unsafe { openat_raw(AT_FDCWD, c"/proc/self/exe".as_ptr(), O_RDONLY | O_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let size = lseek(fd, 0, SEEK_END);
+    let Ok(size) = usize::try_from(size) else {
+        // SAFETY: `fd` is open and owned here.
+        unsafe { close(fd) };
+        return None;
+    };
+    // SAFETY: read-only private mapping of the whole executable; unmapped below.
+    let base = unsafe { mmap(null_mut(), size, PROT_READ, MAP_PRIVATE, fd, 0) };
+    // SAFETY: the mapping stays valid after the descriptor is closed.
+    unsafe { close(fd) };
+    if base == MAP_FAILED || base.is_null() {
+        return None;
+    }
+    // SAFETY: `base` maps `size` readable bytes until the `munmap` below.
+    let found = unsafe { scan_static_symtab(base.cast::<u8>(), size, name, caller_off, bias) };
+    // SAFETY: `base`/`size` are exactly the mapping created above.
+    unsafe { munmap(base, size) };
+    found
+}
+
+/// Scans the `.symtab` of the ELF image mapped at `base` (`size` bytes) for `name`.
+///
+/// # Safety
+///
+/// `base` must be readable for `size` bytes.
+unsafe fn scan_static_symtab(
+    base: *const u8,
+    size: usize,
+    name: &[u8],
+    caller_off: usize,
+    bias: usize,
+) -> Option<*mut c_void> {
+    const SHN_ABS: u16 = 0xfff1;
+    const STB_GLOBAL: u8 = 1;
+    const STB_WEAK: u8 = 2;
+    const STT_NOTYPE: u8 = 0;
+    const STT_FUNC: u8 = 2;
+    const STT_OBJECT: u8 = 1;
+
+    // Returns `true` when `[off, off + len)` lies inside the mapping.
+    let in_bounds = |off: usize, len: usize| off.checked_add(len).is_some_and(|end| end <= size);
+    if !in_bounds(0, core::mem::size_of::<Elf64Ehdr>()) {
+        return None;
+    }
+    // SAFETY: bounds checked above; `read_unaligned` tolerates any alignment.
+    let eh = unsafe { core::ptr::read_unaligned(base.cast::<Elf64Ehdr>()) };
+    if eh.e_ident[..4] != *b"\x7fELF" || eh.e_ident[4] != 2 {
+        return None;
+    }
+    let shent = usize::from(eh.e_shentsize);
+    let shnum = usize::from(eh.e_shnum);
+    let shoff = eh.e_shoff as usize;
+    if shent != core::mem::size_of::<Elf64Shdr>() || shnum == 0 {
+        return None;
+    }
+    let sh_len = shnum.checked_mul(shent)?;
+    if !in_bounds(shoff, sh_len) {
+        return None;
+    }
+    let shdr = |i: usize| -> Elf64Shdr {
+        // SAFETY: `i < shnum` and the whole table was bounds checked above.
+        unsafe { core::ptr::read_unaligned(base.add(shoff + i * shent).cast::<Elf64Shdr>()) }
+    };
+    let symtab = (0..shnum).map(shdr).find(|s| s.sh_type == SHT_SYMTAB)?;
+    let str_idx = usize::try_from(symtab.sh_link).ok().filter(|&i| i < shnum)?;
+    let strtab = shdr(str_idx);
+    if symtab.sh_entsize as usize != core::mem::size_of::<Elf64Sym>() {
+        return None;
+    }
+    let sym_off = usize::try_from(symtab.sh_offset).ok()?;
+    let sym_len = usize::try_from(symtab.sh_size).ok()?;
+    let str_off = usize::try_from(strtab.sh_offset).ok()?;
+    let str_len = usize::try_from(strtab.sh_size).ok()?;
+    if !in_bounds(sym_off, sym_len) || !in_bounds(str_off, str_len) {
+        return None;
+    }
+    let count = sym_len / core::mem::size_of::<Elf64Sym>();
+    for i in 0..count {
+        let off = sym_off + i * core::mem::size_of::<Elf64Sym>();
+        // SAFETY: `off + sizeof(Elf64Sym)` lies inside the symbol table bounds checked above.
+        let sym = unsafe { core::ptr::read_unaligned(base.add(off).cast::<Elf64Sym>()) };
+        if sym.st_name == 0 || sym.st_shndx == 0 {
+            continue;
+        }
+        let bind = sym.st_info >> 4;
+        let kind = sym.st_info & 0xf;
+        if (bind != STB_GLOBAL && bind != STB_WEAK)
+            || !matches!(kind, STT_NOTYPE | STT_OBJECT | STT_FUNC)
+        {
+            continue;
+        }
+        let Ok(nm_rel) = usize::try_from(sym.st_name) else {
+            continue;
+        };
+        let Some(nm_start) = str_off.checked_add(nm_rel) else {
+            continue;
+        };
+        if !in_bounds(nm_start, name.len() + 1) {
+            continue;
+        }
+        let nm_end = str_off + str_len;
+        // SAFETY: `nm_start + name.len() + 1 <= size` was checked above.
+        let candidate = unsafe { core::slice::from_raw_parts(base.add(nm_start), name.len() + 1) };
+        if candidate[name.len()] != 0 || candidate[..name.len()] != *name {
+            continue;
+        }
+        if nm_start + name.len() >= nm_end {
+            continue;
+        }
+        let v = sym.st_value as usize;
+        let len = (sym.st_size as usize).max(1);
+        if caller_off >= v && caller_off - v < len {
+            // The caller's own definition is not the "next" one.
+            continue;
+        }
+        let addr = if sym.st_shndx == SHN_ABS {
+            v
+        } else {
+            bias.wrapping_add(v)
+        };
+        return Some(addr as *mut c_void);
     }
     None
 }
@@ -3256,7 +3409,8 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
         return null_mut();
     }
     if handle == RTLD_NEXT {
-        if let Some(addr) = search_next_symbol(name, caller) {
+        let next = search_next_symbol(name, caller).or_else(|| search_static_next(name, caller));
+        if let Some(addr) = next {
             set_dlerror(None);
             return addr;
         }

@@ -2,6 +2,7 @@
 #ifndef _DIRENT_H
 #define _DIRENT_H
 
+#include <sys/cdefs.h>
 #include <bits/types.h>
 #include <stdint.h>
 
@@ -26,13 +27,28 @@ struct dirent {
     char d_name[256];
 };
 
+/* LP64: 64-bit offsets and inode numbers are already the native ones, so
+   `struct dirent64` has the same layout and ABI as `struct dirent`. */
+#if defined _LARGEFILE64_SOURCE || defined _GNU_SOURCE
+struct dirent64 {
+    ino64_t d_ino;
+    off64_t d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[256];
+};
+#endif
+
 typedef struct _PURELIBC_DIR DIR;
 
 DIR *fdopendir(int fd);
 DIR *opendir(const char *name);
 struct dirent *readdir(DIR *dirp);
-struct dirent *readdir64(DIR *dirp);
 int readdir_r(DIR *dirp, struct dirent *entry, struct dirent **result);
+#if defined _LARGEFILE64_SOURCE || defined _GNU_SOURCE
+struct dirent64 *readdir64(DIR *dirp);
+int readdir64_r(DIR *dirp, struct dirent64 *entry, struct dirent64 **result);
+#endif
 void rewinddir(DIR *dirp);
 long telldir(DIR *dirp);
 void seekdir(DIR *dirp, long loc);

@@ -85,6 +85,24 @@ pub extern "C" fn copysignf(x: c_float, y: c_float) -> c_float {
     core_math::f32_copysign(x, y)
 }
 
+/// TS 18661 `_Float32` `copysign` (`copysignf32`): same ABI as `copysignf`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn copysignf32(x: c_float, y: c_float) -> c_float {
+    core_math::f32_copysign(x, y)
+}
+
+/// TS 18661 `_Float64` `copysign` (`copysignf64`): same ABI as `copysign`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn copysignf64(x: c_double, y: c_double) -> c_double {
+    core_math::f64_copysign(x, y)
+}
+
+/// TS 18661 `_Float32x` `copysign` (`copysignf32x`): same ABI as `copysign`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn copysignf32x(x: c_double, y: c_double) -> c_double {
+    core_math::f64_copysign(x, y)
+}
+
 /// Square root (`sqrt`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sqrt(x: c_double) -> c_double {

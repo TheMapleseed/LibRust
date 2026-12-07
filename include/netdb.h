@@ -20,6 +20,10 @@ extern "C" {
 #define AI_ALL 0x0010
 #define AI_ADDRCONFIG 0x0020
 #define AI_NUMERICSERV 0x0400
+#define AI_IDN 0x0040
+#define AI_CANONIDN 0x0080
+#define NETDB_INTERNAL (-1)
+#define NETDB_SUCCESS 0
 
 #define NI_NUMERICHOST 0x01
 #define NI_NUMERICSERV 0x02

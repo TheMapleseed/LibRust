@@ -2,6 +2,7 @@
 #ifndef _SPAWN_H
 #define _SPAWN_H
 
+#include <sys/cdefs.h>
 #include <bits/types.h>
 #include <sched.h>
 #include <signal.h>

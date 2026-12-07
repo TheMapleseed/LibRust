@@ -133,12 +133,25 @@ int vsprintf(char *str, const char *format, va_list ap);
 int vsnprintf(char *str, size_t size, const char *format, va_list ap);
 int vasprintf(char **strp, const char *format, va_list ap);
 
-int scanf(const char *format, ...);
-int fscanf(FILE *stream, const char *format, ...);
-int sscanf(const char *str, const char *format, ...);
-int vscanf(const char *format, va_list ap);
-int vfscanf(FILE *stream, const char *format, va_list ap);
-int vsscanf(const char *str, const char *format, va_list ap);
+/* scanf family. glibc ABI: C99 and later use the `__isoc99_*` entry points; C23
+ * (`_ISOC23_SOURCE`) uses `__isoc23_*`, where `%i` also accepts the `0b` prefix.
+ * The redirect is an asm label, not a macro, as in glibc: a macro would also
+ * rewrite `scanf` when it is passed as an argument to another macro. */
+#if __GLIBC_USE_C23_STRTOL
+int scanf(const char *format, ...) __asm__("__isoc23_scanf");
+int fscanf(FILE *stream, const char *format, ...) __asm__("__isoc23_fscanf");
+int sscanf(const char *str, const char *format, ...) __asm__("__isoc23_sscanf");
+int vscanf(const char *format, va_list ap) __asm__("__isoc23_vscanf");
+int vfscanf(FILE *stream, const char *format, va_list ap) __asm__("__isoc23_vfscanf");
+int vsscanf(const char *str, const char *format, va_list ap) __asm__("__isoc23_vsscanf");
+#else
+int scanf(const char *format, ...) __asm__("__isoc99_scanf");
+int fscanf(FILE *stream, const char *format, ...) __asm__("__isoc99_fscanf");
+int sscanf(const char *str, const char *format, ...) __asm__("__isoc99_sscanf");
+int vscanf(const char *format, va_list ap) __asm__("__isoc99_vscanf");
+int vfscanf(FILE *stream, const char *format, va_list ap) __asm__("__isoc99_vfscanf");
+int vsscanf(const char *str, const char *format, va_list ap) __asm__("__isoc99_vsscanf");
+#endif
 
 /* C99 scanf redirects (glibc ABI). */
 int __isoc99_scanf(const char *format, ...);
@@ -197,25 +210,6 @@ int __sscanf_chk(const char *s, size_t slen, const char *format, ...);
     __fscanf_chk(fp, _PURELIBC_FORTIFY_FLAG, __VA_ARGS__)
 #  define sscanf(s, ...) \
     __sscanf_chk(s, __builtin_object_size(s, 0), __VA_ARGS__)
-#  endif
-#elif !defined(_PURELIBC_ISOC99_SCANF)
-/* Without fortify, redirect to the C99 or C23 scanf entry points (glibc ABI).
- * C23 (`_ISOC23_SOURCE`) accepts the `0b` binary prefix in `%i`. */
-#  define _PURELIBC_ISOC99_SCANF 1
-#  if __GLIBC_USE_C23_STRTOL
-#  define scanf __isoc23_scanf
-#  define fscanf __isoc23_fscanf
-#  define sscanf __isoc23_sscanf
-#  define vscanf __isoc23_vscanf
-#  define vfscanf __isoc23_vfscanf
-#  define vsscanf __isoc23_vsscanf
-#  else
-#  define scanf __isoc99_scanf
-#  define fscanf __isoc99_fscanf
-#  define sscanf __isoc99_sscanf
-#  define vscanf __isoc99_vscanf
-#  define vfscanf __isoc99_vfscanf
-#  define vsscanf __isoc99_vsscanf
 #  endif
 #endif
 

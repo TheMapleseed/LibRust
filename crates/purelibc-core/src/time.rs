@@ -1300,56 +1300,41 @@ fn strptime_impl(input: &[u8], fmt: &[u8], t: &mut tm, locale: &LocaleTimeData) 
                 *t = gmtime_from_epoch(epoch)?;
             }
             b'z' => {
-                if si >= input.len() {
-                    return None;
+                // glibc `strptime` `%z`: `Z`, or a sign followed by two digits (hours),
+                // four digits (hhmm), or `hh:mm`. Hours are not range-checked; minutes
+                // must be 0..=59. Any other digit count is rejected.
+                while si < input.len() && input[si].is_ascii_whitespace() {
+                    si += 1;
                 }
-                if input[si] == b'Z' || input[si] == b'z' {
+                if input.get(si).copied() == Some(b'Z') {
                     t.tm_gmtoff = 0;
                     si += 1;
                 } else {
-                    let sign: c_long = match input[si] {
-                        b'+' => 1,
-                        b'-' => -1,
+                    let sign: c_long = match input.get(si).copied() {
+                        Some(b'+') => 1,
+                        Some(b'-') => -1,
                         _ => return None,
                     };
                     si += 1;
-                    if si + 2 > input.len()
-                        || !input[si].is_ascii_digit()
-                        || !input[si + 1].is_ascii_digit()
-                    {
-                        return None;
-                    }
-                    let hh =
-                        c_long::from(input[si] - b'0') * 10 + c_long::from(input[si + 1] - b'0');
-                    if hh > 23 {
-                        return None;
-                    }
-                    si += 2;
-                    let mut mm: c_long = 0;
-                    if si + 3 <= input.len()
-                        && input[si] == b':'
-                        && input[si + 1].is_ascii_digit()
-                        && input[si + 2].is_ascii_digit()
-                    {
+                    let mut val: c_long = 0;
+                    let mut n = 0usize;
+                    while n < 4 && si < input.len() && input[si].is_ascii_digit() {
+                        val = val * 10 + c_long::from(input[si] - b'0');
                         si += 1;
-                        mm = c_long::from(input[si] - b'0') * 10
-                            + c_long::from(input[si + 1] - b'0');
-                        if mm > 59 {
-                            return None;
+                        n += 1;
+                        if n == 2
+                            && input.get(si).copied() == Some(b':')
+                            && input.get(si + 1).is_some_and(u8::is_ascii_digit)
+                        {
+                            si += 1;
                         }
-                        si += 2;
-                    } else if si + 2 <= input.len()
-                        && input[si].is_ascii_digit()
-                        && input[si + 1].is_ascii_digit()
-                    {
-                        mm = c_long::from(input[si] - b'0') * 10
-                            + c_long::from(input[si + 1] - b'0');
-                        if mm > 59 {
-                            return None;
-                        }
-                        si += 2;
                     }
-                    t.tm_gmtoff = sign * (hh * 3600 + mm * 60);
+                    if n == 2 {
+                        val *= 100;
+                    } else if n != 4 || val % 100 >= 60 {
+                        return None;
+                    }
+                    t.tm_gmtoff = sign * ((val / 100) * 3600 + (val % 100) * 60);
                 }
             }
             b'n' | b't' => {

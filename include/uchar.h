@@ -53,6 +53,12 @@ size_t mbrtoc32(char32_t *pc32, const char *s, size_t n, mbstate_t *ps);
  */
 size_t c32rtomb(char *s, char32_t c32, mbstate_t *ps);
 
+/* C23 §7.28.3: one UTF-8 code unit per call (char8_t, see above). */
+#if !defined(__cplusplus) && ((defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L) || defined(_GNU_SOURCE))
+size_t mbrtoc8(char8_t *pc8, const char *s, size_t n, mbstate_t *ps);
+size_t c8rtomb(char *s, char8_t c8, mbstate_t *ps);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

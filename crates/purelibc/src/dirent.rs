@@ -211,6 +211,21 @@ pub unsafe extern "C" fn readdir64(dirp: *mut DIR) -> *mut dirent {
     unsafe { readdir(dirp) }
 }
 
+/// LP64 `readdir64_r`: `struct dirent64` has the same layout as `dirent`.
+///
+/// # Safety
+///
+/// See [`readdir_r`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn readdir64_r(
+    dirp: *mut DIR,
+    entry: *mut dirent,
+    result: *mut *mut dirent,
+) -> c_int {
+    // SAFETY: forwarded unchanged; the contract is identical to `readdir_r`.
+    unsafe { readdir_r(dirp, entry, result) }
+}
+
 /// Thread-safe reentrant directory entry reader (`readdir_r(3)`).
 ///
 /// # Safety

@@ -63,6 +63,9 @@ pub const SIGWINCH: c_int = 28;
 pub const SIGIO: c_int = 29;
 /// Power failure.
 pub const SIGPWR: c_int = 30;
+
+/// Coprocessor stack fault (Linux `SIGSTKFLT`).
+pub const SIGSTKFLT: c_int = 16;
 /// Bad system call.
 pub const SIGSYS: c_int = 31;
 
@@ -254,44 +257,59 @@ pub const fn mask_for_procmask(_how: c_int, raw_mask: u64) -> u64 {
     raw_mask & !INTERNAL_SIG_MASK
 }
 
+/// Canonical signal names and descriptions, in glibc's `sysdeps/generic/siglist.h`
+/// order: `(signal, abbreviation, description)`. Both strings carry a trailing
+/// NUL so the C ABI can return them directly. When two rows share a number the
+/// first wins, matching glibc (`SIGIO` is `SIGPOLL` on Linux, abbreviated `POLL`).
+const SIGNAL_TABLE: &[(c_int, &[u8], &[u8])] = &[
+    (SIGHUP, b"HUP\0", b"Hangup\0"),
+    (SIGINT, b"INT\0", b"Interrupt\0"),
+    (SIGQUIT, b"QUIT\0", b"Quit\0"),
+    (SIGILL, b"ILL\0", b"Illegal instruction\0"),
+    (SIGTRAP, b"TRAP\0", b"Trace/breakpoint trap\0"),
+    (SIGABRT, b"ABRT\0", b"Aborted\0"),
+    (SIGFPE, b"FPE\0", b"Floating point exception\0"),
+    (SIGKILL, b"KILL\0", b"Killed\0"),
+    (SIGBUS, b"BUS\0", b"Bus error\0"),
+    (SIGSYS, b"SYS\0", b"Bad system call\0"),
+    (SIGSEGV, b"SEGV\0", b"Segmentation fault\0"),
+    (SIGPIPE, b"PIPE\0", b"Broken pipe\0"),
+    (SIGALRM, b"ALRM\0", b"Alarm clock\0"),
+    (SIGTERM, b"TERM\0", b"Terminated\0"),
+    (SIGURG, b"URG\0", b"Urgent I/O condition\0"),
+    (SIGSTOP, b"STOP\0", b"Stopped (signal)\0"),
+    (SIGTSTP, b"TSTP\0", b"Stopped\0"),
+    (SIGCONT, b"CONT\0", b"Continued\0"),
+    (SIGCHLD, b"CHLD\0", b"Child exited\0"),
+    (SIGTTIN, b"TTIN\0", b"Stopped (tty input)\0"),
+    (SIGTTOU, b"TTOU\0", b"Stopped (tty output)\0"),
+    (SIGIO, b"POLL\0", b"I/O possible\0"),
+    (SIGXCPU, b"XCPU\0", b"CPU time limit exceeded\0"),
+    (SIGXFSZ, b"XFSZ\0", b"File size limit exceeded\0"),
+    (SIGVTALRM, b"VTALRM\0", b"Virtual timer expired\0"),
+    (SIGPROF, b"PROF\0", b"Profiling timer expired\0"),
+    (SIGUSR1, b"USR1\0", b"User defined signal 1\0"),
+    (SIGUSR2, b"USR2\0", b"User defined signal 2\0"),
+    (SIGWINCH, b"WINCH\0", b"Window changed\0"),
+    (SIGSTKFLT, b"STKFLT\0", b"Stack fault\0"),
+    (SIGPWR, b"PWR\0", b"Power failure\0"),
+];
+
+/// Returns the NUL-terminated `(abbreviation, description)` pair for `sig`, or
+/// `None` when `sig` is not in glibc's canonical table (real-time and unknown
+/// signals have no table row).
+pub fn signal_names(sig: c_int) -> Option<(&'static [u8], &'static [u8])> {
+    SIGNAL_TABLE
+        .iter()
+        .find(|row| row.0 == sig)
+        .map(|row| (row.1, row.2))
+}
+
 /// Returns the fixed description for `sig` (without trailing NUL), or `None` when
 /// `sig` has no fixed text (real-time and unknown signals are formatted by
 /// [`format_signal_text`]).
 pub fn signal_description(sig: c_int) -> Option<&'static [u8]> {
-    let text: &'static [u8] = match sig {
-        SIGHUP => b"Hangup",
-        SIGINT => b"Interrupt",
-        SIGQUIT => b"Quit",
-        SIGILL => b"Illegal instruction",
-        SIGTRAP => b"Trace/breakpoint trap",
-        SIGABRT => b"Aborted",
-        SIGBUS => b"Bus error",
-        SIGFPE => b"Floating point exception",
-        SIGKILL => b"Killed",
-        SIGUSR1 => b"User defined signal 1",
-        SIGSEGV => b"Segmentation fault",
-        SIGUSR2 => b"User defined signal 2",
-        SIGPIPE => b"Broken pipe",
-        SIGALRM => b"Alarm clock",
-        SIGTERM => b"Terminated",
-        SIGCHLD => b"Child exited",
-        SIGCONT => b"Continued",
-        SIGSTOP => b"Stopped (signal)",
-        SIGTSTP => b"Stopped",
-        SIGTTIN => b"Stopped (tty input)",
-        SIGTTOU => b"Stopped (tty output)",
-        SIGURG => b"Urgent I/O condition",
-        SIGXCPU => b"CPU time limit exceeded",
-        SIGXFSZ => b"File size limit exceeded",
-        SIGVTALRM => b"Virtual timer expired",
-        SIGPROF => b"Profiling timer expired",
-        SIGWINCH => b"Window changed",
-        SIGIO => b"I/O possible",
-        SIGPWR => b"Power failure",
-        SIGSYS => b"Bad system call",
-        _ => return None,
-    };
-    Some(text)
+    signal_names(sig).map(|(_, descr)| &descr[..descr.len() - 1])
 }
 
 /// Formats the `strsignal(3)` text for `sig` into `buf`, NUL-terminated.

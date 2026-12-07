@@ -297,6 +297,9 @@ extern "C" {
 #define SYS_statx 332
 #endif
 
+/* Kernel-style spellings used by glibc sources (<asm/unistd.h> names). */
+#define __NR_futex SYS_futex
+
 long syscall(long number, ...);
 
 #ifdef __cplusplus

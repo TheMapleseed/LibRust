@@ -16,7 +16,7 @@ use purelibc_core::string::{
     memmem_offset, strcasestr_offset, strcspn_bytes, strspn_bytes, strverscmp_bytes, write_unknown,
 };
 
-use crate::errno::{EINVAL, ERANGE, set_errno};
+use crate::errno::{EINVAL, ERANGE};
 use crate::ffi::{SyncCell, cstr_mut, slice_from};
 use crate::malloc::malloc;
 use crate::types::size_t;
@@ -686,6 +686,25 @@ pub unsafe extern "C" fn strlcpy(dest: *mut c_char, src: *const c_char, size: si
     len
 }
 
+/// Fortify `strlcat` (`__strlcat_chk`): aborts if `size > destlen`.
+///
+/// # Safety
+///
+/// Same as [`strlcat`], plus `dest` must be writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strlcat_chk(
+    dest: *mut c_char,
+    src: *const c_char,
+    size: size_t,
+    destlen: size_t,
+) -> size_t {
+    if size > destlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: size check passed; caller contracts match `strlcat`.
+    unsafe { strlcat(dest, src, size) }
+}
+
 /// Fortify `strlcpy` (`__strlcpy_chk`): aborts if `size > destlen`.
 ///
 /// # Safety
@@ -1038,7 +1057,7 @@ pub unsafe extern "C" fn __xpg_strerror_r(
     }
     let mut tmp = [0u8; 96];
     let (msg, ret) = match error_message(errnum) {
-        Some(m) => (m, 0),
+        Some(m) => (m.to_bytes(), 0),
         None => {
             let n = write_unknown(&mut tmp, b"Unknown error ", errnum);
             (&tmp[..n], EINVAL)
@@ -1061,15 +1080,23 @@ pub unsafe extern "C" fn __xpg_strerror_r(
     ret
 }
 
-/// POSIX `strerror_r`.
+/// GNU `strerror_r(errnum, buf, buflen)` (`_GNU_SOURCE`).
+///
+/// For a known `errnum` this returns the static message itself, which is never
+/// truncated (glibc `string/strerror_r.c`). For an unknown `errnum` it writes
+/// `Unknown error N` into `buf`, truncated to `buflen`, and returns `buf`.
 ///
 /// # Safety
 ///
-/// See [`__xpg_strerror_r`].
+/// `buf` must be valid for writes of `buflen` bytes.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn strerror_r(errnum: c_int, buf: *mut c_char, buflen: size_t) -> c_int {
-    // SAFETY: forwarded to `__xpg_strerror_r`.
-    unsafe { __xpg_strerror_r(errnum, buf, buflen) }
+pub unsafe extern "C" fn strerror_r(errnum: c_int, buf: *mut c_char, buflen: size_t) -> *mut c_char {
+    if let Some(msg) = error_message(errnum) {
+        return msg.as_ptr().cast_mut();
+    }
+    // SAFETY: forwarded to `__xpg_strerror_r` with the caller's buffer contract.
+    let _ = unsafe { __xpg_strerror_r(errnum, buf, buflen) };
+    buf
 }
 
 /// Returns a human-readable string describing `errnum`.
@@ -1077,10 +1104,10 @@ pub unsafe extern "C" fn strerror_r(errnum: c_int, buf: *mut c_char, buflen: siz
 pub extern "C" fn strerror(errnum: c_int) -> *mut c_char {
     let buf_ptr = STRERROR_BUF.as_ptr().cast::<c_char>();
     // SAFETY: `STRERROR_BUF` is a 128-byte static buffer per C standard.
-    let rc = unsafe { __xpg_strerror_r(errnum, buf_ptr, 128) };
-    if rc == EINVAL {
-        set_errno(EINVAL);
-    }
+    // `strerror` reports an unknown `errnum` in its text only; it must not change `errno`
+    // (glibc string/test-strerror-errno.c), so the `EINVAL` status from `__xpg_strerror_r`
+    // is deliberately ignored here.
+    let _ = unsafe { __xpg_strerror_r(errnum, buf_ptr, 128) };
     buf_ptr
 }
 
@@ -1088,6 +1115,16 @@ pub extern "C" fn strerror(errnum: c_int) -> *mut c_char {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn strerror_l(errnum: c_int, _loc: crate::locale::locale_t) -> *mut c_char {
     strerror(errnum)
+}
+
+/// GNU `strerrorname_np`: the symbolic errno name (for example `"EINVAL"`), or NULL
+/// for an unknown value. The returned string is static and NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn strerrorname_np(errnum: c_int) -> *const c_char {
+    match purelibc_core::errno::error_name(errnum) {
+        Some(name) => name.as_ptr().cast::<c_char>(),
+        None => null_mut(),
+    }
 }
 
 /// Returns a human-readable string describing signal `sig`.
@@ -1102,6 +1139,26 @@ pub extern "C" fn strsignal(sig: c_int) -> *mut c_char {
         memcpy(dst.cast(), tmp.as_ptr().cast(), len);
         *dst.add(len) = 0;
         dst.cast()
+    }
+}
+
+/// Returns the abbreviated name of signal `sig` without the `SIG` prefix
+/// (`sigabbrev_np`, GNU), e.g. `"HUP"`; NULL when `sig` has no canonical name.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn sigabbrev_np(sig: c_int) -> *const c_char {
+    match purelibc_core::signal::signal_names(sig) {
+        Some((abbrev, _)) => abbrev.as_ptr().cast::<c_char>(),
+        None => null_mut(),
+    }
+}
+
+/// Returns the description of signal `sig` (`sigdescr_np`, GNU), e.g.
+/// `"Hangup"`; NULL when `sig` has no canonical description.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn sigdescr_np(sig: c_int) -> *const c_char {
+    match purelibc_core::signal::signal_names(sig) {
+        Some((_, descr)) => descr.as_ptr().cast::<c_char>(),
+        None => null_mut(),
     }
 }
 

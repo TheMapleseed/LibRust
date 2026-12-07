@@ -65,6 +65,14 @@ long double fabsl(long double x);
 double copysign(double x, double y);
 float copysignf(float x, float y);
 long double copysignl(long double x, long double y);
+#if defined(_GNU_SOURCE) || defined(__STDC_WANT_IEC_60559_TYPES_EXT__)
+/* TS 18661-3 names. `_Float32`/`_Float64`/`_Float32x`/`_Float64x` have the same
+   ABI as `float`/`double`/`double`/`long double` on these targets. */
+float copysignf32(float x, float y);
+double copysignf64(double x, double y);
+double copysignf32x(double x, double y);
+long double copysignf64x(long double x, long double y);
+#endif
 double sqrt(double x);
 float sqrtf(float x);
 long double sqrtl(long double x);

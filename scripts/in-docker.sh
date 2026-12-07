@@ -20,7 +20,14 @@ fi
 
 # CAP_SYS_ADMIN is required for `scripts/run-libc-test.sh` (mount namespaces /
 # pivot_root). Keep the rest of the default Docker capability set.
-exec docker run --rm --platform "$PLATFORM" --cap-add=SYS_ADMIN --security-opt=seccomp=unconfined \
+# CAP_SYS_TIME is granted only to glibc harness runs: upstream tst-clock_settime
+# calls clock_settime(CLOCK_REALTIME). The kernel clock is shared with the host.
+EXTRA_CAPS=""
+case "$*" in
+    *run-glibc-tests*) EXTRA_CAPS="--cap-add=SYS_TIME" ;;
+esac
+# shellcheck disable=SC2086
+exec docker run --rm --platform "$PLATFORM" --cap-add=SYS_ADMIN $EXTRA_CAPS --security-opt=seccomp=unconfined \
     -v "$ROOT":/work \
     -v purelibc-cargo-home:/usr/local/cargo/registry \
     -v "purelibc-target-$ARCH_TAG":/cargo-target \

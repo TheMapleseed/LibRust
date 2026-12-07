@@ -7,6 +7,7 @@
 #include <features.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/cdefs.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -99,11 +100,26 @@ long __isoc23_strtol(const char *nptr, char **endptr, int base);
 unsigned long __isoc23_strtoul(const char *nptr, char **endptr, int base);
 long long __isoc23_strtoll(const char *nptr, char **endptr, int base);
 unsigned long long __isoc23_strtoull(const char *nptr, char **endptr, int base);
+#if defined(_GNU_SOURCE)
+long __isoc23_strtol_l(const char *nptr, char **endptr, int base, locale_t loc);
+unsigned long __isoc23_strtoul_l(const char *nptr, char **endptr, int base, locale_t loc);
+long long __isoc23_strtoll_l(const char *nptr, char **endptr, int base, locale_t loc);
+unsigned long long __isoc23_strtoull_l(const char *nptr, char **endptr, int base, locale_t loc);
+#endif
 #if __GLIBC_USE_C23_STRTOL
 #define strtol __isoc23_strtol
 #define strtoul __isoc23_strtoul
 #define strtoll __isoc23_strtoll
 #define strtoull __isoc23_strtoull
+/* BSD aliases of strtoll/strtoull follow the same C23 binary-prefix rules. */
+#define strtoq __isoc23_strtoll
+#define strtouq __isoc23_strtoull
+#if defined(_GNU_SOURCE)
+#define strtol_l __isoc23_strtol_l
+#define strtoul_l __isoc23_strtoul_l
+#define strtoll_l __isoc23_strtoll_l
+#define strtoull_l __isoc23_strtoull_l
+#endif
 #endif
 double strtod(const char *nptr, char **endptr);
 float strtof(const char *nptr, char **endptr);
@@ -115,6 +131,7 @@ double strtof32x(const char *nptr, char **endptr);
 /* glibc-internal: strtof/strtod with a locale-grouping flag (see stdlib/strtod.rs). */
 float __strtof_internal(const char *nptr, char **endptr, int group);
 double __strtod_internal(const char *nptr, char **endptr, int group);
+long double __strtold_internal(const char *nptr, char **endptr, int group);
 /* Locale-explicit integer parsing (glibc strtol_l family; see stdlib/strtol.rs). */
 long int strtol_l(const char *nptr, char **endptr, int base, locale_t loc);
 unsigned long int strtoul_l(const char *nptr, char **endptr, int base, locale_t loc);
@@ -165,6 +182,13 @@ char *ptsname(int fd);
 int ptsname_r(int fd, char *buf, size_t buflen);
 int getloadavg(double loadavg[], int nelem);
 
+/* Comparison callback types (glibc stdlib.h). */
+typedef int (*__compar_fn_t)(const void *, const void *);
+#if defined(_GNU_SOURCE)
+typedef __compar_fn_t comparison_fn_t;
+typedef int (*__compar_d_fn_t)(const void *, const void *, void *);
+#endif
+
 void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *));
 void qsort_r(
     void *base,
@@ -180,6 +204,12 @@ void *bsearch(
     size_t size,
     int (*compar)(const void *, const void *)
 );
+/* C23: a `const` base yields a `const` result (upstream `stdlib.h`). */
+#if __GLIBC_USE_ISOC23 && defined __glibc_const_generic
+# define bsearch(KEY, BASE, NMEMB, SIZE, COMPAR) \
+  __glibc_const_generic (BASE, const void *, \
+                         bsearch (KEY, BASE, NMEMB, SIZE, COMPAR))
+#endif
 
 char *mktemp(char *template_str);
 int mkstemp(char *template_str);
@@ -190,6 +220,9 @@ int mkstemps(char *template_str, int suffixlen);
 int mkostemps(char *template_str, int suffixlen, int flags);
 char *mkdtemp(char *template_str);
 char *realpath(const char *path, char *resolved_path);
+#if defined _GNU_SOURCE
+char *canonicalize_file_name(const char *name);
+#endif
 int system(const char *command);
 
 int mblen(const char *s, size_t n);

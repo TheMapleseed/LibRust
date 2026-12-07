@@ -35,6 +35,20 @@ typedef long off_t;
 typedef long off64_t;
 #endif
 
+/* glibc internal "__*_t" spellings used by its public headers and by
+ * <support/...> (LP64 Linux representations). */
+#ifndef _PURELIBC_INTERNAL_TYPES_DEFINED
+#define _PURELIBC_INTERNAL_TYPES_DEFINED
+typedef long __time_t;
+typedef long __time64_t;
+typedef long __suseconds_t;
+typedef long __off_t;
+typedef long __off64_t;
+typedef __off64_t __loff_t;
+typedef long __syscall_slong_t;
+typedef unsigned long __syscall_ulong_t;
+#endif
+
 #ifndef _PID_T_DEFINED
 #define _PID_T_DEFINED
 typedef int pid_t;
@@ -98,6 +112,8 @@ typedef unsigned long dev_t;
 #define _INO_T_DEFINED
 typedef unsigned long ino_t;
 typedef unsigned long ino64_t;
+typedef unsigned long __ino_t;
+typedef unsigned long __ino64_t;
 #endif
 
 #ifndef _NLINK_T_DEFINED
@@ -164,6 +180,9 @@ struct timespec {
     time_t tv_sec;
     long tv_nsec;
 };
+/* glibc's 64-bit time ABI name: on LP64 `time_t` is already 64-bit, so
+   `struct __timespec64` is `struct timespec` (see glibc struct___timespec64.h). */
+#define __timespec64 timespec
 #endif
 
 #ifndef _STRUCT_TIMEVAL_DEFINED

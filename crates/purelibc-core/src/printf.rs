@@ -54,6 +54,12 @@ pub trait PrintArgs {
     fn next_f64(&mut self) -> f64;
     /// Reads a `long double`.
     fn next_ldbl(&mut self) -> LongDouble;
+    /// Whether unsuffixed floating conversions (`%f`, `%g`, ...) read through
+    /// [`PrintArgs::next_ldbl`] instead of [`PrintArgs::next_f64`]. `strfroml` formats
+    /// a `long double` with no `L` modifier, so it returns `true`. Default: `double`.
+    fn float_is_ldbl(&self) -> bool {
+        false
+    }
     /// Supplies the `%s` slice (respecting optional `max_len` precision) to `f`.
     fn with_next_cstr(&mut self, max_len: Option<usize>, f: &mut dyn FnMut(&[u8]));
     /// Reads the next `wint_t` (`%lc`).
@@ -72,6 +78,14 @@ pub trait PrintArgs {
     }
     /// Writes byte `count` through the `%n` pointer argument matching `len`.
     fn write_count(&mut self, len: LenMod, count: usize);
+    /// Positions the reader at variadic argument `index` (1-based) for a POSIX
+    /// positional (`N$`) conversion. `kinds[k]` is the kind of argument `k + 1`,
+    /// recorded by the first pass, so implementations that cannot seek backwards
+    /// may copy their original state and skip earlier arguments. Returns `false`
+    /// if the argument cannot be located. Sequential readers keep the default.
+    fn select_arg(&mut self, _index: usize, _kinds: &[ArgKind]) -> bool {
+        true
+    }
 }
 
 fn emit_pad(sink: &mut dyn PrintSink, ch: u8, count: usize) {
@@ -846,16 +860,225 @@ fn format_uint(sink: &mut dyn PrintSink, mut val: u64, mut fmt: UintFmt<'_>) {
 /// Callback invoked for `%m` to pass the current `errno` description bytes into a writer closure.
 pub type ErrnoMsgVisitor<'a> = &'a mut dyn FnMut(&mut dyn FnMut(&[u8]));
 
+/// Maximum argument index accepted by POSIX `N$` positional specifiers.
+pub const MAX_POSITIONAL_ARGS: usize = 128;
+
+/// Formats one value through the printf engine into `dst`, writing at most `dst.len()`
+/// bytes, and returns the number of bytes the full conversion produces (the count that
+/// C23 `strfromX` reports). `fmt` is a printf format; `args` supplies the value.
+pub fn format_fp_into(dst: &mut [u8], fmt: &[u8], args: &mut dyn PrintArgs) -> usize {
+    struct SliceSink<'a> {
+        dst: &'a mut [u8],
+        pos: usize,
+        total: usize,
+    }
+    impl PrintSink for SliceSink<'_> {
+        fn write_bytes(&mut self, bytes: &[u8]) {
+            let room = self.dst.len().saturating_sub(self.pos);
+            let take = bytes.len().min(room);
+            self.dst[self.pos..self.pos + take].copy_from_slice(&bytes[..take]);
+            self.pos += take;
+            self.total += bytes.len();
+        }
+        fn written(&self) -> usize {
+            self.total
+        }
+    }
+    let mut sink = SliceSink {
+        dst,
+        pos: 0,
+        total: 0,
+    };
+    // `%m` is not defined for strfromX; supply a no-op visitor.
+    let noop: ErrnoMsgVisitor<'_> = &mut |_| {};
+    let _ = printf_core(&mut sink, fmt, args, noop);
+    sink.total
+}
+
+/// Kind of a variadic argument as consumed by a conversion. Positional (`N$`)
+/// formats record one kind per argument index so each argument can be located
+/// without relying on the order the conversions appear in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ArgKind {
+    /// Not referenced by any conversion.
+    None,
+    /// `int` (`%c`, and `*` width/precision).
+    CInt,
+    /// Integer with a length modifier; `signed` selects `next_i64` over `next_u64`.
+    Int {
+        /// Length modifier selecting the storage width.
+        len: LenMod,
+        /// Whether the value is read as signed.
+        signed: bool,
+    },
+    /// Pointer-sized value (`%p`, `%s`, `%n`).
+    Ptr,
+    /// `double` (`%f`, `%e`, `%g`, `%a`).
+    F64,
+    /// `long double` (`%Lf`, `%Le`, ...).
+    Ldbl,
+    /// `wint_t` (`%lc`).
+    WInt,
+}
+
+/// Parses a POSIX `N$` argument selector at `*i`. On success consumes it and
+/// returns `Some(N)`; otherwise leaves `*i` unchanged and returns `None`.
+fn take_pos_suffix(fmt: &[u8], i: &mut usize) -> Result<Option<usize>, Option<c_int>> {
+    let mut j = *i;
+    let mut n = 0usize;
+    while j < fmt.len() && fmt[j].is_ascii_digit() {
+        n = n.saturating_mul(10).saturating_add(usize::from(fmt[j] - b'0'));
+        j += 1;
+    }
+    if j > *i && j < fmt.len() && fmt[j] == b'$' {
+        if n == 0 || n > MAX_POSITIONAL_ARGS {
+            return Err(Some(EINVAL));
+        }
+        *i = j + 1;
+        return Ok(Some(n));
+    }
+    Ok(None)
+}
+
+/// Selects argument `index` (1-based) for a positional format. Sequential formats
+/// (`positional == None`) read arguments in order and need no selection.
+fn select_positional(
+    args: &mut dyn PrintArgs,
+    index: usize,
+    positional: Option<&[ArgKind]>,
+) -> Result<(), Option<c_int>> {
+    match positional {
+        None => Ok(()),
+        Some(kinds) => {
+            if args.select_arg(index, kinds) {
+                Ok(())
+            } else {
+                Err(Some(EINVAL))
+            }
+        }
+    }
+}
+
+/// First pass over a positional format: records the kind used by each argument index.
+struct KindRecorder {
+    /// Recorded kind per argument index (slot `k` is argument `k + 1`).
+    kinds: [ArgKind; MAX_POSITIONAL_ARGS],
+    /// Index of the argument the current conversion reads (1-based; 0 = none).
+    cur: usize,
+}
+
+impl KindRecorder {
+    fn note(&mut self, kind: ArgKind) {
+        if self.cur >= 1 && self.cur <= MAX_POSITIONAL_ARGS {
+            let slot = &mut self.kinds[self.cur - 1];
+            if *slot == ArgKind::None {
+                *slot = kind;
+            }
+        }
+    }
+}
+
+impl PrintArgs for KindRecorder {
+    fn select_arg(&mut self, index: usize, _kinds: &[ArgKind]) -> bool {
+        if index == 0 || index > MAX_POSITIONAL_ARGS {
+            return false;
+        }
+        self.cur = index;
+        true
+    }
+    fn next_cint(&mut self) -> c_int {
+        self.note(ArgKind::CInt);
+        0
+    }
+    fn next_i64(&mut self, len: LenMod) -> i64 {
+        self.note(ArgKind::Int { len, signed: true });
+        0
+    }
+    fn next_u64(&mut self, len: LenMod) -> u64 {
+        self.note(ArgKind::Int { len, signed: false });
+        0
+    }
+    fn next_ptr_addr(&mut self) -> usize {
+        self.note(ArgKind::Ptr);
+        0
+    }
+    fn next_f64(&mut self) -> f64 {
+        self.note(ArgKind::F64);
+        0.0
+    }
+    fn next_ldbl(&mut self) -> LongDouble {
+        self.note(ArgKind::Ldbl);
+        LongDouble::zero(false)
+    }
+    fn with_next_cstr(&mut self, _max_len: Option<usize>, f: &mut dyn FnMut(&[u8])) {
+        self.note(ArgKind::Ptr);
+        f(b"");
+    }
+    fn next_wint(&mut self) -> u32 {
+        self.note(ArgKind::WInt);
+        0
+    }
+    fn write_count(&mut self, _len: LenMod, _count: usize) {
+        self.note(ArgKind::Ptr);
+    }
+}
+
+/// Sink that discards output and only counts it (used by the recording pass).
+struct NullSink {
+    /// Bytes that would have been written.
+    written: usize,
+}
+
+impl PrintSink for NullSink {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.written = self.written.saturating_add(bytes.len());
+    }
+    fn written(&self) -> usize {
+        self.written
+    }
+}
+
 /// Core C11 `printf` formatter operating purely on safe slices and traits.
 ///
-/// Returns `Ok(byte_count)` or `Err(Some(errno))` (`EOVERFLOW`) / `Err(None)` on sink failure.
+/// Supports both sequential conversions and POSIX positional (`N$`) conversions,
+/// including positional `*N$` width/precision. A positional format is run twice:
+/// once to record each argument's kind, then for real with arguments selected by index.
+///
+/// Returns `Ok(byte_count)` or `Err(Some(errno))` (`EOVERFLOW`, `EINVAL`) / `Err(None)` on sink failure.
 pub fn printf_core(
     sink: &mut dyn PrintSink,
     fmt: &[u8],
     args: &mut dyn PrintArgs,
     with_errno_msg: ErrnoMsgVisitor<'_>,
 ) -> Result<c_int, Option<c_int>> {
+    if !fmt.contains(&b'$') {
+        return printf_run(sink, fmt, args, with_errno_msg, None);
+    }
+    // Pass 1: discover the kind of every positional argument (output discarded).
+    let mut recorder = KindRecorder {
+        kinds: [ArgKind::None; MAX_POSITIONAL_ARGS],
+        cur: 0,
+    };
+    let mut discard = NullSink { written: 0 };
+    let mut nop_errmsg = |_: &mut dyn FnMut(&[u8])| {};
+    let empty: &[ArgKind] = &[];
+    printf_run(&mut discard, fmt, &mut recorder, &mut nop_errmsg, Some(empty))?;
+    // Pass 2: format for real, selecting each argument by its index.
+    printf_run(sink, fmt, args, with_errno_msg, Some(&recorder.kinds))
+}
+
+/// Single formatting pass. `positional` is `None` for sequential formats; for
+/// positional formats it carries the per-index argument kinds.
+fn printf_run(
+    sink: &mut dyn PrintSink,
+    fmt: &[u8],
+    args: &mut dyn PrintArgs,
+    with_errno_msg: ErrnoMsgVisitor<'_>,
+    positional: Option<&[ArgKind]>,
+) -> Result<c_int, Option<c_int>> {
     let mut i = 0usize;
+    // Next sequentially numbered argument (1-based) for conversions without `N$`.
+    let mut seq: usize = 1;
 
     while i < fmt.len() {
         let lit_start = i;
@@ -878,6 +1101,9 @@ pub fn printf_core(
             continue;
         }
 
+        // POSIX `N$` selector comes first: `%N$[flags][width][.prec]conv`.
+        let value_pos = take_pos_suffix(fmt, &mut i)?;
+
         let mut flags = 0u8;
         while i < fmt.len() {
             match fmt[i] {
@@ -899,6 +1125,17 @@ pub fn printf_core(
 
         let mut width: usize = 0;
         if i < fmt.len() && fmt[i] == b'*' {
+            i += 1;
+            // `*N$` selects the width argument; plain `*` takes the next sequential one.
+            let w_idx = match take_pos_suffix(fmt, &mut i)? {
+                Some(n) => n,
+                None => {
+                    let v = seq;
+                    seq += 1;
+                    v
+                }
+            };
+            select_positional(args, w_idx, positional)?;
             let w = args.next_cint();
             if w < 0 {
                 flags |= FLAG_LEFT;
@@ -907,19 +1144,11 @@ pub fn printf_core(
             } else {
                 width = w as usize;
             }
-            i += 1;
         } else {
             while i < fmt.len() && fmt[i].is_ascii_digit() {
                 width = width
                     .saturating_mul(10)
                     .saturating_add(usize::from(fmt[i] - b'0'));
-                i += 1;
-            }
-            // Skip POSIX positional-argument selector `N$` (we don't reorder args,
-            // but we still need to parse and validate the rest of the specifier,
-            // e.g. to return EINVAL for `%1$w1d`).
-            if i < fmt.len() && fmt[i] == b'$' {
-                width = 0; // discard the positional index stored in width
                 i += 1;
             }
         }
@@ -928,11 +1157,21 @@ pub fn printf_core(
         if i < fmt.len() && fmt[i] == b'.' {
             i += 1;
             if i < fmt.len() && fmt[i] == b'*' {
+                i += 1;
+                // `*N$` selects the precision argument; plain `*` takes the next sequential one.
+                let p_idx = match take_pos_suffix(fmt, &mut i)? {
+                    Some(n) => n,
+                    None => {
+                        let v = seq;
+                        seq += 1;
+                        v
+                    }
+                };
+                select_positional(args, p_idx, positional)?;
                 let p = args.next_cint();
                 if p >= 0 {
                     prec = Some(p as usize);
                 }
-                i += 1;
             } else {
                 let mut p = 0usize;
                 while i < fmt.len() && fmt[i].is_ascii_digit() {
@@ -1021,6 +1260,21 @@ pub fn printf_core(
         }
         let spec = fmt[i];
         i += 1;
+
+        // Argument for the value conversion: explicit `N$`, else the next sequential one.
+        // `%m` consumes no argument.
+        let value_idx = match value_pos {
+            Some(n) => n,
+            None if spec != b'm' => {
+                let v = seq;
+                seq += 1;
+                v
+            }
+            None => 0,
+        };
+        if value_idx != 0 {
+            select_positional(args, value_idx, positional)?;
+        }
 
         match spec {
             b'd' | b'i' => {
@@ -1177,7 +1431,7 @@ pub fn printf_core(
                 args.write_count(len_mod, sink.written());
             }
             b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
-                if len_mod == LenMod::CapL {
+                if len_mod == LenMod::CapL || args.float_is_ldbl() {
                     let val = args.next_ldbl();
                     format_long_double(sink, val, spec, flags, width, prec);
                 } else {

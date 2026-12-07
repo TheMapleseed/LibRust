@@ -8,7 +8,7 @@ use core::ptr::null_mut;
 
 use purelibc_arch::ldbl::va_arg_long_double;
 use purelibc_core::ldbl::LongDouble;
-use purelibc_core::printf::{LenMod, PrintArgs, PrintSink, printf_core};
+use purelibc_core::printf::{ArgKind, LenMod, PrintArgs, PrintSink, printf_core};
 
 use crate::errno::{get_errno, set_errno};
 use crate::ffi::cstr;
@@ -190,12 +190,50 @@ impl PrintSink for AllocSink {
 
 pub(crate) struct VaPrintArgs<'v> {
     pub(crate) ap: VaList<'v>,
+    /// Copy of the `va_list` as it was before any argument was read; positional
+    /// (`N$`) conversions re-seek from here.
+    pub(crate) orig: VaList<'v>,
     pub(crate) wide_target: bool,
 }
 
 impl PrintArgs for VaPrintArgs<'_> {
     fn wide_target(&self) -> bool {
         self.wide_target
+    }
+
+    fn select_arg(&mut self, index: usize, kinds: &[ArgKind]) -> bool {
+        if index == 0 || index > kinds.len() {
+            return false;
+        }
+        // Rewind to the start of the variadic list and skip arguments 1..index by kind.
+        self.ap = self.orig.clone();
+        for kind in &kinds[..index - 1] {
+            match *kind {
+                ArgKind::None => return false,
+                ArgKind::CInt => {
+                    let _ = self.next_cint();
+                }
+                ArgKind::Int { len, signed: true } => {
+                    let _ = self.next_i64(len);
+                }
+                ArgKind::Int { len, signed: false } => {
+                    let _ = self.next_u64(len);
+                }
+                ArgKind::Ptr => {
+                    let _ = self.next_ptr_addr();
+                }
+                ArgKind::F64 => {
+                    let _ = self.next_f64();
+                }
+                ArgKind::Ldbl => {
+                    let _ = self.next_ldbl();
+                }
+                ArgKind::WInt => {
+                    let _ = self.next_wint();
+                }
+            }
+        }
+        true
     }
 
     fn next_cint(&mut self) -> c_int {
@@ -448,6 +486,7 @@ unsafe fn run_printf(sink: &mut dyn PrintSink, format: *const c_char, ap: VaList
         return -1;
     };
     let mut args = VaPrintArgs {
+        orig: ap.clone(),
         ap,
         wide_target: false,
     };

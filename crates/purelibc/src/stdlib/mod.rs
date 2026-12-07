@@ -12,7 +12,8 @@ use core::ptr::null_mut;
 use core::sync::atomic::Ordering as AtomicOrd;
 
 use crate::errno::{
-    EAGAIN, EBADF, EEXIST, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, ENOTTY, EPERM, ERANGE, set_errno,
+    EAGAIN, EBADF, EEXIST, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, ENOTTY, EPERM,
+    ERANGE, set_errno,
 };
 use crate::fcntl::{O_CREAT, O_EXCL, O_RDWR, openat_raw};
 use crate::ffi::{SyncCell, cstr, cstr_mut};
@@ -931,6 +932,15 @@ pub extern "C" fn imaxabs(j: intmax_t) -> intmax_t {
     j.wrapping_abs()
 }
 
+/// Absolute value of `intmax_t` as `uintmax_t` (`uimaxabs`, glibc 2.42).
+///
+/// Unlike `imaxabs`, the result is exact for `INTMAX_MIN`, whose magnitude
+/// is `INTMAX_MAX + 1` and is representable only as an unsigned value.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn uimaxabs(j: intmax_t) -> u64 {
+    j.unsigned_abs()
+}
+
 /// `intmax_t` quotient and remainder (`imaxdiv`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn imaxdiv(numer: intmax_t, denom: intmax_t) -> imaxdiv_t {
@@ -1469,6 +1479,186 @@ pub unsafe extern "C" fn mkdtemp(template: *mut c_char) -> *mut c_char {
     null_mut()
 }
 
+/// Buffer size for a canonical path including its NUL (`PATH_MAX`).
+const PATH_MAX_LEN: usize = 4096;
+/// Longest single path component accepted (`NAME_MAX`).
+const NAME_MAX_LEN: usize = 255;
+/// Symlinks followed while resolving one path before `ELOOP` (glibc `MAXSYMLINKS`).
+const MAX_SYMLINKS: usize = 40;
+/// `st_mode` file-type mask and the values compared against it (Linux).
+const S_IFMT_BITS: u32 = 0o170_000;
+const S_IFDIR_BITS: u32 = 0o040_000;
+const S_IFLNK_BITS: u32 = 0o120_000;
+
+/// `lstat(2)` the NUL-terminated `path`, returning its file-type-and-permission
+/// `st_mode`, or the failing `errno`.
+///
+/// # Safety
+///
+/// `path` must be a valid NUL-terminated C string.
+unsafe fn lstat_mode(path: *const c_char) -> Result<u32, c_int> {
+    // SAFETY: `stat` is plain old data; it is fully overwritten by `lstat` on success.
+    let mut st: crate::sys::stat::stat = unsafe { core::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and `st` is writable.
+    if unsafe { crate::sys::stat::lstat(path, &raw mut st) } < 0 {
+        return Err(crate::errno::get_errno());
+    }
+    Ok(st.st_mode as u32)
+}
+
+/// Canonicalizes `path` into `out` with glibc `realpath(3)` semantics.
+///
+/// Resolution is component by component against the directory reached so far.
+/// Symlinks are followed (relative targets resolve from the current directory),
+/// `.` is dropped, and `..` removes the last resolved component. Every component
+/// must exist, including the last one; a path ending in `/` must name a directory.
+///
+/// Returns `(len, status)`. `out[..len]` always holds the path resolved up to the
+/// point of failure, NUL-terminated, because glibc also reports that partial name
+/// through the caller's buffer on error.
+///
+/// # Safety
+///
+/// The `unsafe` is for the `getcwd`, `lstat`, and `readlink` calls; each receives a
+/// NUL-terminated buffer owned by this function.
+unsafe fn canonicalize_into(
+    path: &[u8],
+    out: &mut [u8; PATH_MAX_LEN],
+) -> (usize, Result<(), c_int>) {
+    if path.is_empty() {
+        out[0] = 0;
+        return (0, Err(ENOENT));
+    }
+    if path.len() >= PATH_MAX_LEN {
+        out[0] = 0;
+        return (0, Err(ENAMETOOLONG));
+    }
+    // The unresolved remainder lives in `work[start..]`. Symlink targets are
+    // spliced in front of it, so the buffer is filled from the back.
+    let mut work = [0u8; 2 * PATH_MAX_LEN];
+    let end = work.len();
+    let mut start = end - path.len();
+    work[start..].copy_from_slice(path);
+    let trailing_slash = path[path.len() - 1] == b'/';
+
+    let mut len = if path[0] == b'/' {
+        out[0] = b'/';
+        1
+    } else {
+        // SAFETY: `out` is writable for `PATH_MAX_LEN` bytes.
+        let p = unsafe { crate::unistd::getcwd(out.as_mut_ptr().cast(), PATH_MAX_LEN) };
+        if p.is_null() {
+            out[0] = 0;
+            return (0, Err(crate::errno::get_errno()));
+        }
+        out.iter().position(|&b| b == 0).unwrap_or(0)
+    };
+    out[len] = 0;
+
+    let mut links = 0usize;
+    loop {
+        while start < end && work[start] == b'/' {
+            start += 1;
+        }
+        if start == end {
+            break;
+        }
+        let name_start = start;
+        while start < end && work[start] != b'/' {
+            start += 1;
+        }
+        let name_len = start - name_start;
+        if name_len > NAME_MAX_LEN {
+            return (len, Err(ENAMETOOLONG));
+        }
+        let mut name = [0u8; NAME_MAX_LEN];
+        name[..name_len].copy_from_slice(&work[name_start..start]);
+        let name = &name[..name_len];
+        let has_more = work[start..end].iter().any(|&b| b != b'/');
+        let is_last = !has_more;
+
+        if name == b"." {
+            continue;
+        }
+        if name == b".." {
+            let mut i = len - 1;
+            while i > 0 && out[i] != b'/' {
+                i -= 1;
+            }
+            len = if i == 0 { 1 } else { i };
+            out[len] = 0;
+            continue;
+        }
+
+        // Append "/" (unless at root) and the component, keeping `out` NUL-terminated.
+        let base = len;
+        if len > 1 {
+            out[len] = b'/';
+            len += 1;
+        }
+        if len + name_len >= PATH_MAX_LEN {
+            return (base, Err(ENAMETOOLONG));
+        }
+        out[len..len + name_len].copy_from_slice(name);
+        len += name_len;
+        out[len] = 0;
+
+        let must_be_dir = is_last && trailing_slash;
+        // SAFETY: `out[..=len]` is NUL-terminated.
+        let mode = match unsafe { lstat_mode(out.as_ptr().cast()) } {
+            Ok(mode) => mode,
+            Err(e) => return (len, Err(e)),
+        };
+        let kind = mode & S_IFMT_BITS;
+        if kind == S_IFLNK_BITS {
+            links += 1;
+            if links > MAX_SYMLINKS {
+                return (len, Err(ELOOP));
+            }
+            let mut target = [0u8; PATH_MAX_LEN];
+            // SAFETY: `out` is NUL-terminated; `target` is writable for `PATH_MAX_LEN - 1`.
+            let n = unsafe {
+                crate::unistd::readlink(
+                    out.as_ptr().cast(),
+                    target.as_mut_ptr().cast(),
+                    PATH_MAX_LEN - 1,
+                )
+            };
+            if n < 0 {
+                return (len, Err(crate::errno::get_errno()));
+            }
+            let n = n as usize;
+            if n >= PATH_MAX_LEN - 1 {
+                return (len, Err(ENAMETOOLONG));
+            }
+            // Drop the link itself; an absolute target restarts from root.
+            len = base;
+            out[len] = 0;
+            if target[0] == b'/' {
+                len = 1;
+                out[0] = b'/';
+                out[1] = 0;
+            }
+            // Splice the target, with a separator when more of the path follows.
+            let sep = usize::from(has_more);
+            let pre = n + sep;
+            if pre > start {
+                return (len, Err(ENAMETOOLONG));
+            }
+            start -= pre;
+            work[start..start + n].copy_from_slice(&target[..n]);
+            if sep == 1 {
+                work[start + n] = b'/';
+            }
+            continue;
+        }
+        if (must_be_dir || !is_last) && kind != S_IFDIR_BITS {
+            return (len, Err(ENOTDIR));
+        }
+    }
+    (len, Ok(()))
+}
+
 /// Resolves `path` to a canonical absolute pathname (`realpath(3)`).
 ///
 /// # Safety
@@ -1486,58 +1676,20 @@ pub unsafe extern "C" fn realpath(path: *const c_char, resolved_path: *mut c_cha
         set_errno(ENOENT);
         return null_mut();
     }
-    // Open with `O_PATH` and read `/proc/self/fd/<fd>`, which asks the Linux VFS to
-    // perform symlink resolution, mount crossing, and `.`/`..` canonicalization atomically.
-    const O_PATH_VAL: c_int = crate::fcntl::O_PATH;
-    // SAFETY: `path` is NUL-terminated.
-    let fd = unsafe { openat_raw(crate::fcntl::AT_FDCWD, path, O_PATH_VAL, 0) };
-    if fd < 0 {
-        return null_mut();
-    }
-
-    let mut proc_path = [0u8; 48];
-    let prefix = b"/proc/self/fd/";
-    proc_path[..prefix.len()].copy_from_slice(prefix);
-    let mut n = prefix.len();
-    let mut digits = [0u8; 16];
-    let mut dc = 0usize;
-    let mut v = fd as u32;
-    loop {
-        digits[dc] = b'0' + (v % 10) as u8;
-        dc += 1;
-        v /= 10;
-        if v == 0 {
-            break;
+    let mut tmp = [0u8; PATH_MAX_LEN];
+    // SAFETY: `raw_bytes` is the caller's path (without its NUL) and `tmp` is writable
+    // for `PATH_MAX_LEN` bytes.
+    let (out_len, status) = unsafe { canonicalize_into(raw_bytes, &mut tmp) };
+    if let Err(e) = status {
+        // glibc also leaves the partially resolved name in the caller's buffer.
+        if !resolved_path.is_null() {
+            // SAFETY: `resolved_path` is writable for `PATH_MAX` bytes (caller contract);
+            // `tmp[..=out_len]` is NUL-terminated and within `PATH_MAX_LEN`.
+            unsafe { memcpy(resolved_path.cast(), tmp.as_ptr().cast(), out_len + 1) };
         }
-    }
-    while dc > 0 {
-        dc -= 1;
-        proc_path[n] = digits[dc];
-        n += 1;
-    }
-    proc_path[n] = 0;
-
-    let mut tmp = [0u8; 4096];
-    // SAFETY: `proc_path` is NUL-terminated and `tmp` is writable for 4096 bytes.
-    let rlen = unsafe {
-        crate::unistd::readlink(
-            proc_path.as_ptr().cast(),
-            tmp.as_mut_ptr().cast(),
-            tmp.len() - 1,
-        )
-    };
-    // SAFETY: `fd` was opened in this function and is no longer needed.
-    let _ = unsafe { crate::unistd::close(fd) };
-    if rlen < 0 {
+        set_errno(e);
         return null_mut();
     }
-    // `readlink` truncates when the buffer is too small and returns `bufsiz`;
-    // treat a full buffer as `ENAMETOOLONG` rather than a silently truncated path.
-    if rlen as usize >= tmp.len() - 1 {
-        set_errno(ENAMETOOLONG);
-        return null_mut();
-    }
-    let out_len = rlen as usize;
     tmp[out_len] = 0;
 
     let dst = if resolved_path.is_null() {
@@ -1553,6 +1705,18 @@ pub unsafe extern "C" fn realpath(path: *const c_char, resolved_path: *mut c_cha
     // SAFETY: `dst` has room for `out_len + 1` bytes.
     unsafe { memcpy(dst.cast(), tmp.as_ptr().cast(), out_len + 1) };
     dst
+}
+
+/// `canonicalize_file_name(3)` (GNU): `realpath(name, NULL)`, with the result
+/// allocated by `malloc`. The caller frees it.
+///
+/// # Safety
+///
+/// `name` must be null or point to a NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn canonicalize_file_name(name: *const c_char) -> *mut c_char {
+    // SAFETY: forwarded caller contract; a null `resolved_path` asks `realpath` to allocate.
+    unsafe { realpath(name, null_mut()) }
 }
 
 /// Executes shell command `command` via `/bin/sh -c command` (`system(3)`).

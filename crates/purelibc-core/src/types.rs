@@ -115,6 +115,16 @@ pub struct timeval {
     pub tv_usec: suseconds_t,
 }
 
+/// Interval timer value (`struct itimerval`): reload interval and time to expiry.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct itimerval {
+    /// Interval for periodic timer.
+    pub it_interval: timeval,
+    /// Time until next expiration.
+    pub it_value: timeval,
+}
+
 /// Broken-down calendar time (`struct tm`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

@@ -606,6 +606,25 @@ pub unsafe extern "C" fn __wcslcpy_chk(
     unsafe { wcslcpy(dst, src, size) }
 }
 
+/// Fortify `wcslcat` (`__wcslcat_chk`): aborts if `dstsize > destlen`.
+///
+/// # Safety
+///
+/// Same as [`wcslcat`], plus `dst` must be writable for `destlen` wide characters.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __wcslcat_chk(
+    dst: *mut wchar_t,
+    src: *const wchar_t,
+    dstsize: size_t,
+    destlen: size_t,
+) -> size_t {
+    if dstsize > destlen {
+        crate::string::fortify_chk_fail();
+    }
+    // SAFETY: size check passed; caller contracts match `wcslcat`.
+    unsafe { wcslcat(dst, src, dstsize) }
+}
+
 /// Appends `src` to `dst` (up to `dstsize` total); returns `wcslen(dst) + wcslen(src)` (`wcslcat(3)`).
 ///
 /// Guarantees NUL-termination when `dstsize > 0`.  The return value indicates the
@@ -1927,6 +1946,70 @@ pub unsafe extern "C" fn wcstoull_l(
     unsafe { wcstoull(nptr, endptr, base) }
 }
 
+/// C23 `wcstol_l` (`__isoc23_wcstol_l`): binary-prefix aware, locale ignored.
+///
+/// # Safety
+///
+/// See [`__isoc23_wcstol`]; `loc` is unused.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_wcstol_l(
+    nptr: *const wchar_t,
+    endptr: *mut *mut wchar_t,
+    base: c_int,
+    _loc: locale_t,
+) -> c_long {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { __isoc23_wcstol(nptr, endptr, base) }
+}
+
+/// C23 `wcstoul_l` (`__isoc23_wcstoul_l`).
+///
+/// # Safety
+///
+/// See [`__isoc23_wcstoul`]; `loc` is unused.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_wcstoul_l(
+    nptr: *const wchar_t,
+    endptr: *mut *mut wchar_t,
+    base: c_int,
+    _loc: locale_t,
+) -> c_ulong {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { __isoc23_wcstoul(nptr, endptr, base) }
+}
+
+/// C23 `wcstoll_l` (`__isoc23_wcstoll_l`).
+///
+/// # Safety
+///
+/// See [`__isoc23_wcstoll`]; `loc` is unused.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_wcstoll_l(
+    nptr: *const wchar_t,
+    endptr: *mut *mut wchar_t,
+    base: c_int,
+    _loc: locale_t,
+) -> c_longlong {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { __isoc23_wcstoll(nptr, endptr, base) }
+}
+
+/// C23 `wcstoull_l` (`__isoc23_wcstoull_l`).
+///
+/// # Safety
+///
+/// See [`__isoc23_wcstoull`]; `loc` is unused.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_wcstoull_l(
+    nptr: *const wchar_t,
+    endptr: *mut *mut wchar_t,
+    base: c_int,
+    _loc: locale_t,
+) -> c_ulonglong {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { __isoc23_wcstoull(nptr, endptr, base) }
+}
+
 // ---------------------------------------------------------------------------
 // Wide stdio (vswprintf / swprintf / fwprintf / wprintf / fgetwc / fputwc)
 // ---------------------------------------------------------------------------
@@ -2081,6 +2164,7 @@ pub unsafe extern "C" fn vswprintf(
     }
     let mut out_utf8 = Utf8GrowSink::new();
     let mut args = VaPrintArgs {
+        orig: ap.clone(),
         ap,
         wide_target: true,
     };
@@ -2430,6 +2514,7 @@ pub unsafe extern "C" fn vfwprintf(
     }
     let mut out_utf8 = Utf8GrowSink::new();
     let mut args = VaPrintArgs {
+        orig: ap.clone(),
         ap,
         wide_target: true,
     };
@@ -2682,6 +2767,88 @@ unsafe fn vswscanf_mode(
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn swscanf(ws: *const wchar_t, format: *const wchar_t, ap: ...) -> c_int {
     // SAFETY: forwarding variadic args to `vswscanf`.
+    unsafe { vswscanf(ws, format, ap) }
+}
+
+/// glibc C99 `vfwscanf` (`__isoc99_vfwscanf`): `%i` does not accept `0b`.
+///
+/// # Safety
+///
+/// Same as [`vfwscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc99_vfwscanf(
+    stream: *mut FILE,
+    format: *const wchar_t,
+    ap: VaList<'_>,
+) -> c_int {
+    // SAFETY: same contract as `vfwscanf` (pre-C23 mode).
+    unsafe { vfwscanf(stream, format, ap) }
+}
+
+/// glibc C99 `fwscanf` (`__isoc99_fwscanf`).
+///
+/// # Safety
+///
+/// Same as [`fwscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc99_fwscanf(
+    stream: *mut FILE,
+    format: *const wchar_t,
+    ap: ...
+) -> c_int {
+    // SAFETY: same contract as `fwscanf` (pre-C23 mode).
+    unsafe { vfwscanf(stream, format, ap) }
+}
+
+/// glibc C99 `vwscanf` (`__isoc99_vwscanf`).
+///
+/// # Safety
+///
+/// Same as [`vwscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc99_vwscanf(format: *const wchar_t, ap: VaList<'_>) -> c_int {
+    // SAFETY: same contract as `vwscanf` (pre-C23 mode).
+    unsafe { vwscanf(format, ap) }
+}
+
+/// glibc C99 `wscanf` (`__isoc99_wscanf`).
+///
+/// # Safety
+///
+/// Same as [`wscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc99_wscanf(format: *const wchar_t, ap: ...) -> c_int {
+    // SAFETY: same contract as `wscanf` (pre-C23 mode).
+    unsafe { vwscanf(format, ap) }
+}
+
+/// glibc C99 `vswscanf` (`__isoc99_vswscanf`).
+///
+/// # Safety
+///
+/// Same as [`vswscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc99_vswscanf(
+    ws: *const wchar_t,
+    format: *const wchar_t,
+    ap: VaList<'_>,
+) -> c_int {
+    // SAFETY: same contract as `vswscanf` (pre-C23 mode).
+    unsafe { vswscanf(ws, format, ap) }
+}
+
+/// glibc C99 `swscanf` (`__isoc99_swscanf`).
+///
+/// # Safety
+///
+/// Same as [`swscanf`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc99_swscanf(
+    ws: *const wchar_t,
+    format: *const wchar_t,
+    ap: ...
+) -> c_int {
+    // SAFETY: same contract as `swscanf` (pre-C23 mode).
     unsafe { vswscanf(ws, format, ap) }
 }
 

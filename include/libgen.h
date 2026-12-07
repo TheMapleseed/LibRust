@@ -6,7 +6,9 @@
 extern "C" {
 #endif
 
-char *basename(char *path);
+/* POSIX/XPG basename(): glibc-compatible name `__xpg_basename` (see <string.h>). */
+char *__xpg_basename(char *path);
+#define basename __xpg_basename
 char *dirname(char *path);
 
 #ifdef __cplusplus

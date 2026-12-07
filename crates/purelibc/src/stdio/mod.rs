@@ -546,6 +546,12 @@ pub(crate) unsafe fn fgetc_unlocked_inner(f: &mut FILE) -> c_int {
         f.last_op = 1;
         return c_int::from(f.unget[usize::from(f.unget_len)]);
     }
+    // EOF is sticky until `clearerr`, `fseek`, `rewind` or `ungetc` clears the indicator
+    // (glibc 2.28+). Do not touch the descriptor again while it is set, otherwise bytes that
+    // arrive later are consumed and lost before the caller has cleared the indicator.
+    if (f.flags & F_EOF) != 0 {
+        return EOF;
+    }
     if (f.flags & F_MEM) != 0 {
         if f.mem_pos >= f.mem_len {
             f.flags |= F_EOF;

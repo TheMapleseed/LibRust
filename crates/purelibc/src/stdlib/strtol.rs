@@ -112,6 +112,70 @@ pub unsafe extern "C" fn strtoull_l(
     unsafe { strtoull(nptr, endptr, base) }
 }
 
+/// C23 `strtol_l` (`__isoc23_strtol_l`): binary-prefix aware, locale ignored.
+///
+/// # Safety
+///
+/// See [`__isoc23_strtol`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_strtol_l(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    base: c_int,
+    _loc: crate::locale::locale_t,
+) -> c_long {
+    // SAFETY: forwarded with caller's invariants.
+    unsafe { __isoc23_strtol(nptr, endptr, base) }
+}
+
+/// C23 `strtoul_l` (`__isoc23_strtoul_l`).
+///
+/// # Safety
+///
+/// See [`__isoc23_strtoul`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_strtoul_l(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    base: c_int,
+    _loc: crate::locale::locale_t,
+) -> c_ulong {
+    // SAFETY: forwarded with caller's invariants.
+    unsafe { __isoc23_strtoul(nptr, endptr, base) }
+}
+
+/// C23 `strtoll_l` (`__isoc23_strtoll_l`).
+///
+/// # Safety
+///
+/// See [`__isoc23_strtoll`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_strtoll_l(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    base: c_int,
+    _loc: crate::locale::locale_t,
+) -> c_longlong {
+    // SAFETY: forwarded with caller's invariants.
+    unsafe { __isoc23_strtoll(nptr, endptr, base) }
+}
+
+/// C23 `strtoull_l` (`__isoc23_strtoull_l`).
+///
+/// # Safety
+///
+/// See [`__isoc23_strtoull`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __isoc23_strtoull_l(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    base: c_int,
+    _loc: crate::locale::locale_t,
+) -> c_ulonglong {
+    // SAFETY: forwarded with caller's invariants.
+    unsafe { __isoc23_strtoull(nptr, endptr, base) }
+}
+
 /// Converts string `nptr` to `unsigned long` (`strtoul(3)`).
 ///
 /// # Safety

@@ -163,7 +163,9 @@ pub fn parse_fopen_mode(mode: &[u8]) -> Option<ParsedFopenMode> {
             b'e' => {
                 oflags |= O_CLOEXEC;
             }
-            b'b' | b'm' => {}
+            // glibc accepts `c` (commit-to-disk hint) and `m` (mmap hint) as no-ops,
+            // and `b` (binary) has no effect on POSIX systems.
+            b'b' | b'c' | b'm' => {}
             _ => return None,
         }
     }

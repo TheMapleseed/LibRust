@@ -15,6 +15,24 @@ pub use purelibc_core::time::{
 
 /// Identifier for the UTC wall-clock time base (`timespec_get` / `timespec_getres`, C11/C23).
 pub const TIME_UTC: c_int = 1;
+/// C23 time base: monotonic clock (`CLOCK_MONOTONIC`).
+pub const TIME_MONOTONIC: c_int = 2;
+/// C23 time base: process CPU time (`CLOCK_PROCESS_CPUTIME_ID`).
+pub const TIME_ACTIVE: c_int = 3;
+/// C23 time base: thread CPU time (`CLOCK_THREAD_CPUTIME_ID`).
+pub const TIME_THREAD_ACTIVE: c_int = 4;
+
+/// Maps a `timespec_get`/`timespec_getres` time base to the clock it reads.
+/// Unknown bases map to `None`, which the callers report as `0`.
+fn timebase_clock(base: c_int) -> Option<c_int> {
+    match base {
+        TIME_UTC => Some(CLOCK_REALTIME),
+        TIME_MONOTONIC => Some(CLOCK_MONOTONIC),
+        TIME_ACTIVE => Some(CLOCK_PROCESS_CPUTIME_ID),
+        TIME_THREAD_ACTIVE => Some(CLOCK_THREAD_CPUTIME_ID),
+        _ => None,
+    }
+}
 use purelibc_core::time::{
     get_locale_time_data, gmtime_from_epoch, strftime_slice_with_zone, strptime_slice_locale,
     tm_to_epoch_i64,
@@ -31,8 +49,8 @@ use crate::signal::{SIG_BLOCK, SIGALRM, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, 
 use crate::sync::SpinLock;
 use crate::sys::stat::{S_IFMT, S_IFREG, fstat, stat};
 use crate::types::{
-    clock_t, clockid_t, itimerspec, pid_t, siginfo_t, sigval, size_t, time_t, timer_t, timespec,
-    timeval, tm,
+    clock_t, clockid_t, itimerspec, itimerval, pid_t, siginfo_t, sigval, size_t, time_t, timer_t,
+    timespec, timeval, tm,
 };
 use crate::unistd::{close, getpid, gettid, read};
 
@@ -76,6 +94,34 @@ pub static mut timezone: c_long = 0;
 #[allow(non_upper_case_globals)]
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub static mut daylight: c_int = 0;
+
+/// glibc `getdate_r(3)`: parses `string` with `getdate` and copies the result
+/// into the caller's `resbufp`.
+///
+/// Returns `0` on success, or the `getdate_err` code (non-zero) on failure.
+/// Note: the parse itself runs through `getdate`, which keeps its result in
+/// shared storage, so concurrent calls to `getdate`/`getdate_r` are not safe.
+///
+/// # Safety
+///
+/// `string` must be null or a NUL-terminated C string; `resbufp` must be
+/// null or point to a writable `struct tm`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getdate_r(string: *const c_char, resbufp: *mut tm) -> c_int {
+    if resbufp.is_null() {
+        return 1;
+    }
+    // SAFETY: `string` meets the caller contract.
+    let parsed = unsafe { getdate(string) };
+    if parsed.is_null() {
+        // SAFETY: reading the static error code set by `getdate`.
+        let err = unsafe { getdate_err };
+        return if err == 0 { 1 } else { err };
+    }
+    // SAFETY: `parsed` is a valid `tm` returned by `getdate`; `resbufp` is writable.
+    unsafe { *resbufp = *parsed };
+    0
+}
 
 /// Error code set by `getdate(3)` (`getdate_err`).
 #[allow(non_upper_case_globals)]
@@ -1036,6 +1082,28 @@ pub unsafe extern "C" fn clock_gettime(clk_id: clockid_t, tp: *mut timespec) -> 
     crate::ret_c_int(raw)
 }
 
+/// glibc 64-bit-time entry point; `time_t` is 64-bit on LP64, so this is `clock_gettime`.
+///
+/// # Safety
+///
+/// See [`clock_gettime`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __clock_gettime64(clk_id: clockid_t, tp: *mut timespec) -> c_int {
+    // SAFETY: forwarded unchanged; same contract as `clock_gettime`.
+    unsafe { clock_gettime(clk_id, tp) }
+}
+
+/// glibc 64-bit-time entry point; `time_t` is 64-bit on LP64, so this is `clock_settime`.
+///
+/// # Safety
+///
+/// See [`clock_settime`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __clock_settime64(clk_id: clockid_t, tp: *const timespec) -> c_int {
+    // SAFETY: forwarded unchanged; same contract as `clock_settime`.
+    unsafe { clock_settime(clk_id, tp) }
+}
+
 /// Queries the resolution of clock `clk_id` into `res`.
 ///
 /// # Safety
@@ -1118,6 +1186,43 @@ pub unsafe extern "C" fn time(tloc: *mut time_t) -> time_t {
     // SAFETY: `tloc` is null or writable per caller's contract.
     unsafe { write_out(tloc, ts.tv_sec) };
     ts.tv_sec
+}
+
+/// Interval timer selector: wall-clock time (`ITIMER_REAL`, glibc `sys/time.h`).
+pub const ITIMER_REAL: c_int = 0;
+/// Interval timer selector: user-mode CPU time (`ITIMER_VIRTUAL`).
+pub const ITIMER_VIRTUAL: c_int = 1;
+/// Interval timer selector: user plus system CPU time (`ITIMER_PROF`).
+pub const ITIMER_PROF: c_int = 2;
+
+/// Reads the current value of interval timer `which` (`getitimer(2)`).
+///
+/// # Safety
+///
+/// `curr` must be null or point to a writable `struct itimerval`; the kernel
+/// rejects a bad pointer with `EFAULT`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getitimer(which: c_int, curr: *mut itimerval) -> c_int {
+    // SAFETY: the kernel validates `curr` and reports `EFAULT` on a bad pointer.
+    let raw = unsafe { syscall2(nr::GETITIMER, which as usize, curr as usize) };
+    crate::ret_c_int(raw)
+}
+
+/// Arms interval timer `which` and optionally returns its previous value (`setitimer(2)`).
+///
+/// # Safety
+///
+/// `new` must be null or point to a readable `struct itimerval`; `old` must be
+/// null or point to a writable one. The kernel rejects bad pointers with `EFAULT`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn setitimer(
+    which: c_int,
+    new: *const itimerval,
+    old: *mut itimerval,
+) -> c_int {
+    // SAFETY: the kernel validates both pointers and reports `EFAULT` on a bad one.
+    let raw = unsafe { syscall3(nr::SETITIMER, which as usize, new as usize, old as usize) };
+    crate::ret_c_int(raw)
 }
 
 /// Reads wall-clock time with microsecond resolution (`gettimeofday(2)`).
@@ -1730,19 +1835,23 @@ pub unsafe extern "C" fn timelocal(tm_ptr: *mut tm) -> time_t {
 
 /// Returns the current calendar time as a `timespec` for the given `base` (`timespec_get`, C11).
 ///
-/// The only standardised `base` is `TIME_UTC` (`1`).  Returns `base` on success, `0`
-/// if `ts` is null or `base` is unsupported.
+/// Supports the C23 bases `TIME_UTC`, `TIME_MONOTONIC`, `TIME_ACTIVE` and
+/// `TIME_THREAD_ACTIVE`.  Returns `base` on success, `0` if `ts` is null or `base`
+/// is unsupported.
 ///
 /// # Safety
 ///
 /// `ts` must be null or point to a writable `struct timespec`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn timespec_get(ts: *mut timespec, base: c_int) -> c_int {
-    if ts.is_null() || base != crate::time::TIME_UTC {
+    let Some(clock) = timebase_clock(base) else {
+        return 0;
+    };
+    if ts.is_null() {
         return 0;
     }
-    // SAFETY: `ts` is non-null and writable; use `CLOCK_REALTIME`.
-    if unsafe { clock_gettime(CLOCK_REALTIME, ts) } != 0 {
+    // SAFETY: `ts` is non-null and writable.
+    if unsafe { clock_gettime(clock, ts) } != 0 {
         return 0;
     }
     base
@@ -1750,23 +1859,23 @@ pub unsafe extern "C" fn timespec_get(ts: *mut timespec, base: c_int) -> c_int {
 
 /// Returns the resolution of the timebase `base` (`timespec_getres`, C23).
 ///
-/// The only standardised `base` is `TIME_UTC` (`1`).  Returns `base` on success, `0`
-/// if `res` is null or `base` is unsupported.
+/// Supports the same C23 bases as [`timespec_get`].  Returns `base` on success, `0`
+/// if `base` is unsupported or the clock query fails.
 ///
 /// # Safety
 ///
 /// `res` must be null or point to a writable `struct timespec`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn timespec_getres(res: *mut timespec, base: c_int) -> c_int {
-    if base != crate::time::TIME_UTC {
+    let Some(clock) = timebase_clock(base) else {
         return 0;
-    }
+    };
     if res.is_null() {
         // null `res` is valid (caller only wants the return value).
         return base;
     }
     // SAFETY: `res` is non-null and writable.
-    if unsafe { clock_getres(CLOCK_REALTIME, res) } != 0 {
+    if unsafe { clock_getres(clock, res) } != 0 {
         return 0;
     }
     base

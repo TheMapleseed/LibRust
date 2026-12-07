@@ -14,7 +14,7 @@ use crate::errno::{
 use crate::fcntl::{AT_FDCWD, AT_REMOVEDIR, F_GETLK, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK, fcntl};
 use crate::ffi::{SyncCell, cstr};
 use crate::signal::SIGCHLD;
-use crate::sys::auxv::{AT_PAGESZ, getauxval};
+use crate::sys::auxv::{AT_MINSIGSTKSZ, AT_PAGESZ, getauxval};
 use crate::sys::ioctl::{TCGETS, TIOCGPGRP, TIOCSPGRP, ioctl};
 use crate::sys::stat::stat;
 use crate::sys::statfs::{fstatfs, statfs};
@@ -272,6 +272,10 @@ pub const _SC_THREAD_PROCESS_SHARED: c_int = 82;
 pub const _SC_NPROCESSORS_CONF: c_int = 83;
 /// `sysconf`: online CPU count.
 pub const _SC_NPROCESSORS_ONLN: c_int = 84;
+/// `sysconf`: minimum alternate signal stack size (glibc `bits/confname.h`).
+pub const _SC_MINSIGSTKSZ: c_int = 249;
+/// `sysconf`: recommended alternate signal stack size (glibc `bits/confname.h`).
+pub const _SC_SIGSTKSZ: c_int = 250;
 /// `sysconf`: max `atexit` callbacks.
 pub const _SC_ATEXIT_MAX: c_int = 87;
 /// `sysconf`: X/Open version.
@@ -285,11 +289,11 @@ pub const _SC_XOPEN_ENH_I18N: c_int = 93;
 /// `sysconf`: POSIX.2 char term.
 pub const _SC_2_CHAR_TERM: c_int = 95;
 /// `sysconf`: POSIX.2 UPE.
-pub const _SC_2_UPE: c_int = 98;
+pub const _SC_2_UPE: c_int = 97;
 /// `sysconf`: X/Open shared memory.
-pub const _SC_XOPEN_SHM: c_int = 127;
+pub const _SC_XOPEN_SHM: c_int = 94;
 /// `sysconf`: X/Open streams.
-pub const _SC_XOPEN_STREAMS: c_int = 128;
+pub const _SC_XOPEN_STREAMS: c_int = 246;
 /// `sysconf`: X/Open realtime.
 pub const _SC_XOPEN_REALTIME: c_int = 130;
 /// `sysconf`: X/Open realtime threads.
@@ -375,7 +379,6 @@ pub const _SC_THREAD_ROBUST_PRIO_INHERIT: c_int = 247;
 /// `sysconf`: thread robust prio protect.
 pub const _SC_THREAD_ROBUST_PRIO_PROTECT: c_int = 248;
 /// `sysconf`: X/Open UUCP.
-pub const _SC_XOPEN_UUCP: c_int = 249;
 
 /// Process-wide environment (`environ`).
 ///
@@ -1795,6 +1798,22 @@ pub extern "C" fn getpagesize() -> c_int {
     if val != 0 { val as c_int } else { 4096 }
 }
 
+/// Minimum alternate signal stack size: the kernel's `AT_MINSIGSTKSZ` when it is
+/// provided, otherwise the compile-time `MINSIGSTKSZ` (glibc's default).
+fn min_sigstack_size() -> c_long {
+    match getauxval(AT_MINSIGSTKSZ) {
+        0 => purelibc_core::signal::MINSIGSTKSZ as c_long,
+        kernel => c_long::try_from(kernel).unwrap_or(c_long::MAX),
+    }
+}
+
+/// Recommended alternate signal stack size, as glibc's `sysconf_sigstksz`: four
+/// times the minimum, and never less than `SIGSTKSZ`.
+fn sigstack_size() -> c_long {
+    let min = min_sigstack_size().max(purelibc_core::signal::MINSIGSTKSZ as c_long);
+    min.saturating_mul(4).max(purelibc_core::signal::SIGSTKSZ as c_long)
+}
+
 /// Queries system configuration parameters (`sysconf(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sysconf(name: c_int) -> c_long {
@@ -1889,7 +1908,6 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
         | _SC_TRACE_INHERIT
         | _SC_TRACE_LOG
         | _SC_XOPEN_STREAMS
-        | _SC_XOPEN_UUCP
         | _SC_V7_ILP32_OFF32
         | _SC_V7_ILP32_OFFBIG
         | _SC_V7_LPBIG_OFFBIG
@@ -1905,6 +1923,8 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
         _SC_MQ_OPEN_MAX => 1024,
         _SC_MQ_PRIO_MAX => 32768,
         _SC_PAGESIZE => c_long::from(getpagesize()),
+        _SC_MINSIGSTKSZ => min_sigstack_size(),
+        _SC_SIGSTKSZ => sigstack_size(),
         _SC_RTSIG_MAX => (crate::signal::SIGRTMAX - crate::signal::SIGRTMIN + 1) as c_long,
         _SC_SEM_NSEMS_MAX => 256,
         _SC_SEM_VALUE_MAX => 0x7fff_ffff,

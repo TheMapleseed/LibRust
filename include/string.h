@@ -3,7 +3,9 @@
 #define _STRING_H
 
 #include <bits/locale_t.h>
+#include <features.h>
 #include <stddef.h>
+#include <sys/cdefs.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,8 +56,34 @@ char *strsep(char **stringp, const char *delim);
 int strverscmp(const char *l, const char *r);
 char *strerror(int errnum);
 char *strerror_l(int errnum, locale_t locale);
-int strerror_r(int errnum, char *buf, size_t buflen);
+/* POSIX (XSI) strerror_r is `__xpg_strerror_r`; the GNU form returns `char *`
+   (glibc string.h `__USE_GNU` / `__REDIRECT`). */
+int __xpg_strerror_r(int errnum, char *buf, size_t buflen);
+#if defined(_GNU_SOURCE)
+char *strerror_r(int errnum, char *buf, size_t buflen);
+#else
+int strerror_r(int errnum, char *buf, size_t buflen) __asm__("__xpg_strerror_r");
+#endif
 char *strsignal(int sig);
+#if defined _GNU_SOURCE
+const char *strerrorname_np(int errnum);
+#endif
+
+/* C23 const-preserving forms: a `const` input yields a `const` result
+ * (upstream `string.h`). Defined after the declarations above, which they
+ * would otherwise expand. */
+#if __GLIBC_USE_ISOC23 && defined __glibc_const_generic
+# define memchr(S, C, N) \
+  __glibc_const_generic (S, const void *, memchr (S, C, N))
+# define strchr(S, C) \
+  __glibc_const_generic (S, const char *, strchr (S, C))
+# define strrchr(S, C) \
+  __glibc_const_generic (S, const char *, strrchr (S, C))
+# define strpbrk(S, ACCEPT) \
+  __glibc_const_generic (S, const char *, strpbrk (S, ACCEPT))
+# define strstr(HAYSTACK, NEEDLE) \
+  __glibc_const_generic (HAYSTACK, const char *, strstr (HAYSTACK, NEEDLE))
+#endif
 
 #if defined(_GNU_SOURCE)
 void *rawmemchr(const void *s, int c);
@@ -63,6 +91,16 @@ void *memset_explicit(void *s, int c, size_t n);
 /* glibc-internal equality-only memcmp, exported for the testsuite. */
 int __memcmpeq(const void *a, const void *b, size_t n);
 size_t __strlcpy_chk(char *dest, const char *src, size_t size, size_t destlen);
+size_t __strlcat_chk(char *dest, const char *src, size_t size, size_t destlen);
+const char *sigabbrev_np(int sig);
+const char *sigdescr_np(int sig);
+#endif
+
+/* BSD byte-string functions (glibc `__USE_MISC`). */
+#if defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE)
+void bcopy(const void *src, void *dest, size_t n);
+void bzero(void *s, size_t n);
+int bcmp(const void *s1, const void *s2, size_t n);
 #endif
 
 /* strdupa/strndupa — alloca-based duplicates (GNU extension, _GNU_SOURCE). */
@@ -88,6 +126,11 @@ size_t __strlcpy_chk(char *dest, const char *src, size_t size, size_t destlen);
     }))
 # endif
 char *strfry(char *s);
+/* GNU basename(): <libgen.h> maps `basename` to the XPG `__xpg_basename`, so
+   the two declarations never coexist under the same name. */
+#ifndef basename
+char *basename(const char *path);
+#endif
 char *__xpg_basename(char *path);
 #endif
 

@@ -102,6 +102,13 @@ int lstat64(const char *pathname, struct stat *buf);
 int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags);
 int fstatat64(int dirfd, const char *pathname, struct stat *buf, int flags);
 
+/* LP64: `struct stat64` and the 64-bit calls have the same layout and ABI as the
+ * plain names, so the LFS64 spellings alias them (as musl does). */
+#if defined _LARGEFILE64_SOURCE || defined _GNU_SOURCE
+#define stat64 stat
+#define fstat64 fstat
+#endif
+
 struct statx_timestamp {
     int64_t tv_sec;
     uint32_t tv_nsec;

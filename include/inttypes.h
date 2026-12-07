@@ -125,6 +125,39 @@ uintmax_t __isoc23_wcstoumax(const wchar_t *nptr, wchar_t **endptr, int base);
 #define PRIXMAX "lX"
 #define PRIXPTR "lX"
 
+/* Binary notation (ISO C23). Same LP64 spellings as the decimal macros above. */
+#if __GLIBC_USE_ISOC23
+#define PRIb8 "hhb"
+#define PRIb16 "hb"
+#define PRIb32 "b"
+#define PRIb64 "lb"
+#define PRIbLEAST8 "hhb"
+#define PRIbLEAST16 "hb"
+#define PRIbLEAST32 "b"
+#define PRIbLEAST64 "lb"
+#define PRIbFAST8 "hhb"
+#define PRIbFAST16 "lb"
+#define PRIbFAST32 "lb"
+#define PRIbFAST64 "lb"
+#define PRIbMAX "lb"
+#define PRIbPTR "lb"
+
+#define PRIB8 "hhB"
+#define PRIB16 "hB"
+#define PRIB32 "B"
+#define PRIB64 "lB"
+#define PRIBLEAST8 "hhB"
+#define PRIBLEAST16 "hB"
+#define PRIBLEAST32 "B"
+#define PRIBLEAST64 "lB"
+#define PRIBFAST8 "hhB"
+#define PRIBFAST16 "lB"
+#define PRIBFAST32 "lB"
+#define PRIBFAST64 "lB"
+#define PRIBMAX "lB"
+#define PRIBPTR "lB"
+#endif
+
 #define SCNd8 "hhd"
 #define SCNd16 "hd"
 #define SCNd32 "d"
@@ -199,6 +232,24 @@ uintmax_t __isoc23_wcstoumax(const wchar_t *nptr, wchar_t **endptr, int base);
 #define SCNxFAST64 "lx"
 #define SCNxMAX "lx"
 #define SCNxPTR "lx"
+
+/* Binary notation (ISO C23). */
+#if __GLIBC_USE_ISOC23
+#define SCNb8 "hhb"
+#define SCNb16 "hb"
+#define SCNb32 "b"
+#define SCNb64 "lb"
+#define SCNbLEAST8 "hhb"
+#define SCNbLEAST16 "hb"
+#define SCNbLEAST32 "b"
+#define SCNbLEAST64 "lb"
+#define SCNbFAST8 "hhb"
+#define SCNbFAST16 "lb"
+#define SCNbFAST32 "lb"
+#define SCNbFAST64 "lb"
+#define SCNbMAX "lb"
+#define SCNbPTR "lb"
+#endif
 
 #ifdef __cplusplus
 }
