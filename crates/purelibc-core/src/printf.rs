@@ -4,6 +4,7 @@ use core::ffi::c_int;
 
 use crate::errno::{EINVAL, EOVERFLOW};
 use crate::ldbl::LongDouble;
+use crate::strtod::NumFormat;
 
 /// Sink receiving formatted byte chunks from [`printf_core`].
 pub trait PrintSink {
@@ -14,6 +15,10 @@ pub trait PrintSink {
     /// Whether an I/O or allocation error occurred.
     fn failed(&self) -> bool {
         false
+    }
+    /// Number syntax (radix character) used for floating-point conversions.
+    fn numeric(&self) -> NumFormat<'static> {
+        NumFormat::C
     }
 }
 
@@ -96,6 +101,65 @@ fn emit_pad(sink: &mut dyn PrintSink, ch: u8, count: usize) {
         sink.write_bytes(&chunk[..n]);
         rem -= n;
     }
+}
+
+/// Counts the `.` bytes of a formatted float (only the radix character is one).
+struct DotCounter {
+    dots: usize,
+}
+
+impl PrintSink for DotCounter {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.dots += bytes.iter().filter(|&&b| b == b'.').count();
+    }
+    fn written(&self) -> usize {
+        0
+    }
+}
+
+/// Forwards to `inner`, replacing every `.` by the locale's radix character.
+struct RadixSink<'a> {
+    inner: &'a mut dyn PrintSink,
+    radix: &'a [u8],
+}
+
+impl PrintSink for RadixSink<'_> {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while let Some(i) = rest.iter().position(|&b| b == b'.') {
+            self.inner.write_bytes(&rest[..i]);
+            self.inner.write_bytes(self.radix);
+            rest = &rest[i + 1..];
+        }
+        self.inner.write_bytes(rest);
+    }
+    fn written(&self) -> usize {
+        self.inner.written()
+    }
+    fn failed(&self) -> bool {
+        self.inner.failed()
+    }
+}
+
+/// Runs the float formatter `f` so its radix character follows the locale.
+///
+/// Padding is computed for the radix's real width, so the field width stays exact.
+fn with_locale_radix(
+    sink: &mut dyn PrintSink,
+    width: usize,
+    f: impl Fn(&mut dyn PrintSink, usize),
+) {
+    let nf = sink.numeric();
+    let radix: &[u8] = if nf.radix.is_empty() { b"." } else { nf.radix };
+    if radix == b"." {
+        f(sink, width);
+        return;
+    }
+    let mut counter = DotCounter { dots: 0 };
+    f(&mut counter, width);
+    let width = width.saturating_sub(counter.dots * (radix.len() - 1));
+    let mut localized = RadixSink { inner: sink, radix };
+    f(&mut localized, width);
 }
 
 const FLAG_LEFT: u8 = 1 << 0;
@@ -867,10 +931,21 @@ pub const MAX_POSITIONAL_ARGS: usize = 128;
 /// bytes, and returns the number of bytes the full conversion produces (the count that
 /// C23 `strfromX` reports). `fmt` is a printf format; `args` supplies the value.
 pub fn format_fp_into(dst: &mut [u8], fmt: &[u8], args: &mut dyn PrintArgs) -> usize {
+    format_fp_into_with(dst, fmt, args, NumFormat::C)
+}
+
+/// Like [`format_fp_into`], with the radix character of number syntax `nf`.
+pub fn format_fp_into_with(
+    dst: &mut [u8],
+    fmt: &[u8],
+    args: &mut dyn PrintArgs,
+    nf: NumFormat<'static>,
+) -> usize {
     struct SliceSink<'a> {
         dst: &'a mut [u8],
         pos: usize,
         total: usize,
+        nf: NumFormat<'static>,
     }
     impl PrintSink for SliceSink<'_> {
         fn write_bytes(&mut self, bytes: &[u8]) {
@@ -883,11 +958,15 @@ pub fn format_fp_into(dst: &mut [u8], fmt: &[u8], args: &mut dyn PrintArgs) -> u
         fn written(&self) -> usize {
             self.total
         }
+        fn numeric(&self) -> NumFormat<'static> {
+            self.nf
+        }
     }
     let mut sink = SliceSink {
         dst,
         pos: 0,
         total: 0,
+        nf,
     };
     // `%m` is not defined for strfromX; supply a no-op visitor.
     let noop: ErrnoMsgVisitor<'_> = &mut |_| {};
@@ -927,7 +1006,9 @@ fn take_pos_suffix(fmt: &[u8], i: &mut usize) -> Result<Option<usize>, Option<c_
     let mut j = *i;
     let mut n = 0usize;
     while j < fmt.len() && fmt[j].is_ascii_digit() {
-        n = n.saturating_mul(10).saturating_add(usize::from(fmt[j] - b'0'));
+        n = n
+            .saturating_mul(10)
+            .saturating_add(usize::from(fmt[j] - b'0'));
         j += 1;
     }
     if j > *i && j < fmt.len() && fmt[j] == b'$' {
@@ -1062,7 +1143,13 @@ pub fn printf_core(
     let mut discard = NullSink { written: 0 };
     let mut nop_errmsg = |_: &mut dyn FnMut(&[u8])| {};
     let empty: &[ArgKind] = &[];
-    printf_run(&mut discard, fmt, &mut recorder, &mut nop_errmsg, Some(empty))?;
+    printf_run(
+        &mut discard,
+        fmt,
+        &mut recorder,
+        &mut nop_errmsg,
+        Some(empty),
+    )?;
     // Pass 2: format for real, selecting each argument by its index.
     printf_run(sink, fmt, args, with_errno_msg, Some(&recorder.kinds))
 }
@@ -1228,22 +1315,26 @@ fn printf_run(
                 b'w' => {
                     i += 1;
                     let fast = i < fmt.len() && fmt[i] == b'f';
-                    if fast { i += 1; }
+                    if fast {
+                        i += 1;
+                    }
                     // Collect digits after 'w' (or 'wf').
                     let mut n_bits = 0u32;
                     while i < fmt.len() && fmt[i].is_ascii_digit() {
-                        n_bits = n_bits.saturating_mul(10).saturating_add(u32::from(fmt[i] - b'0'));
+                        n_bits = n_bits
+                            .saturating_mul(10)
+                            .saturating_add(u32::from(fmt[i] - b'0'));
                         i += 1;
                     }
                     // Map to an existing LenMod (LP64 ABI for 64-bit Linux targets).
                     // Invalid widths (not 8/16/32/64) must return EINVAL per C23 §7.23.6.1.
                     match (fast, n_bits) {
-                        (false, 8)  | (true, 8)  => LenMod::Hh,  // int8_t / int_fast8_t
-                        (false, 16)              => LenMod::H,   // int16_t (promoted to int)
-                        (false, 32)              => LenMod::None, // int32_t = int
-                        (false, 64) | (true, 64) => LenMod::Ll,  // int64_t / int_fast64_t
-                        (true, 16) | (true, 32)  => LenMod::Ll,  // int_fast16/32_t = long (64 bit) on LP64
-                        _                        => {
+                        (false, 8) | (true, 8) => LenMod::Hh,   // int8_t / int_fast8_t
+                        (false, 16) => LenMod::H,               // int16_t (promoted to int)
+                        (false, 32) => LenMod::None,            // int32_t = int
+                        (false, 64) | (true, 64) => LenMod::Ll, // int64_t / int_fast64_t
+                        (true, 16) | (true, 32) => LenMod::Ll, // int_fast16/32_t = long (64 bit) on LP64
+                        _ => {
                             // Invalid %wN or %wfN width — C23 requires EINVAL.
                             return Err(Some(EINVAL));
                         }
@@ -1364,7 +1455,15 @@ fn printf_run(
                 let wc = args.next_wint();
                 let mut utf8 = [0u8; 4];
                 let n = crate::wchar::wcrtomb_slice(wc, &mut utf8).unwrap_or(0);
-                emit_padded_field_chars(sink, flags & !FLAG_ZERO, width, b"", 0, &utf8[..n], args.wide_target());
+                emit_padded_field_chars(
+                    sink,
+                    flags & !FLAG_ZERO,
+                    width,
+                    b"",
+                    0,
+                    &utf8[..n],
+                    args.wide_target(),
+                );
             }
             b'c' => {
                 let wide = args.wide_target();
@@ -1433,10 +1532,14 @@ fn printf_run(
             b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
                 if len_mod == LenMod::CapL || args.float_is_ldbl() {
                     let val = args.next_ldbl();
-                    format_long_double(sink, val, spec, flags, width, prec);
+                    with_locale_radix(sink, width, |s, w| {
+                        format_long_double(s, val, spec, flags, w, prec);
+                    });
                 } else {
                     let val = args.next_f64();
-                    format_float(sink, val, spec, flags, width, prec);
+                    with_locale_radix(sink, width, |s, w| {
+                        format_float(s, val, spec, flags, w, prec);
+                    });
                 }
             }
             other => {

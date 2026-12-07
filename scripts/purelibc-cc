@@ -173,14 +173,31 @@ fi
 # Shared objects used by libc-test are self-contained (TLS/globals only). Do not
 # pull in libpurelibc_c.a or force -static — that produces unusable DSOs.
 if [ "$shared" -eq 1 ]; then
+    # Every DSO carries its own hidden `__dso_handle` (the role crtbeginS.o plays
+    # with glibc): its value is its own address, which identifies the object to
+    # `__cxa_atexit` / `__cxa_thread_atexit_impl` and lets `dlclose` pin it.
+    dso_tmp="$(mktemp -d)"
+    trap 'rm -rf "$dso_tmp"' EXIT HUP INT TERM
+    printf '%s\n' \
+        'void *__dso_handle __attribute__((visibility("hidden"))) = &__dso_handle;' |
+        "$CC_BIN" -x c -fPIC -c -o "$dso_tmp/dso_handle.o" -
     # shellcheck disable=SC2046
-    exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib \
-        $(clang_cflags) $(tls_dialect_flags) "$@"
+    "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib \
+        $(clang_cflags) $(tls_dialect_flags) "$dso_tmp/dso_handle.o" "$@"
+    exit $?
 fi
 
 if [ ! -f "$ARCHIVE" ] || [ "${PURELIBC_REBUILD:-0}" = "1" ]; then
     cargo build --manifest-path "$ROOT/Cargo.toml" -p purelibc-archive --release
 fi
+
+# Interposition (glibc semantics): programs may define their own `getenv`, `malloc`,
+# ... and those definitions must win over libc's without a duplicate-symbol link
+# error, even when the archive member holding libc's copy is still pulled in for an
+# unrelated symbol (a Rust staticlib groups many functions per object). The program's
+# objects precede the archive on the link line, so GNU ld keeps the program's
+# definition and discards the archive's duplicate.
+INTERPOSE_LDFLAGS="-Wl,--allow-multiple-definition"
 
 # Clang warns on `-no-pie` as unused in some modes; keep it for GCC static PIE off.
 cc_base="$(basename "$CC_BIN")"
@@ -188,10 +205,10 @@ case "$cc_base" in
     clang*)
         # shellcheck disable=SC2046
         exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib -static \
-            $(clang_cflags) -Wl,--export-dynamic -Wl,-no-pie "$@" -x none "$ARCHIVE"
+            $(clang_cflags) -Wl,--export-dynamic -Wl,-no-pie $INTERPOSE_LDFLAGS "$@" -x none "$ARCHIVE"
         ;;
     *)
         exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib -static -no-pie \
-            -Wl,--export-dynamic "$@" -x none "$ARCHIVE"
+            -Wl,--export-dynamic $INTERPOSE_LDFLAGS "$@" -x none "$ARCHIVE"
         ;;
 esac

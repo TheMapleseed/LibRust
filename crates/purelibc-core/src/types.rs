@@ -115,6 +115,20 @@ pub struct timeval {
     pub tv_usec: suseconds_t,
 }
 
+/// Obsolete `ftime(3)` result (`struct timeb`, glibc layout).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct timeb {
+    /// Seconds since the Epoch.
+    pub time: time_t,
+    /// Milliseconds within the second.
+    pub millitm: u16,
+    /// Minutes west of Greenwich.
+    pub timezone: i16,
+    /// Non-zero when daylight saving time applies.
+    pub dstflag: i16,
+}
+
 /// Interval timer value (`struct itimerval`): reload interval and time to expiry.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

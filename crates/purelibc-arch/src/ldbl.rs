@@ -17,10 +17,11 @@ use purelibc_core::ldbl::LongDouble;
 use purelibc_core::math::RoundMode;
 #[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
 use purelibc_core::mathl::{self, Fp128};
-use purelibc_core::strtod::parse_ldbl_slice;
+use purelibc_core::strtod::{ParsedLdbl, parse_ldbl_with};
 
-#[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
-use crate::fenv::{FE_DOWNWARD, FE_TOWARDZERO, FE_UPWARD, fegetround};
+use crate::numfmt::current_numeric_format;
+
+use crate::fenv::{current_round_mode, raise_conversion_flags};
 
 /// Legacy global sign of `lgamma(x)` / `lgammal(x)` (`signgam`).
 #[allow(non_upper_case_globals)]
@@ -37,12 +38,7 @@ pub type ArchWchar = u32;
 #[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
 #[inline]
 fn arch_round_mode() -> RoundMode {
-    match fegetround() {
-        FE_DOWNWARD => RoundMode::Downward,
-        FE_UPWARD => RoundMode::Upward,
-        FE_TOWARDZERO => RoundMode::TowardZero,
-        _ => RoundMode::ToNearest,
-    }
+    current_round_mode()
 }
 
 /// Parses `long double` from C string `nptr`, storing end pointer and `errno` on range error.
@@ -51,17 +47,37 @@ fn arch_round_mode() -> RoundMode {
 ///
 /// `nptr` must be null or point to a valid NUL-terminated C string; `endptr` must be
 /// null or writable.
-unsafe fn parse_ldbl_cstr(nptr: *const c_char, endptr: *mut *mut c_char) -> LongDouble {
+unsafe fn parse_ldbl_cstr(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    group: bool,
+) -> LongDouble {
     if nptr.is_null() {
         return LongDouble::zero(false);
     }
     // SAFETY: `nptr` is NUL-terminated per caller contract.
     let bytes = unsafe { CStr::from_ptr(nptr) }.to_bytes();
-    let parsed = parse_ldbl_slice(bytes);
+    let parsed = parse_ldbl_current(bytes, group);
     if !endptr.is_null() {
         // SAFETY: `endptr` is non-null and writable; `parsed.consumed <= bytes.len()`.
         unsafe { *endptr = nptr.add(parsed.consumed).cast_mut() };
     }
+    finish_ldbl_parse(&parsed)
+}
+
+/// Parses under the current rounding mode and numeric locale.
+fn parse_ldbl_current(bytes: &[u8], group: bool) -> ParsedLdbl {
+    parse_ldbl_with(
+        bytes,
+        current_round_mode(),
+        &current_numeric_format(),
+        group,
+    )
+}
+
+/// Raises the IEEE flags and `errno` the conversion reported; returns the value.
+fn finish_ldbl_parse(parsed: &ParsedLdbl) -> LongDouble {
+    raise_conversion_flags(parsed.status);
     if let Some(err) = parsed.errno {
         set_errno(err);
     }
@@ -73,30 +89,56 @@ unsafe fn parse_ldbl_cstr(nptr: *const c_char, endptr: *mut *mut c_char) -> Long
 /// # Safety
 ///
 /// `nptr` must be null or NUL-terminated; `endptr` must be null or writable.
-unsafe fn parse_ldbl_wcstr(nptr: *const ArchWchar, endptr: *mut *mut ArchWchar) -> LongDouble {
+unsafe fn parse_ldbl_wcstr(
+    nptr: *const ArchWchar,
+    endptr: *mut *mut ArchWchar,
+    group: bool,
+) -> LongDouble {
     if nptr.is_null() {
         return LongDouble::zero(false);
     }
-    let mut buf = [0u8; 1024];
+    // The ASCII prefix is parsed whole: dropping digits would change both the
+    // value and `endptr`.
     let mut len = 0usize;
-    while len < buf.len() {
-        // SAFETY: caller guarantees `nptr` is NUL-terminated before reading past end.
+    loop {
+        // SAFETY: the caller guarantees `nptr` is NUL-terminated.
         let raw_cp = unsafe { *nptr.add(len) };
         if !(raw_cp > 0 && raw_cp < 0x80) {
             break;
         }
-        buf[len] = raw_cp as u8;
         len += 1;
     }
-    let parsed = parse_ldbl_slice(&buf[..len]);
+    let mut stack = [0u8; 512];
+    let mut heap: *mut u8 = core::ptr::null_mut();
+    let buf: &mut [u8] = if len <= stack.len() {
+        &mut stack[..len]
+    } else {
+        heap = purelibc_alloc::heap::purelibc_malloc(len).cast();
+        if heap.is_null() {
+            set_errno(purelibc_core::errno::ENOMEM);
+            if !endptr.is_null() {
+                // SAFETY: `endptr` is writable.
+                unsafe { *endptr = nptr.cast_mut() };
+            }
+            return LongDouble::zero(false);
+        }
+        // SAFETY: `heap` is a live allocation of `len` bytes owned by this call.
+        unsafe { core::slice::from_raw_parts_mut(heap, len) }
+    };
+    for (i, slot) in buf.iter_mut().enumerate() {
+        // SAFETY: `i < len` units were just scanned as readable ASCII.
+        *slot = unsafe { *nptr.add(i) } as u8;
+    }
+    let parsed = parse_ldbl_current(buf, group);
+    if !heap.is_null() {
+        // SAFETY: `heap` came from `purelibc_malloc` and `buf` is not used afterwards.
+        unsafe { purelibc_alloc::heap::purelibc_free(heap.cast()) };
+    }
     if !endptr.is_null() {
         // SAFETY: `endptr` is writable and `parsed.consumed <= len`.
         unsafe { *endptr = nptr.add(parsed.consumed).cast_mut() };
     }
-    if let Some(err) = parsed.errno {
-        set_errno(err);
-    }
-    parsed.value
+    finish_ldbl_parse(&parsed)
 }
 
 #[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
@@ -127,7 +169,7 @@ fn ldbl_complex_unary(
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod strfrom_ld {
     use super::*;
-    use purelibc_core::printf::{LenMod, PrintArgs, format_fp_into};
+    use purelibc_core::printf::{LenMod, PrintArgs, format_fp_into_with};
 
     /// Single `long double` value as a printf argument source.
     struct LdValue(LongDouble);
@@ -186,7 +228,12 @@ mod strfrom_ld {
             // SAFETY: `s` is writable for `n` bytes per caller contract; `cap < n`.
             unsafe { core::slice::from_raw_parts_mut(s.cast::<u8>(), cap) }
         };
-        let total = format_fp_into(dst, fmt, &mut LdValue(value));
+        let total = format_fp_into_with(
+            dst,
+            fmt,
+            &mut LdValue(value),
+            crate::numfmt::current_numeric_format(),
+        );
         if !s.is_null() && n > 0 {
             // SAFETY: the NUL index is at most `cap < n`, inside the caller's buffer.
             unsafe { *s.add(total.min(cap)).cast::<u8>() = 0 };
@@ -303,11 +350,11 @@ mod arch {
     #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
     pub unsafe extern "C" fn strtold(nptr: *const c_char, endptr: *mut *mut c_char) -> uint64x2_t {
         // SAFETY: `parse_ldbl_cstr` honors `nptr`/`endptr` contracts.
-        from_ld(unsafe { parse_ldbl_cstr(nptr, endptr) })
+        from_ld(unsafe { parse_ldbl_cstr(nptr, endptr, false) })
     }
 
-    /// glibc-internal `__strtold_internal`: `strtold` with a locale-grouping flag that
-    /// is ignored (C-locale semantics), on `aarch64`.
+    /// glibc-internal `__strtold_internal`: `strtold` with a locale-grouping flag, on
+    /// `aarch64`.
     ///
     /// # Safety
     ///
@@ -317,10 +364,10 @@ mod arch {
     pub unsafe extern "C" fn __strtold_internal(
         nptr: *const c_char,
         endptr: *mut *mut c_char,
-        _group: c_int,
+        group: c_int,
     ) -> uint64x2_t {
-        // SAFETY: forwarded with the caller's contract.
-        unsafe { strtold(nptr, endptr) }
+        // SAFETY: `parse_ldbl_cstr` honors `nptr`/`endptr` contracts.
+        from_ld(unsafe { parse_ldbl_cstr(nptr, endptr, group != 0) })
     }
 
     /// Converts wide string `nptr` to IEEE binary128 `long double` (`wcstold(3)`) on `aarch64`.
@@ -335,7 +382,7 @@ mod arch {
         endptr: *mut *mut ArchWchar,
     ) -> uint64x2_t {
         // SAFETY: `parse_ldbl_wcstr` honors `nptr`/`endptr` contracts.
-        from_ld(unsafe { parse_ldbl_wcstr(nptr, endptr) })
+        from_ld(unsafe { parse_ldbl_wcstr(nptr, endptr, false) })
     }
 
     /// `long double` sign transfer (`copysignl`) on `aarch64`.
@@ -866,7 +913,26 @@ mod arch {
         out: *mut [u8; 10],
     ) {
         // SAFETY: `parse_ldbl_cstr` honors `nptr`/`endptr` contracts and `out` is writable.
-        let val = unsafe { parse_ldbl_cstr(nptr, endptr) };
+        let val = unsafe { parse_ldbl_cstr(nptr, endptr, false) };
+        // SAFETY: `out` points to 10 writable stack bytes.
+        unsafe { write_x87(out, val) };
+    }
+
+    /// `__strtold_internal` helper for `x86_64`: like [`purelibc_strtold_bytes`] with the
+    /// locale-grouping flag `group`.
+    ///
+    /// # Safety
+    ///
+    /// `nptr` must be NUL-terminated; `endptr` null or writable; `out` writable for 10 bytes.
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn purelibc_strtold_group_bytes(
+        nptr: *const c_char,
+        endptr: *mut *mut c_char,
+        group: c_int,
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: `parse_ldbl_cstr` honors `nptr`/`endptr` contracts and `out` is writable.
+        let val = unsafe { parse_ldbl_cstr(nptr, endptr, group != 0) };
         // SAFETY: `out` points to 10 writable stack bytes.
         unsafe { write_x87(out, val) };
     }
@@ -883,7 +949,7 @@ mod arch {
         out: *mut [u8; 10],
     ) {
         // SAFETY: caller upholds `nptr`, `endptr`, and `out` pointer validity.
-        let val = unsafe { parse_ldbl_wcstr(nptr, endptr) };
+        let val = unsafe { parse_ldbl_wcstr(nptr, endptr, false) };
         // SAFETY: `out` points to 10 writable stack bytes.
         unsafe { write_x87(out, val) };
     }
@@ -1610,6 +1676,7 @@ mod arch {
         "add rsp, 40",
         "ret",
         strtold_bytes = sym purelibc_strtold_bytes,
+        strtold_group_bytes = sym purelibc_strtold_group_bytes,
         wcstold_bytes = sym purelibc_wcstold_bytes,
         nanl_bytes = sym purelibc_nanl_bytes,
         fmal_bytes = sym purelibc_fmal_bytes,
@@ -1907,10 +1974,10 @@ mod tests {
         set_errno(0);
         // SAFETY: all test inputs are NUL-terminated static strings.
         unsafe {
-            let inf = parse_ldbl_cstr(c"1e+1000000".as_ptr(), core::ptr::null_mut());
+            let inf = parse_ldbl_cstr(c"1e+1000000".as_ptr(), core::ptr::null_mut(), false);
             assert!(inf.is_inf && !inf.neg);
             assert_eq!(get_errno(), ERANGE);
-            let zero = parse_ldbl_cstr(c"1e-1000000".as_ptr(), core::ptr::null_mut());
+            let zero = parse_ldbl_cstr(c"1e-1000000".as_ptr(), core::ptr::null_mut(), false);
             assert!(zero.is_zero && !zero.neg);
 
             #[cfg(target_arch = "x86_64")]
@@ -1950,6 +2017,7 @@ mod tests {
                 let v1 = parse_ldbl_cstr(
                     c"0x1.111111111111111111111111111281".as_ptr(),
                     core::ptr::null_mut(),
+                    false,
                 );
                 assert_eq!(
                     purelibc_core::ldbl::to_raw_u128(v1),
@@ -1958,6 +2026,7 @@ mod tests {
                 let v2 = parse_ldbl_cstr(
                     c"0x1.11111111111111111111111111111".as_ptr(),
                     core::ptr::null_mut(),
+                    false,
                 );
                 assert_eq!(
                     purelibc_core::ldbl::to_raw_u128(v2),

@@ -3,13 +3,13 @@
 
 use core::ffi::{c_int, c_void};
 
+use crate::types::size_t;
+use crate::unistd::{_SC_PAGESIZE, sysconf};
 pub use purelibc_alloc::{
     Malloc, aligned_alloc, calloc, free, malloc, memalign, posix_memalign, purelibc_aligned_alloc,
     purelibc_calloc, purelibc_free, purelibc_malloc, purelibc_memalign, purelibc_posix_memalign,
     purelibc_realloc, purelibc_reallocarray, realloc, reallocarray,
 };
-use crate::types::size_t;
-use crate::unistd::{_SC_PAGESIZE, sysconf};
 
 /// Tuning hook used by glibc tests and some apps (`mallopt(3)`).
 ///
@@ -19,6 +19,18 @@ use crate::unistd::{_SC_PAGESIZE, sysconf};
 pub extern "C" fn mallopt(_param: c_int, _value: c_int) -> c_int {
     1
 }
+
+/// Starts allocation tracing (`mtrace(3)`).
+///
+/// glibc writes an allocation log to the file named by `MALLOC_TRACE` through allocator hooks.
+/// Purelibc has no allocator hooks, so this accepts the call without recording anything. When
+/// `MALLOC_TRACE` is unset (the normal case) glibc's `mtrace` is also a no-op.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn mtrace() {}
+
+/// Stops allocation tracing (`muntrace(3)`); see [`mtrace`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn muntrace() {}
 
 /// Returns the usable size of a heap block (`malloc_usable_size(3)`).
 ///

@@ -315,6 +315,11 @@ pub struct ThreadAttr {
     pub inheritsched: c_int,
     /// `PTHREAD_SCOPE_SYSTEM` or `PTHREAD_SCOPE_PROCESS`.
     pub scope: c_int,
+    /// Heap copy of the CPU affinity mask (`pthread_attr_setaffinity_np`), `0` when unset.
+    /// Owned by the attribute object and released by `pthread_attr_destroy`.
+    pub cpuset: usize,
+    /// Size in bytes of the mask at `cpuset`.
+    pub cpusetsize: usize,
 }
 
 impl Default for ThreadAttr {
@@ -328,37 +333,52 @@ impl Default for ThreadAttr {
             schedparam: sched_param { sched_priority: 0 },
             inheritsched: PTHREAD_INHERIT_SCHED,
             scope: PTHREAD_SCOPE_SYSTEM,
+            cpuset: 0,
+            cpusetsize: 0,
         }
     }
 }
 
+/// Magic stored in word 3 of an initialised `pthread_attr_t`.
+const ATTR_MAGIC: u64 = 0x5054_4154;
+
 /// Encodes `ThreadAttr` into `pthread_attr_t.__size`.
+///
+/// Word layout: `0` = detach state, inherit-sched, scope and policy (one byte each,
+/// all small enumerations) followed by the 32-bit priority; `1` stack size; `2` guard
+/// size; `3` magic; `4` stack address; `5` affinity mask pointer; `6` affinity mask size.
 pub fn pack_attr(attr: &mut pthread_attr_t, cfg: ThreadAttr) {
-    attr.__size[0] = u64::from(cfg.detachstate as u32) | (u64::from(cfg.inheritsched as u32) << 32);
+    attr.__size[0] = u64::from(cfg.detachstate as u8)
+        | (u64::from(cfg.inheritsched as u8) << 8)
+        | (u64::from(cfg.scope as u8) << 16)
+        | (u64::from(cfg.schedpolicy as u8) << 24)
+        | (u64::from(cfg.schedparam.sched_priority as u32) << 32);
     attr.__size[1] = cfg.stacksize as u64;
     attr.__size[2] = cfg.guardsize as u64;
-    attr.__size[3] = 0x5054_4154;
+    attr.__size[3] = ATTR_MAGIC;
     attr.__size[4] = cfg.stackaddr as u64;
-    attr.__size[5] = u64::from(cfg.schedpolicy as u32) | (u64::from(cfg.scope as u32) << 32);
-    attr.__size[6] = u64::from(cfg.schedparam.sched_priority as u32);
+    attr.__size[5] = cfg.cpuset as u64;
+    attr.__size[6] = cfg.cpusetsize as u64;
 }
 
 /// Decodes `ThreadAttr` from `pthread_attr_t.__size`, applying defaults if uninitialized.
 pub fn unpack_attr(attr: &pthread_attr_t) -> ThreadAttr {
-    if attr.__size[3] != 0x5054_4154 {
+    if attr.__size[3] != ATTR_MAGIC {
         return ThreadAttr::default();
     }
     ThreadAttr {
-        detachstate: (attr.__size[0] & 0xffff_ffff) as u32 as c_int,
+        detachstate: c_int::from((attr.__size[0] & 0xff) as u8),
         stacksize: (attr.__size[1] as usize).max(PTHREAD_STACK_MIN),
         guardsize: attr.__size[2] as usize,
         stackaddr: attr.__size[4] as usize,
-        schedpolicy: (attr.__size[5] & 0xffff_ffff) as u32 as c_int,
+        schedpolicy: c_int::from(((attr.__size[0] >> 24) & 0xff) as u8),
         schedparam: sched_param {
-            sched_priority: (attr.__size[6] & 0xffff_ffff) as u32 as c_int,
+            sched_priority: (attr.__size[0] >> 32) as u32 as c_int,
         },
-        inheritsched: ((attr.__size[0] >> 32) & 0xffff_ffff) as u32 as c_int,
-        scope: ((attr.__size[5] >> 32) & 0xffff_ffff) as u32 as c_int,
+        inheritsched: c_int::from(((attr.__size[0] >> 8) & 0xff) as u8),
+        scope: c_int::from(((attr.__size[0] >> 16) & 0xff) as u8),
+        cpuset: attr.__size[5] as usize,
+        cpusetsize: attr.__size[6] as usize,
     }
 }
 
@@ -469,6 +489,13 @@ pub struct RwlockRepr {
     pub writer: AtomicI32,
     /// `PTHREAD_PROCESS_PRIVATE` (0) or `PTHREAD_PROCESS_SHARED` (1).
     pub pshared: AtomicI32,
+    /// Lock kind: `PTHREAD_RWLOCK_PREFER_READER_NP` (0), `PTHREAD_RWLOCK_PREFER_WRITER_NP` (1)
+    /// or `PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP` (2). Zero (a static initializer) is
+    /// the default kind.
+    pub kind: AtomicI32,
+    /// Writers blocked in `pthread_rwlock_wrlock`/`timedwrlock`; maintained only for the
+    /// writer-preferring non-recursive kind, where it holds back new readers.
+    pub writers_waiting: AtomicI32,
 }
 
 /// Safe atomic state layout overlaid on `pthread_barrier_t` (16 bytes <= 32 bytes).
@@ -602,6 +629,8 @@ mod tests {
             schedparam: sched_param { sched_priority: 12 },
             inheritsched: PTHREAD_EXPLICIT_SCHED,
             scope: PTHREAD_SCOPE_PROCESS,
+            cpuset: 0x2000_0000,
+            cpusetsize: 128,
         };
         pack_attr(&mut raw, custom);
         assert_eq!(unpack_attr(&raw), custom);

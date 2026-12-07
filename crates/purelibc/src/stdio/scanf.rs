@@ -18,6 +18,10 @@ pub(crate) struct StrScan<'a> {
 }
 
 impl ScanSource for StrScan<'_> {
+    fn numeric(&self) -> purelibc_core::strtod::NumFormat<'static> {
+        purelibc_arch::numfmt::current_numeric_format()
+    }
+
     fn peek(&mut self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
@@ -48,6 +52,10 @@ pub(crate) struct FileScan<'a> {
 }
 
 impl ScanSource for FileScan<'_> {
+    fn numeric(&self) -> purelibc_core::strtod::NumFormat<'static> {
+        purelibc_arch::numfmt::current_numeric_format()
+    }
+
     fn peek(&mut self) -> Option<u8> {
         if self.look_len > 0 {
             return Some(self.look_buf[0]);

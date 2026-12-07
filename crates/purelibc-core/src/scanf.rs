@@ -4,7 +4,7 @@ use core::ffi::c_int;
 
 use crate::errno::EINVAL;
 use crate::ldbl::LongDouble;
-use crate::strtod::{parse_f64_slice, parse_ldbl_slice};
+use crate::strtod::{NumFormat, parse_f64_slice, parse_ldbl_slice};
 use crate::strtol::parse_u64_slice_ex;
 
 #[inline]
@@ -22,6 +22,10 @@ pub trait ScanSource {
     fn push_back(&mut self, b: u8);
     /// Total bytes consumed so far (for `%n`).
     fn consumed(&self) -> usize;
+    /// Number syntax of the active locale (radix character) for floating-point input.
+    fn numeric(&self) -> NumFormat<'static> {
+        NumFormat::C
+    }
 }
 
 /// Length modifier parsed from `scanf` format specifier.
@@ -68,7 +72,9 @@ pub trait ScanOut {
     /// Default no-op; overriders should record it and check with `format_errno`.
     fn signal_format_error(&mut self, _errno: c_int) {}
     /// Returns the errno code from a previous `signal_format_error` call, or 0.
-    fn format_errno(&self) -> c_int { 0 }
+    fn format_errno(&self) -> c_int {
+        0
+    }
 }
 
 /// Pure safe C11 `scanf` core. Returns `None` for `EOF`, `Some(assigned)` otherwise.
@@ -220,19 +226,22 @@ pub fn scanf_core_c23(
                 b'w' => {
                     fi += 1;
                     let fast = fi < fmt.len() && fmt[fi] == b'f';
-                    if fast { fi += 1; }
+                    if fast {
+                        fi += 1;
+                    }
                     let mut n_bits = 0u32;
                     while fi < fmt.len() && fmt[fi].is_ascii_digit() {
-                        n_bits = n_bits.saturating_mul(10)
+                        n_bits = n_bits
+                            .saturating_mul(10)
                             .saturating_add(u32::from(fmt[fi] - b'0'));
                         fi += 1;
                     }
                     match (fast, n_bits) {
-                        (false, 8)  | (true, 8)  => ScanLen::Hh,
-                        (false, 16)              => ScanLen::H,
-                        (false, 32)              => ScanLen::None,
+                        (false, 8) | (true, 8) => ScanLen::Hh,
+                        (false, 16) => ScanLen::H,
+                        (false, 32) => ScanLen::None,
                         (false, 64) | (true, 64) => ScanLen::Ll,
-                        (true, 16)  | (true, 32) => ScanLen::Ll, // int_fast16/32_t = long (LP64)
+                        (true, 16) | (true, 32) => ScanLen::Ll, // int_fast16/32_t = long (LP64)
                         _ => {
                             // Invalid %wN or %wfN width — C23 requires EINVAL.
                             out.signal_format_error(EINVAL);
@@ -413,7 +422,8 @@ pub fn scanf_core_c23(
                 }
                 let mut cur_base = if base == 0 { 10 } else { base };
                 let mut saw_digit = false;
-                if (base == 0 || base == 16 || base == 2) && len < max_w && src.peek() == Some(b'0') {
+                if (base == 0 || base == 16 || base == 2) && len < max_w && src.peek() == Some(b'0')
+                {
                     let z = src.next().unwrap();
                     buf[len] = z;
                     len += 1;
@@ -449,8 +459,8 @@ pub fn scanf_core_c23(
                         break;
                     };
                     let ok = match cur_base {
-                        2  => b == b'0' || b == b'1',
-                        8  => (b'0'..=b'7').contains(&b),
+                        2 => b == b'0' || b == b'1',
+                        8 => (b'0'..=b'7').contains(&b),
                         10 => b.is_ascii_digit(),
                         16 => b.is_ascii_hexdigit(),
                         _ => false,
@@ -481,6 +491,13 @@ pub fn scanf_core_c23(
             }
             b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
                 let max_w = width.unwrap_or(511).min(511);
+                // A single-byte locale radix is read as `.` (multi-byte radices are
+                // not representable in the byte-wise scan buffer).
+                let nf = src.numeric();
+                let radix_b = match nf.radix {
+                    [b] => *b,
+                    _ => b'.',
+                };
                 let mut buf = [0u8; 512];
                 let mut len = 0usize;
                 if let Some(b) = src.peek()
@@ -525,9 +542,10 @@ pub fn scanf_core_c23(
                         let Some(c) = src.peek() else {
                             break;
                         };
-                        if c == b'.' && !saw_dot {
+                        if c == radix_b && !saw_dot {
                             saw_dot = true;
-                            buf[len] = src.next().unwrap();
+                            let _ = src.next();
+                            buf[len] = b'.';
                             len += 1;
                             continue;
                         }

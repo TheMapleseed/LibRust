@@ -109,10 +109,23 @@ struct ThreadRecord {
     cancel_async: AtomicI32,
     cancel_active: AtomicI32,
     cleanup_head: AtomicUsize,
+    /// Head of this thread's `__cxa_thread_atexit_impl` list (`*mut TlsDtorNode`,
+    /// most recently registered first). Only the owning thread touches it.
+    tls_dtors: AtomicUsize,
     robust_registered: AtomicBool,
     robust_head: RobustListHead,
     specific: [AtomicUsize; PTHREAD_KEYS_MAX],
     specific_gen: [AtomicU32; PTHREAD_KEYS_MAX],
+}
+
+/// One thread-local destructor registered through `__cxa_thread_atexit_impl`.
+struct TlsDtorNode {
+    func: unsafe extern "C" fn(*mut c_void),
+    obj: *mut c_void,
+    /// Loader reference that keeps the defining DSO mapped until `func` ran
+    /// (null when the registrant is the main program or a static object).
+    module: *mut c_void,
+    next: *mut TlsDtorNode,
 }
 
 impl ThreadRecord {
@@ -137,6 +150,7 @@ impl ThreadRecord {
             cancel_async: AtomicI32::new(PTHREAD_CANCEL_DEFERRED),
             cancel_active: AtomicI32::new(0),
             cleanup_head: AtomicUsize::new(0),
+            tls_dtors: AtomicUsize::new(0),
             robust_registered: AtomicBool::new(false),
             robust_head: RobustListHead {
                 list: purelibc_core::pthread::RobustListNode {
@@ -830,6 +844,84 @@ fn current_thread_record_signal_safe() -> *mut ThreadRecord {
     }
 }
 
+/// Registers `func(obj)` to run when the calling thread exits (or, for the main
+/// thread, when the process calls `exit`), in reverse registration order.
+///
+/// `dso_handle` identifies the registering object; its DSO is pinned in the
+/// loader until the destructor has run, so `dlclose` cannot unmap `func`.
+/// Returns 0 on success, -1 when out of memory.
+///
+/// # Safety
+///
+/// `func` must be safe to call with `obj` at thread exit; `dso_handle` is the
+/// address of the caller object's `__dso_handle`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __cxa_thread_atexit_impl(
+    func: Option<unsafe extern "C" fn(*mut c_void)>,
+    obj: *mut c_void,
+    dso_handle: *mut c_void,
+) -> c_int {
+    let Some(func) = func else {
+        return -1;
+    };
+    let node = malloc(core::mem::size_of::<TlsDtorNode>()).cast::<TlsDtorNode>();
+    if node.is_null() {
+        return -1;
+    }
+    let module = crate::dlfcn::module_pin_for_addr(dso_handle.cast_const());
+    let rec_ptr = current_thread_record();
+    // SAFETY: `rec_ptr` is this thread's live record; `node` is a fresh, writable
+    // allocation; only this thread mutates its own list.
+    unsafe {
+        let rec = &*rec_ptr;
+        ptr::write(
+            node,
+            TlsDtorNode {
+                func,
+                obj,
+                module,
+                next: ptr::with_exposed_provenance_mut(rec.tls_dtors.load(Ordering::Acquire)),
+            },
+        );
+        rec.tls_dtors
+            .store(node.expose_provenance(), Ordering::Release);
+    }
+    0
+}
+
+/// Runs and drops the calling thread's registered TLS destructors, newest
+/// first. Destructors registered while this runs are executed as well.
+fn run_tls_dtors(rec: &ThreadRecord) {
+    loop {
+        let head = rec.tls_dtors.load(Ordering::Acquire);
+        if head == 0 {
+            break;
+        }
+        let node: *mut TlsDtorNode = ptr::with_exposed_provenance_mut(head);
+        // SAFETY: `node` was written by `__cxa_thread_atexit_impl` on this thread
+        // and is unlinked before it is freed.
+        let (func, obj, module, next) =
+            unsafe { ((*node).func, (*node).obj, (*node).module, (*node).next) };
+        rec.tls_dtors
+            .store(next.expose_provenance(), Ordering::Release);
+        // SAFETY: registrant guaranteed `func(obj)` is valid at thread exit; the
+        // DSO owning `func` is still pinned.
+        unsafe { func(obj) };
+        crate::dlfcn::module_unpin(module);
+        // SAFETY: `node` came from `malloc` in `__cxa_thread_atexit_impl` and is unlinked.
+        unsafe { free(node.cast()) };
+    }
+}
+
+/// Runs the calling thread's `__cxa_thread_atexit_impl` destructors (used by `exit`).
+pub(crate) fn run_current_thread_tls_dtors() {
+    let rec_ptr = current_thread_record_signal_safe();
+    if !rec_ptr.is_null() {
+        // SAFETY: live record of the calling thread.
+        run_tls_dtors(unsafe { &*rec_ptr });
+    }
+}
+
 fn run_key_destructors(rec: &ThreadRecord) {
     for _pass in 0..PTHREAD_DESTRUCTOR_ITERATIONS {
         let mut called_any = false;
@@ -1131,6 +1223,104 @@ pub unsafe extern "C" fn pthread_attr_init(attr: *mut pthread_attr_t) -> c_int {
 pub unsafe extern "C" fn pthread_attr_destroy(attr: *mut pthread_attr_t) -> c_int {
     if attr.is_null() {
         return EINVAL;
+    }
+    // SAFETY: `attr` is non-null and valid per the caller contract.
+    let ref_attr = unsafe { &mut *attr };
+    let mut cfg = unpack_attr(ref_attr);
+    if cfg.cpuset != 0 {
+        // SAFETY: the mask was allocated by `pthread_attr_setaffinity_np` and is owned here.
+        unsafe { crate::interpose::free(core::ptr::with_exposed_provenance_mut(cfg.cpuset)) };
+        cfg.cpuset = 0;
+        cfg.cpusetsize = 0;
+        pack_attr(ref_attr, cfg);
+    }
+    0
+}
+
+/// Sets the CPU affinity mask new threads created with `attr` start with
+/// (`pthread_attr_setaffinity_np`, GNU). A null mask or zero size clears it.
+///
+/// # Safety
+///
+/// `attr` must be an initialised attribute object; `cpuset` must be readable for
+/// `cpusetsize` bytes when non-null.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_attr_setaffinity_np(
+    attr: *mut pthread_attr_t,
+    cpusetsize: size_t,
+    cpuset: *const c_void,
+) -> c_int {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `attr` is non-null and valid per the caller contract.
+    let ref_attr = unsafe { &mut *attr };
+    let mut cfg = unpack_attr(ref_attr);
+    if cpuset.is_null() || cpusetsize == 0 {
+        if cfg.cpuset != 0 {
+            // SAFETY: owned allocation from an earlier call.
+            unsafe { crate::interpose::free(core::ptr::with_exposed_provenance_mut(cfg.cpuset)) };
+        }
+        cfg.cpuset = 0;
+        cfg.cpusetsize = 0;
+        pack_attr(ref_attr, cfg);
+        return 0;
+    }
+    // SAFETY: plain allocation (a reallocation when resizing); failure is handled below.
+    let copy = unsafe {
+        crate::interpose::realloc(
+            core::ptr::with_exposed_provenance_mut(cfg.cpuset),
+            cpusetsize,
+        )
+    };
+    if copy.is_null() {
+        return ENOMEM;
+    }
+    // SAFETY: `copy` holds `cpusetsize` bytes and `cpuset` is readable for as many.
+    unsafe { core::ptr::copy_nonoverlapping(cpuset.cast::<u8>(), copy.cast::<u8>(), cpusetsize) };
+    cfg.cpuset = copy.expose_provenance();
+    cfg.cpusetsize = cpusetsize;
+    pack_attr(ref_attr, cfg);
+    0
+}
+
+/// Reads the CPU affinity mask stored in `attr` (`pthread_attr_getaffinity_np`, GNU).
+/// Without a stored mask every CPU is reported.
+///
+/// # Safety
+///
+/// `attr` must be an initialised attribute object; `cpuset` must be writable for
+/// `cpusetsize` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_attr_getaffinity_np(
+    attr: *const pthread_attr_t,
+    cpusetsize: size_t,
+    cpuset: *mut c_void,
+) -> c_int {
+    if attr.is_null() || cpuset.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `attr` is non-null and valid per the caller contract.
+    let cfg = unpack_attr(unsafe { &*attr });
+    // SAFETY: `cpuset` is writable for `cpusetsize` bytes per the caller contract.
+    unsafe {
+        if cfg.cpuset == 0 {
+            core::ptr::write_bytes(cpuset.cast::<u8>(), 0xff, cpusetsize);
+        } else {
+            if cpusetsize < cfg.cpusetsize {
+                return EINVAL;
+            }
+            core::ptr::copy_nonoverlapping(
+                core::ptr::with_exposed_provenance::<u8>(cfg.cpuset),
+                cpuset.cast::<u8>(),
+                cfg.cpusetsize,
+            );
+            core::ptr::write_bytes(
+                cpuset.cast::<u8>().add(cfg.cpusetsize),
+                0,
+                cpusetsize - cfg.cpusetsize,
+            );
+        }
     }
     0
 }
@@ -1580,7 +1770,9 @@ pub unsafe extern "C" fn pthread_create(
         }
         return ENOMEM;
     }
-    let needs_sched = cfg.inheritsched == PTHREAD_EXPLICIT_SCHED;
+    // The new thread waits on `start_gate` until the parent has applied the requested
+    // scheduling parameters and CPU affinity (so it never runs on the wrong CPUs).
+    let needs_sched = cfg.inheritsched == PTHREAD_EXPLICIT_SCHED || cfg.cpuset != 0;
     // SAFETY: `rec` is freshly allocated and writable.
     unsafe {
         ptr::write(rec, ThreadRecord::new_static());
@@ -1655,16 +1847,28 @@ pub unsafe extern "C" fn pthread_create(
         Ok(child_tid) => {
             if needs_sched {
                 let sp = cfg.schedparam;
-                // SAFETY: `child_tid` is a live thread waiting on `start_gate`.
-                let sraw = unsafe {
-                    syscall3(
-                        nr::SCHED_SETSCHEDULER,
-                        child_tid,
-                        cfg.schedpolicy as usize,
-                        (&raw const sp) as usize,
-                    )
-                };
-                if let Err(serr) = decode(sraw) {
+                let mut setup = decode(0);
+                if cfg.inheritsched == PTHREAD_EXPLICIT_SCHED {
+                    // SAFETY: `child_tid` is a live thread waiting on `start_gate`.
+                    let sraw = unsafe {
+                        syscall3(
+                            nr::SCHED_SETSCHEDULER,
+                            child_tid,
+                            cfg.schedpolicy as usize,
+                            (&raw const sp) as usize,
+                        )
+                    };
+                    setup = decode(sraw);
+                }
+                if setup.is_ok() && cfg.cpuset != 0 {
+                    // SAFETY: `child_tid` is a live thread waiting on `start_gate`; the
+                    // attribute owns a `cpusetsize`-byte mask at `cpuset`.
+                    let araw = unsafe {
+                        syscall3(nr::SCHED_SETAFFINITY, child_tid, cfg.cpusetsize, cfg.cpuset)
+                    };
+                    setup = decode(araw);
+                }
+                if let Err(serr) = setup {
                     // SAFETY: `rec` stays live until child exits after seeing `start_gate == -1`.
                     unsafe {
                         let r = &*rec;
@@ -1869,6 +2073,7 @@ unsafe fn pthread_exit_with_record(
         .store(PTHREAD_CANCEL_DISABLE, Ordering::Release);
     rec.refresh_cancel_active();
     run_cleanup_handlers(rec);
+    run_tls_dtors(rec);
     run_key_destructors(rec);
     crate::errno::release_thread_errno(tid);
 
@@ -3497,6 +3702,57 @@ pub unsafe extern "C" fn pthread_rwlockattr_getpshared(
     0
 }
 
+/// Readers are preferred: new readers join while readers hold the lock (default kind).
+pub const PTHREAD_RWLOCK_PREFER_READER_NP: c_int = 0;
+/// Writers preferred; as in glibc this behaves like `PTHREAD_RWLOCK_PREFER_READER_NP`
+/// because recursive read locking would otherwise deadlock.
+pub const PTHREAD_RWLOCK_PREFER_WRITER_NP: c_int = 1;
+/// Writers preferred: new readers wait while a writer is queued (no recursive read locks).
+pub const PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP: c_int = 2;
+
+/// Sets the lock kind on `attr` (`pthread_rwlockattr_setkind_np`, GNU).
+///
+/// # Safety
+///
+/// `attr` must point to an initialized `pthread_rwlockattr_t`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_rwlockattr_setkind_np(
+    attr: *mut pthread_rwlockattr_t,
+    pref: c_int,
+) -> c_int {
+    if attr.is_null()
+        || !matches!(
+            pref,
+            PTHREAD_RWLOCK_PREFER_READER_NP
+                | PTHREAD_RWLOCK_PREFER_WRITER_NP
+                | PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP
+        )
+    {
+        return EINVAL;
+    }
+    // SAFETY: `attr` is non-null and 8 bytes long; the kind occupies bytes 4..8.
+    unsafe { *attr.cast::<u32>().add(1) = pref as u32 };
+    0
+}
+
+/// Reads the lock kind from `attr` (`pthread_rwlockattr_getkind_np`, GNU).
+///
+/// # Safety
+///
+/// `attr` and `pref` must be valid non-null pointers.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_rwlockattr_getkind_np(
+    attr: *const pthread_rwlockattr_t,
+    pref: *mut c_int,
+) -> c_int {
+    if attr.is_null() || pref.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: both pointers are non-null and valid; the kind occupies bytes 4..8.
+    unsafe { *pref = *attr.cast::<u32>().add(1) as c_int };
+    0
+}
+
 /// Initializes read-write lock `rwlock`.
 ///
 /// # Safety
@@ -3510,20 +3766,56 @@ pub unsafe extern "C" fn pthread_rwlock_init(
     if rwlock.is_null() {
         return EINVAL;
     }
-    let pshared = if attr.is_null() {
-        PTHREAD_PROCESS_PRIVATE
+    let (pshared, kind) = if attr.is_null() {
+        (PTHREAD_PROCESS_PRIVATE, PTHREAD_RWLOCK_PREFER_READER_NP)
     } else {
-        // SAFETY: `attr` is non-null and readable.
-        unsafe { *attr.cast::<u32>() as c_int }
+        // SAFETY: `attr` is non-null and readable (8 bytes: pshared, kind).
+        unsafe {
+            (
+                *attr.cast::<u32>() as c_int,
+                *attr.cast::<u32>().add(1) as c_int,
+            )
+        }
     };
     // SAFETY: `rwlock` is non-null and writable.
     unsafe {
         *rwlock = PTHREAD_RWLOCK_INITIALIZER;
-        (*rwlock.cast::<RwlockRepr>())
-            .pshared
-            .store(pshared, Ordering::Release);
+        let rw = &*rwlock.cast::<RwlockRepr>();
+        rw.pshared.store(pshared, Ordering::Release);
+        rw.kind.store(kind, Ordering::Release);
     }
     0
+}
+
+/// True when a new reader must wait although the lock is not write-held:
+/// the writer-preferring non-recursive kind holds readers back while a writer waits.
+#[inline]
+fn reader_held_back(rw: &RwlockRepr) -> bool {
+    rw.kind.load(Ordering::Acquire) == PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP
+        && rw.writers_waiting.load(Ordering::SeqCst) > 0
+}
+
+/// Registers the calling writer as waiting (writer-preferring kind only).
+#[inline]
+fn writer_wait_begin(rw: &RwlockRepr) -> bool {
+    if rw.kind.load(Ordering::Acquire) == PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP {
+        rw.writers_waiting.fetch_add(1, Ordering::SeqCst);
+        true
+    } else {
+        false
+    }
+}
+
+/// Unregisters a waiting writer. When the last one leaves without taking the lock
+/// (timeout) readers it was holding back are woken.
+#[inline]
+fn writer_wait_end(rw: &RwlockRepr, registered: bool, shared: bool) {
+    if registered
+        && rw.writers_waiting.fetch_sub(1, Ordering::SeqCst) == 1
+        && rw.waiters.load(Ordering::SeqCst) > 0
+    {
+        futex_wake_mode(&rw.state, i32::MAX, shared);
+    }
 }
 
 /// Destroys read-write lock `rwlock`.
@@ -3559,7 +3851,7 @@ pub unsafe extern "C" fn pthread_rwlock_rdlock(rwlock: *mut pthread_rwlock_t) ->
     let shared = rw.pshared.load(Ordering::Acquire) == PTHREAD_PROCESS_SHARED;
     loop {
         let st = rw.state.load(Ordering::Acquire);
-        if st >= 0 {
+        if st >= 0 && !reader_held_back(rw) {
             let Some(next) = st.checked_add(1) else {
                 return EAGAIN;
             };
@@ -3572,7 +3864,7 @@ pub unsafe extern "C" fn pthread_rwlock_rdlock(rwlock: *mut pthread_rwlock_t) ->
             }
         } else {
             rw.waiters.fetch_add(1, Ordering::SeqCst);
-            if rw.state.load(Ordering::SeqCst) == st {
+            if rw.state.load(Ordering::SeqCst) == st && (st < 0 || reader_held_back(rw)) {
                 let _ = futex_wait_mode(&rw.state, st, None, shared);
             }
             rw.waiters.fetch_sub(1, Ordering::Relaxed);
@@ -3594,7 +3886,7 @@ pub unsafe extern "C" fn pthread_rwlock_tryrdlock(rwlock: *mut pthread_rwlock_t)
     let rw = unsafe { &*rwlock.cast::<RwlockRepr>() };
     loop {
         let st = rw.state.load(Ordering::Acquire);
-        if st < 0 {
+        if st < 0 || reader_held_back(rw) {
             return EBUSY;
         }
         let Some(next) = st.checked_add(1) else {
@@ -3633,7 +3925,7 @@ pub unsafe extern "C" fn pthread_rwlock_timedrdlock(
     let shared = rw.pshared.load(Ordering::Acquire) == PTHREAD_PROCESS_SHARED;
     loop {
         let st = rw.state.load(Ordering::Acquire);
-        if st >= 0 {
+        if st >= 0 && !reader_held_back(rw) {
             let Some(next) = st.checked_add(1) else {
                 return EAGAIN;
             };
@@ -3647,7 +3939,7 @@ pub unsafe extern "C" fn pthread_rwlock_timedrdlock(
         } else {
             rw.waiters.fetch_add(1, Ordering::SeqCst);
             let mut timed_out = false;
-            if rw.state.load(Ordering::SeqCst) == st {
+            if rw.state.load(Ordering::SeqCst) == st && (st < 0 || reader_held_back(rw)) {
                 let err = if shared {
                     futex_wait_bitset_shared(&rw.state, st, &ts, CLOCK_REALTIME)
                 } else {
@@ -3680,6 +3972,7 @@ pub unsafe extern "C" fn pthread_rwlock_wrlock(rwlock: *mut pthread_rwlock_t) ->
     if rw.state.load(Ordering::Acquire) == -1 && rw.writer.load(Ordering::Acquire) == tid {
         return EDEADLK;
     }
+    let registered = writer_wait_begin(rw);
     loop {
         let st = rw.state.load(Ordering::Acquire);
         if st == 0 {
@@ -3689,6 +3982,7 @@ pub unsafe extern "C" fn pthread_rwlock_wrlock(rwlock: *mut pthread_rwlock_t) ->
                 .is_ok()
             {
                 rw.writer.store(tid, Ordering::Release);
+                writer_wait_end(rw, registered, shared);
                 return 0;
             }
         } else {
@@ -3750,6 +4044,7 @@ pub unsafe extern "C" fn pthread_rwlock_timedwrlock(
     if rw.state.load(Ordering::Acquire) == -1 && rw.writer.load(Ordering::Acquire) == tid {
         return EDEADLK;
     }
+    let registered = writer_wait_begin(rw);
     loop {
         let st = rw.state.load(Ordering::Acquire);
         if st == 0 {
@@ -3759,6 +4054,7 @@ pub unsafe extern "C" fn pthread_rwlock_timedwrlock(
                 .is_ok()
             {
                 rw.writer.store(tid, Ordering::Release);
+                writer_wait_end(rw, registered, shared);
                 return 0;
             }
         } else {
@@ -3774,6 +4070,8 @@ pub unsafe extern "C" fn pthread_rwlock_timedwrlock(
             }
             rw.waiters.fetch_sub(1, Ordering::Relaxed);
             if timed_out {
+                // Readers held back by this writer may proceed now.
+                writer_wait_end(rw, registered, shared);
                 return ETIMEDOUT;
             }
         }

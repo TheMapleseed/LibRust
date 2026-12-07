@@ -94,6 +94,7 @@ char *ctime(const time_t *timep);
 size_t strftime(char *s, size_t max, const char *format, const struct tm *tm);
 size_t strftime_l(char *s, size_t max, const char *format, const struct tm *tm, locale_t locale);
 char *strptime(const char *s, const char *format, struct tm *tm);
+char *strptime_l(const char *s, const char *format, struct tm *tm, locale_t locale);
 
 #ifdef _GNU_SOURCE
 /* 64-bit time entry points (glibc names). On LP64, `time_t` is already 64-bit,

@@ -78,7 +78,11 @@ pub fn ldbl_to_f64(ld: &LongDouble) -> f64 {
         return f64::NAN;
     }
     if ld.is_inf {
-        return if ld.neg { f64::NEG_INFINITY } else { f64::INFINITY };
+        return if ld.neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
     }
     if ld.is_zero || ld.sig == 0 {
         return if ld.neg { -0.0_f64 } else { 0.0_f64 };
@@ -95,7 +99,11 @@ pub fn ldbl_to_f64(ld: &LongDouble) -> f64 {
         return if ld.neg { -0.0_f64 } else { 0.0_f64 };
     }
     if biased >= 2047 {
-        return if ld.neg { f64::NEG_INFINITY } else { f64::INFINITY };
+        return if ld.neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
     }
     // Extract the top 52 mantissa bits (excluding the implicit leading 1).
     // sig has its implicit-1 at bit msb_pos within the u128.
@@ -107,7 +115,11 @@ pub fn ldbl_to_f64(ld: &LongDouble) -> f64 {
         let sticky = (ld.sig & ((1u128 << (shift - 1)) - 1)) != 0;
         let m = (ld.sig >> shift as u32) as u64 & 0x000F_FFFF_FFFF_FFFF;
         // Add rounding increment.
-        let round = if guard == 1 && (sticky || (m & 1) == 1) { 1u64 } else { 0 };
+        let round = if guard == 1 && (sticky || (m & 1) == 1) {
+            1u64
+        } else {
+            0
+        };
         m.wrapping_add(round)
     } else {
         // sig smaller than f64 mantissa; shift left to fill.
@@ -121,10 +133,13 @@ pub fn ldbl_to_f64(ld: &LongDouble) -> f64 {
         (biased, mantissa)
     };
     if biased_final >= 2047 {
-        return if ld.neg { f64::NEG_INFINITY } else { f64::INFINITY };
+        return if ld.neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
     }
-    let bits: u64 =
-        ((ld.neg as u64) << 63) | ((biased_final as u64) << 52) | mantissa_final;
+    let bits: u64 = ((ld.neg as u64) << 63) | ((biased_final as u64) << 52) | mantissa_final;
     f64::from_bits(bits)
 }
 
@@ -524,6 +539,10 @@ pub fn dec_to_f32(digits: &[u8], p10: i32, neg: bool) -> (f32, bool) {
     let mut a = x.len();
     let mut z = 0usize;
 
+    // Nonzero digits below the limb window cannot be stored exactly. They are folded into
+    // `below_window`, which acts as a sticky bit: the true value is strictly above the
+    // truncated one, and that is all the final rounding needs to know about them.
+    let mut below_window = false;
     for (idx, &dch) in digits.iter().enumerate() {
         let d = u32::from(dch - b'0');
         if d == 0 {
@@ -531,6 +550,10 @@ pub fn dec_to_f32(digits: &[u8], p10: i32, neg: bool) -> (f32, bool) {
         }
         let pos = p10 + (ndig - 1 - idx as i32);
         let limb = ((R as i32) - pos.div_euclid(9)) as usize;
+        if limb >= x.len() {
+            below_window = true;
+            continue;
+        }
         let p = POW10[pos.rem_euclid(9) as usize];
         x[limb] += d * p;
         if limb < a {
@@ -646,7 +669,7 @@ pub fn dec_to_f32(digits: &[u8], p10: i32, neg: bool) -> (f32, bool) {
     if z > R + 1 && x[R + 1..z].iter().any(|&v| v != 0) {
         sticky = true;
     }
-    pack_f32(neg, sig, e2, sticky)
+    pack_f32(neg, sig, e2, sticky || below_window)
 }
 
 /// Decodes an IEEE binary128 `long double` from its raw 128-bit representation.

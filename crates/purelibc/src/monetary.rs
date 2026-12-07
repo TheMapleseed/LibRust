@@ -9,7 +9,7 @@ use purelibc_core::ldbl::ldbl_to_f64;
 use purelibc_core::locale::{LocaleMonetary, locale_monetary};
 
 use crate::errno::{E2BIG, EINVAL, set_errno};
-use crate::locale::{LC_GLOBAL_LOCALE, locale_spec, locale_t};
+use crate::locale::{LC_GLOBAL_LOCALE, locale_t};
 use crate::types::{size_t, ssize_t};
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -57,9 +57,16 @@ fn format_number(
     let tmp_len = purelibc_core::printf::format_to_slice(&mut tmp, format_args!("{abs_v:.rp$}"));
 
     // Split at the '.' (ASCII decimal point always from Rust formatting).
-    let dot_pos = tmp[..tmp_len].iter().position(|&c| c == b'.').unwrap_or(tmp_len);
+    let dot_pos = tmp[..tmp_len]
+        .iter()
+        .position(|&c| c == b'.')
+        .unwrap_or(tmp_len);
     let int_digits = &tmp[..dot_pos];
-    let frac_part = if dot_pos < tmp_len { &tmp[dot_pos + 1..tmp_len] } else { &[] };
+    let frac_part = if dot_pos < tmp_len {
+        &tmp[dot_pos + 1..tmp_len]
+    } else {
+        &[]
+    };
 
     let mut pos = 0usize;
 
@@ -83,7 +90,9 @@ fn format_number(
             }
             groups[ng] = if g == 0 { last_nonzero } else { g };
             ng += 1;
-            if ng == groups.len() { break; }
+            if ng == groups.len() {
+                break;
+            }
         }
         if ng == 0 || groups[0] == 127 {
             // No grouping.
@@ -101,15 +110,23 @@ fn format_number(
             let mut gi = 0usize;
             loop {
                 let gs = groups[gi.min(ng - 1)] as usize;
-                if gs == 127 { break; }
+                if gs == 127 {
+                    break;
+                }
                 right_so_far += gs;
-                if right_so_far >= n { break; }
+                if right_so_far >= n {
+                    break;
+                }
                 // Separator goes at position (n - right_so_far) from left.
                 sep_positions[nsep] = n - right_so_far;
                 nsep += 1;
-                if nsep == sep_positions.len() { break; }
+                if nsep == sep_positions.len() {
+                    break;
+                }
                 // Advance grouping index (last index stays if beyond array).
-                if gi + 1 < ng { gi += 1; }
+                if gi + 1 < ng {
+                    gi += 1;
+                }
                 if groups[gi] == 0 { /* repeat last_nonzero already in groups[gi] */ }
             }
             // Write digits with separators.
@@ -152,7 +169,7 @@ fn format_number(
 fn render_monetary(
     out: &mut [u8],
     pos: &mut usize,
-    conv: u8,                 // b'i' or b'n'
+    conv: u8, // b'i' or b'n'
     val: f64,
     width: usize,
     left_prec: Option<usize>,
@@ -170,32 +187,56 @@ fn render_monetary(
     let (cs_precedes, sep_by_space, sign_posn, cs_bytes) = if conv == b'i' {
         // International format.
         if neg {
-            (mon.int_n_cs_precedes, mon.int_n_sep_by_space, mon.int_n_sign_posn,
-             mon.int_curr_symbol)
+            (
+                mon.int_n_cs_precedes,
+                mon.int_n_sep_by_space,
+                mon.int_n_sign_posn,
+                mon.int_curr_symbol,
+            )
         } else {
-            (mon.int_p_cs_precedes, mon.int_p_sep_by_space, mon.int_p_sign_posn,
-             mon.int_curr_symbol)
+            (
+                mon.int_p_cs_precedes,
+                mon.int_p_sep_by_space,
+                mon.int_p_sign_posn,
+                mon.int_curr_symbol,
+            )
         }
     } else {
         // National format.
         if neg {
-            (mon.n_cs_precedes, mon.n_sep_by_space, mon.n_sign_posn,
-             mon.currency_symbol)
+            (
+                mon.n_cs_precedes,
+                mon.n_sep_by_space,
+                mon.n_sign_posn,
+                mon.currency_symbol,
+            )
         } else {
-            (mon.p_cs_precedes, mon.p_sep_by_space, mon.p_sign_posn,
-             mon.currency_symbol)
+            (
+                mon.p_cs_precedes,
+                mon.p_sep_by_space,
+                mon.p_sign_posn,
+                mon.currency_symbol,
+            )
         }
     };
 
     // Fractional digits.
     let rp = right_prec.unwrap_or_else(|| {
-        let d = if conv == b'i' { mon.int_frac_digits } else { mon.frac_digits };
+        let d = if conv == b'i' {
+            mon.int_frac_digits
+        } else {
+            mon.frac_digits
+        };
         if d == 127 { 2 } else { d as usize }
     });
 
     // Grouping.
     let grouping = if use_grouping { mon.mon_grouping } else { &[] };
-    let thousands_sep = if use_grouping { mon.mon_thousands_sep } else { &[] };
+    let thousands_sep = if use_grouping {
+        mon.mon_thousands_sep
+    } else {
+        &[]
+    };
     let decimal_point = mon.mon_decimal_point;
 
     // Format the numeric value.
@@ -216,7 +257,10 @@ fn render_monetary(
             // We're looking for where the integer-fraction boundary is.
             // The first occurrence of the first byte of `decimal_point` marks it.
             let dp_first = decimal_point.first().copied().unwrap_or(b'.');
-            let int_end = num_buf[..n].iter().position(|&c| c == dp_first).unwrap_or(n);
+            let int_end = num_buf[..n]
+                .iter()
+                .position(|&c| c == dp_first)
+                .unwrap_or(n);
             if lp > int_end {
                 let pad = lp - int_end;
                 if n + pad <= num_buf.len() {
@@ -244,7 +288,11 @@ fn render_monetary(
     let _ = num_len; // used below
 
     // Sign string.
-    let sign_bytes: &[u8] = if neg { mon.negative_sign } else { mon.positive_sign };
+    let sign_bytes: &[u8] = if neg {
+        mon.negative_sign
+    } else {
+        mon.positive_sign
+    };
 
     // Separator between currency symbol and value.
     // sep_by_space: 0 = none, 1 = space, 2 = int_curr_sep character.
@@ -363,13 +411,19 @@ fn render_monetary(
     }
     if !left_align {
         for _ in 0..pad_len {
-            if !push_byte(out, pos, b' ') { return false; }
+            if !push_byte(out, pos, b' ') {
+                return false;
+            }
         }
     }
-    if !push_bytes(out, pos, &field_buf[..num_len]) { return false; }
+    if !push_bytes(out, pos, &field_buf[..num_len]) {
+        return false;
+    }
     if left_align {
         for _ in 0..pad_len {
-            if !push_byte(out, pos, b' ') { return false; }
+            if !push_byte(out, pos, b' ') {
+                return false;
+            }
         }
     }
     true
@@ -392,7 +446,7 @@ unsafe fn fmt_strfmon(
 
     // Get locale-specific monetary data.
     // SAFETY: `locale_spec` has the same contract as `fmt_strfmon`.
-    let spec = unsafe { locale_spec(locale) };
+    let spec = unsafe { crate::locale::category_spec_of(locale, crate::locale::LC_MONETARY) };
     let mon = locale_monetary(spec);
 
     let mut f = format.cast::<u8>();

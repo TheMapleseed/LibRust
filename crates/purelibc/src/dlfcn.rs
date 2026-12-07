@@ -35,8 +35,16 @@ pub const RTLD_LAZY: c_int = 0x00001;
 pub const RTLD_NOW: c_int = 0x00002;
 /// Local symbol visibility (`RTLD_LOCAL`).
 pub const RTLD_LOCAL: c_int = 0x00000;
+/// Mask of the binding-time bits (`RTLD_BINDING_MASK`).
+pub const RTLD_BINDING_MASK: c_int = 0x3;
+/// Do not load the object; only return a handle if it is already loaded (`RTLD_NOLOAD`).
+pub const RTLD_NOLOAD: c_int = 0x00004;
+/// Resolve the object's own references from itself first (`RTLD_DEEPBIND`).
+pub const RTLD_DEEPBIND: c_int = 0x00008;
 /// Global symbol visibility (`RTLD_GLOBAL`).
 pub const RTLD_GLOBAL: c_int = 0x00100;
+/// Never unload the object, even when its last handle is closed (`RTLD_NODELETE`).
+pub const RTLD_NODELETE: c_int = 0x01000;
 /// Search next object (`RTLD_NEXT`).
 pub const RTLD_NEXT: *mut c_void = (-1isize) as *mut c_void;
 /// Search global scope (`RTLD_DEFAULT`).
@@ -94,6 +102,26 @@ const DT_FINI_ARRAY: i64 = 26;
 const DT_INIT_ARRAYSZ: i64 = 27;
 const DT_FINI_ARRAYSZ: i64 = 28;
 const DT_GNU_HASH: i64 = 0x6fff_fef5;
+/// `DT_VERSYM`: per-symbol version index table (`u16` per `.dynsym` entry).
+const DT_VERSYM: i64 = 0x6fff_fff0;
+/// `DT_VERDEF`: version definition table.
+const DT_VERDEF: i64 = 0x6fff_fffc;
+/// `DT_VERDEFNUM`: number of `DT_VERDEF` entries.
+const DT_VERDEFNUM: i64 = 0x6fff_fffd;
+/// Size of `Elf64_Verdef`.
+const VERDEF_SIZE: usize = 20;
+/// Size of `Elf64_Verdaux`.
+const VERDAUX_SIZE: usize = 8;
+/// Maximum number of link-map namespaces (glibc `DL_NNS`).
+const MAX_LMIDS: usize = 16;
+/// Namespace that new loads (and their `DT_NEEDED` closure) are placed into.
+/// Written only while holding `DL_LOCK`.
+static CURRENT_LMID: AtomicUsize = AtomicUsize::new(0);
+/// `dlopen` flags of the load in progress (`RTLD_NODELETE`, `RTLD_DEEPBIND`).
+/// Written only while holding `DL_LOCK`.
+static CURRENT_FLAGS: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+/// Next namespace id handed out by `dlmopen(LM_ID_NEWLM, ...)`.
+static NEXT_LMID: AtomicUsize = AtomicUsize::new(1);
 const DT_JMPREL: i64 = 23;
 const DT_PLTRELSZ: i64 = 2;
 
@@ -107,6 +135,9 @@ const EM_NATIVE: u16 = 183;
 const STB_LOCAL: u8 = 0;
 const STB_WEAK: u8 = 2;
 const STT_TLS: u8 = 6;
+
+/// `R_X86_64_NONE` / `R_AARCH64_NONE`: no-op relocation.
+const R_NONE: u32 = 0;
 
 #[cfg(target_arch = "x86_64")]
 const R_RELATIVE: u32 = 8;
@@ -290,6 +321,16 @@ struct DlModule {
     load_bias: usize,
     refcount: usize,
     global: bool,
+    /// `RTLD_NODELETE`: the object stays mapped after its last `dlclose`.
+    nodelete: bool,
+    /// `RTLD_DEEPBIND`: the object's own definitions satisfy its references first.
+    deepbind: bool,
+    /// This object's entry in the `_r_debug` link-map chain.
+    link: LinkMap,
+    /// `link` is currently chained into `_r_debug`.
+    link_published: bool,
+    /// Address of the object's dynamic section (reported as `l_ld`).
+    dyn_addr: *const Elf64Dyn,
     /// Constructors have finished (or were never required).
     init_done: bool,
     /// This thread claimed constructor ownership under `DL_LOCK`.
@@ -306,6 +347,14 @@ struct DlModule {
     symcount: usize,
     gnu_hash: *const u32,
     sysv_hash: *const u32,
+    /// `DT_VERSYM` table (null when the object carries no symbol versioning).
+    versym: *const u16,
+    /// `DT_VERDEF` table (null when the object defines no versions).
+    verdef: *const u8,
+    /// Number of `DT_VERDEF` entries.
+    verdef_num: usize,
+    /// Link-map namespace this module was loaded into (`0` = `LM_ID_BASE`).
+    lmid: usize,
     tls_image: *const u8,
     /// Heap copy of `.tdata` (null for the main executable's static image).
     /// Owning this separately from `map_base` lets `dlclose` `munmap` the DSO
@@ -1110,7 +1159,90 @@ unsafe fn sym_name_bytes(m: &DlModule, st_name: u32) -> Option<&[u8]> {
     None
 }
 
+/// Reads little-endian `u16` at `addr` after checking it lies inside `m`'s mapping.
+unsafe fn read_u16_in_map(m: &DlModule, addr: usize) -> Option<u16> {
+    if !ptr_in_map(addr, m.map_base as usize, m.map_len, 2) {
+        return None;
+    }
+    // SAFETY: bounds checked above; `read_unaligned` tolerates any alignment.
+    Some(unsafe { core::ptr::read_unaligned(addr as *const u16) })
+}
+
+/// Reads little-endian `u32` at `addr` after checking it lies inside `m`'s mapping.
+unsafe fn read_u32_in_map(m: &DlModule, addr: usize) -> Option<u32> {
+    if !ptr_in_map(addr, m.map_base as usize, m.map_len, 4) {
+        return None;
+    }
+    // SAFETY: bounds checked above; `read_unaligned` tolerates any alignment.
+    Some(unsafe { core::ptr::read_unaligned(addr as *const u32) })
+}
+
+/// Name of the version definition with index `ndx` in `m`'s `DT_VERDEF` table.
+///
+/// Every header and auxiliary entry is bounds-checked against the mapping, and the walk is
+/// limited to `verdef_num` entries, so a malformed table yields `None`.
+unsafe fn verdef_name(m: &DlModule, ndx: u16) -> Option<&[u8]> {
+    if m.verdef.is_null() {
+        return None;
+    }
+    let mut cur = m.verdef as usize;
+    for _ in 0..m.verdef_num {
+        if !ptr_in_map(cur, m.map_base as usize, m.map_len, VERDEF_SIZE) {
+            return None;
+        }
+        // Elf64_Verdef: vd_version u16, vd_flags u16, vd_ndx u16, vd_cnt u16,
+        // vd_hash u32, vd_aux u32, vd_next u32.
+        let vd_ndx = unsafe { read_u16_in_map(m, cur + 4) }?;
+        let vd_cnt = unsafe { read_u16_in_map(m, cur + 6) }?;
+        let vd_aux = unsafe { read_u32_in_map(m, cur + 12) }? as usize;
+        let vd_next = unsafe { read_u32_in_map(m, cur + 16) }? as usize;
+        if vd_ndx == ndx {
+            if vd_cnt == 0 {
+                return None;
+            }
+            let aux = cur.checked_add(vd_aux)?;
+            if !ptr_in_map(aux, m.map_base as usize, m.map_len, VERDAUX_SIZE) {
+                return None;
+            }
+            // Elf64_Verdaux: vda_name u32 (offset into .dynstr), vda_next u32.
+            let vda_name = unsafe { read_u32_in_map(m, aux) }?;
+            return unsafe { sym_name_bytes(m, vda_name) };
+        }
+        if vd_next == 0 {
+            return None;
+        }
+        cur = cur.checked_add(vd_next)?;
+    }
+    None
+}
+
+/// Whether symbol `idx` of `m` is defined under version `version`.
+///
+/// An object without a `DT_VERSYM` table is accepted for any version, as in glibc.
+unsafe fn symbol_has_version(m: &DlModule, idx: usize, version: &[u8]) -> bool {
+    if m.versym.is_null() {
+        return true;
+    }
+    let Some(raw) = (unsafe { read_u16_in_map(m, m.versym as usize + idx * 2) }) else {
+        return false;
+    };
+    // Bit 15 marks a hidden (non-default) version; the index is the low 15 bits.
+    match unsafe { verdef_name(m, raw & 0x7fff) } {
+        Some(name) => name == version,
+        None => false,
+    }
+}
+
 unsafe fn lookup_symbol(m: &DlModule, name: &[u8]) -> Option<*mut c_void> {
+    unsafe { lookup_symbol_versioned(m, name, None) }
+}
+
+/// Looks `name` up in `m`, requiring definition version `version` when given (`dlvsym`).
+unsafe fn lookup_symbol_versioned(
+    m: &DlModule,
+    name: &[u8],
+    version: Option<&[u8]>,
+) -> Option<*mut c_void> {
     if m.symtab.is_null() || m.strtab.is_null() {
         return None;
     }
@@ -1138,6 +1270,11 @@ unsafe fn lookup_symbol(m: &DlModule, name: &[u8]) -> Option<*mut c_void> {
             continue;
         }
         if sym.st_shndx == 0 {
+            continue;
+        }
+        if let Some(v) = version
+            && !unsafe { symbol_has_version(m, i, v) }
+        {
             continue;
         }
         // ET_EXEC symtab values are absolute VAs (`load_bias == 0`); ET_DYN /
@@ -1195,6 +1332,12 @@ unsafe fn resolve_sym_value(m: &DlModule, sym_idx: u32) -> Option<usize> {
         if name == b"__tls_get_addr" {
             return Some(__tls_get_addr as *const () as usize);
         }
+        if m.deepbind {
+            // `RTLD_DEEPBIND`: the object's own definitions take precedence.
+            if let Some(addr) = unsafe { lookup_symbol(m, name) } {
+                return Some(addr as usize);
+            }
+        }
         // Search globals (including the main executable dynsym).
         ensure_main_module();
         let count = MODULE_COUNT.load(Ordering::Acquire);
@@ -1205,6 +1348,11 @@ unsafe fn resolve_sym_value(m: &DlModule, sym_idx: u32) -> Option<usize> {
             }
             let other = unsafe { &*p };
             if !other.global && id != m.modid {
+                continue;
+            }
+            // A module sees only its own link-map namespace, plus the main program
+            // (id 1), which provides libc itself in this static image.
+            if other.lmid != m.lmid && id != 1 {
                 continue;
             }
             if let Some(addr) = unsafe { lookup_symbol(other, name) } {
@@ -1305,6 +1453,10 @@ unsafe fn apply_rela(m: &mut DlModule, rela: *const Elf64Rela, count: usize) -> 
         let r = unsafe { *rela.add(i) };
         let typ = (r.r_info & 0xffff_ffff) as u32;
         let sym_idx = (r.r_info >> 32) as u32;
+        if typ == R_NONE {
+            // Linker padding entry (`R_*_NONE`); its offset is meaningless.
+            continue;
+        }
         let where_ = m.load_bias.wrapping_add(r.r_offset as usize) as *mut u8;
         // `R_TLSDESC` stores a full `TlsDesc` (16 bytes); all other supported
         // relocs write a single pointer-sized word.
@@ -1446,6 +1598,13 @@ unsafe fn run_fini(m: &mut DlModule) {
     }
     if let Some(f) = m.fini_fn {
         unsafe { f() };
+    }
+    // Run (and drop) the `__cxa_atexit` handlers this object registered, as
+    // crtbeginS's `__cxa_finalize(__dso_handle)` does under glibc. Matching by
+    // address makes it work for objects built without that startup code too.
+    if !m.map_base.is_null() && m.map_len > 0 {
+        // SAFETY: the mapping is still live; handlers were registered by this object.
+        unsafe { crate::stdlib::cxa_finalize_range(m.map_base as usize, m.map_len) };
     }
 }
 
@@ -1852,6 +2011,12 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     m.load_bias = load_bias;
     m.refcount = 1;
     m.global = global;
+    if depth == 0 {
+        // `dlopen` flags that stay with the object itself (not its dependencies).
+        let open_flags = CURRENT_FLAGS.load(Ordering::Acquire);
+        m.nodelete = (open_flags & RTLD_NODELETE) != 0;
+        m.deepbind = (open_flags & RTLD_DEEPBIND) != 0;
+    }
     m.tls_align = 1;
     // Prefer mapped `PT_PHDR`; otherwise keep null (dl_iterate_phdr skips).
     const PT_PHDR: u32 = 6;
@@ -1908,6 +2073,7 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         set_dlerror_locked(Some(c"dlopen: missing PT_DYNAMIC"));
         return None;
     }
+    m.dyn_addr = dyn_;
 
     let strtab_off = unsafe { dyn_lookup(dyn_, DT_STRTAB, map_base_u, map_len) } as usize;
     let symtab_off = unsafe { dyn_lookup(dyn_, DT_SYMTAB, map_base_u, map_len) } as usize;
@@ -1965,6 +2131,34 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     } else {
         (load_bias + hash) as *const u32
     };
+    // Symbol versioning (optional). Tables outside the mapping are ignored, which makes
+    // versioned lookups behave as for an unversioned object rather than reading out of bounds.
+    let versym = unsafe { dyn_lookup(dyn_, DT_VERSYM, map_base_u, map_len) } as usize;
+    if versym != 0
+        && ptr_in_map(
+            load_bias.wrapping_add(versym),
+            map_base_u,
+            map_len,
+            m.symcount.saturating_mul(2),
+        )
+    {
+        m.versym = load_bias.wrapping_add(versym) as *const u16;
+    }
+    let verdef = unsafe { dyn_lookup(dyn_, DT_VERDEF, map_base_u, map_len) } as usize;
+    let verdef_num = unsafe { dyn_lookup(dyn_, DT_VERDEFNUM, map_base_u, map_len) } as usize;
+    if verdef != 0
+        && verdef_num != 0
+        && ptr_in_map(
+            load_bias.wrapping_add(verdef),
+            map_base_u,
+            map_len,
+            VERDEF_SIZE,
+        )
+    {
+        m.verdef = load_bias.wrapping_add(verdef) as *const u8;
+        m.verdef_num = verdef_num;
+    }
+    m.lmid = CURRENT_LMID.load(Ordering::Acquire);
 
     let ptr_sz = core::mem::size_of::<usize>();
     let init = unsafe { dyn_lookup(dyn_, DT_INIT, map_base_u, map_len) } as usize;
@@ -2412,6 +2606,8 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         let _ = unsafe { module_tls_block(modid) };
     }
     unsafe { free(file.cast()) };
+    // SAFETY: `DL_LOCK` held; `mod_mem` is the fully loaded, not yet linked module.
+    unsafe { link_map_append(mod_mem) };
     Some(mod_mem)
 }
 
@@ -2491,6 +2687,10 @@ fn soname_provided_by_libc(name: &[u8]) -> bool {
         || soname_is_libc_provided(name, b"libdl.so")
         || soname_is_libc_provided(name, b"librt.so")
         || soname_is_libc_provided(name, b"libresolv.so")
+        || soname_is_libc_provided(name, b"libutil.so")
+        || soname_is_libc_provided(name, b"libanl.so")
+        || soname_is_libc_provided(name, b"libcrypt.so")
+        || soname_is_libc_provided(name, b"libBrokenLocale.so")
         || ld_interpreter_soname(name)
         || name == b"linux-vdso.so.1"
         || name == b"linux-gate.so.1"
@@ -2511,24 +2711,68 @@ fn resolve_and_load_library(name: &[u8], flags: c_int) -> *mut c_void {
     try_library_search_paths(name, flags)
 }
 
+/// Writes the directory of the running executable (with a trailing `/`) into
+/// `out` and returns its length, or `0` when it cannot be determined.
+fn executable_dir(out: &mut [u8; MAX_PATH]) -> usize {
+    // SAFETY: `out` has `MAX_PATH` writable bytes; one is reserved so the result
+    // can never fill the buffer.
+    let n = unsafe {
+        crate::unistd::readlink(
+            c"/proc/self/exe".as_ptr(),
+            out.as_mut_ptr().cast(),
+            MAX_PATH - 1,
+        )
+    };
+    if n <= 0 {
+        return 0;
+    }
+    let mut len = n as usize;
+    while len > 0 && out[len - 1] != b'/' {
+        len -= 1;
+    }
+    len
+}
+
+/// Expands a leading `$ORIGIN` / `${ORIGIN}` token of `path` into `out`.
+///
+/// Returns `Ok(None)` when `path` has no such token (use it as given), or the
+/// length of the expanded path in `out`. The token is refused under secure
+/// execution, where the executable's location is not trusted (glibc behaviour).
+fn expand_origin(path: &[u8], out: &mut [u8; MAX_PATH]) -> Result<Option<usize>, &'static CStr> {
+    let rest = if let Some(r) = path.strip_prefix(b"$ORIGIN") {
+        r
+    } else if let Some(r) = path.strip_prefix(b"${ORIGIN}") {
+        r
+    } else {
+        return Ok(None);
+    };
+    // Only a whole path component is the token (`$ORIGINAL/...` is a literal name).
+    if !rest.is_empty() && rest[0] != b'/' {
+        return Ok(None);
+    }
+    if crate::secure::is_secure_execution() {
+        return Err(c"dlopen: $ORIGIN refused under secure execution");
+    }
+    let dir_len = executable_dir(out);
+    if dir_len == 0 {
+        return Err(c"dlopen: cannot determine $ORIGIN");
+    }
+    // Keep the root directory's own slash; otherwise `rest` supplies it.
+    let base = if dir_len == 1 { 0 } else { dir_len - 1 };
+    let total = base + rest.len();
+    if total >= MAX_PATH {
+        return Err(c"dlopen: path too long");
+    }
+    out[base..total].copy_from_slice(rest);
+    out[total] = 0;
+    Ok(Some(total))
+}
+
 fn try_library_search_paths(soname: &[u8], flags: c_int) -> *mut c_void {
     // `$ORIGIN` (executable directory) — ignored under secure execution (glibc).
     if !crate::secure::is_secure_execution() {
         let mut origin = [0u8; MAX_PATH];
-        let mut origin_len = 0usize;
-        let n = unsafe {
-            crate::unistd::readlink(
-                c"/proc/self/exe".as_ptr(),
-                origin.as_mut_ptr().cast(),
-                MAX_PATH - 1,
-            )
-        };
-        if n > 0 {
-            origin_len = n as usize;
-            while origin_len > 0 && origin[origin_len - 1] != b'/' {
-                origin_len -= 1;
-            }
-        }
+        let origin_len = executable_dir(&mut origin);
         if origin_len > 0 && origin_len + soname.len() < MAX_PATH {
             let mut cand = [0u8; MAX_PATH];
             cand[..origin_len].copy_from_slice(&origin[..origin_len]);
@@ -2588,6 +2832,39 @@ fn try_dir_soname(dir: &[u8], soname: &[u8], flags: c_int) -> Option<*mut c_void
     if h.is_null() { None } else { Some(h) }
 }
 
+/// Takes another reference on an already-loaded module and applies the
+/// persistent flags of the new `dlopen` (`RTLD_GLOBAL` promotes, `RTLD_NODELETE`
+/// pins; both are sticky exactly as in glibc).
+///
+/// # Safety
+///
+/// Caller holds `DL_LOCK`; `m` is a live module.
+unsafe fn reopen_existing(m: *mut DlModule, flags: c_int) {
+    // SAFETY: per the function contract.
+    unsafe {
+        (*m).refcount += 1;
+        if (flags & RTLD_GLOBAL) != 0 {
+            (*m).global = true;
+        }
+        if (flags & RTLD_NODELETE) != 0 {
+            (*m).nodelete = true;
+        }
+    }
+}
+
+/// Runs [`load_elf`] with the object-local `dlopen` flags visible to it.
+///
+/// # Safety
+///
+/// Caller holds `DL_LOCK`; `path` is NUL-terminated.
+unsafe fn load_elf_with_flags(path: *const c_char, flags: c_int) -> Option<*mut DlModule> {
+    CURRENT_FLAGS.store(flags, Ordering::Release);
+    // SAFETY: forwarded contract.
+    let m = unsafe { load_elf(path, (flags & RTLD_GLOBAL) != 0) };
+    CURRENT_FLAGS.store(0, Ordering::Release);
+    m
+}
+
 /// Like [`open_candidate`] but assumes [`DL_LOCK`] is already held (no constructors).
 fn open_candidate_under_lock(path: &[u8], flags: c_int) -> *mut c_void {
     let mut buf = [0u8; MAX_PATH];
@@ -2598,15 +2875,16 @@ fn open_candidate_under_lock(path: &[u8], flags: c_int) -> *mut c_void {
     buf[..path.len()].copy_from_slice(path);
     buf[path.len()] = 0;
     if let Some(existing) = find_loaded(path) {
-        unsafe { (*existing).refcount += 1 };
-        if (flags & RTLD_GLOBAL) != 0 {
-            unsafe { (*existing).global = true };
-        }
+        // SAFETY: `DL_LOCK` held by the caller; `existing` is a live module.
+        unsafe { reopen_existing(existing, flags) };
         set_dlerror_locked(None);
         return existing.cast();
     }
-    let global = (flags & RTLD_GLOBAL) != 0;
-    match unsafe { load_elf(buf.as_ptr().cast(), global) } {
+    if (flags & RTLD_NOLOAD) != 0 {
+        set_dlerror_locked(Some(c"dlopen: shared object not loaded"));
+        return null_mut();
+    }
+    match unsafe { load_elf_with_flags(buf.as_ptr().cast(), flags) } {
         Some(m) => {
             set_dlerror_locked(None);
             // Constructors deferred to the outermost `open_candidate`.
@@ -2628,6 +2906,10 @@ fn find_loaded(path: &[u8]) -> Option<*mut DlModule> {
         // Skip modules whose last live reference dropped; they stay mapped only
         // until `unload_module` finishes and must not be re-handed out.
         if m.refcount == 0 {
+            continue;
+        }
+        // Namespaces are independent: the same object loads once per link-map.
+        if m.lmid != CURRENT_LMID.load(Ordering::Acquire) {
             continue;
         }
         let plen = unsafe { strlen(path_cstr(m)) };
@@ -2926,7 +3208,9 @@ fn ensure_main_module() {
     }
 }
 
-fn search_global_symbol(name: &[u8]) -> Option<*mut c_void> {
+/// Searches the global scope of namespace `lmid` (plus the main program) for `name`,
+/// requiring definition version `version` when given.
+fn search_global_symbol(name: &[u8], version: Option<&[u8]>, lmid: usize) -> Option<*mut c_void> {
     ensure_main_module();
     let _g = DL_LOCK.lock();
     let count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
@@ -2939,14 +3223,65 @@ fn search_global_symbol(name: &[u8]) -> Option<*mut c_void> {
         if other.refcount == 0 || !other.global {
             continue;
         }
-        if let Some(addr) = unsafe { lookup_symbol(other, name) } {
+        if other.lmid != lmid && id != 1 {
+            continue;
+        }
+        if let Some(addr) = unsafe { lookup_symbol_versioned(other, name, version) } {
             return Some(addr);
         }
     }
     None
 }
 
+/// Link-map namespace of the object containing code address `addr` (`0` when unknown).
+fn lmid_for_addr(addr: *const c_void) -> usize {
+    let _g = DL_LOCK.lock();
+    module_id_for_addr(addr).map_or(0, |id| {
+        let p = module_load(id);
+        if p.is_null() {
+            0
+        } else {
+            // SAFETY: module slot is live while `DL_LOCK` is held.
+            unsafe { (*p).lmid }
+        }
+    })
+}
+
 /// Locate the module id that contains `addr` (best-effort map range match).
+/// Takes a loader reference on the module whose mapping contains `addr` and
+/// returns its handle, or null when `addr` is not inside a dynamically loaded
+/// object (main program, static image, unknown address).
+///
+/// Used by `__cxa_thread_atexit_impl` so `dlclose` cannot unmap code that a
+/// pending thread-exit destructor still has to run. Release with
+/// [`module_unpin`].
+pub(crate) fn module_pin_for_addr(addr: *const c_void) -> *mut c_void {
+    let _g = DL_LOCK.lock();
+    let Some(id) = module_id_for_addr(addr) else {
+        return null_mut();
+    };
+    let p = module_load(id);
+    if p.is_null() {
+        return null_mut();
+    }
+    // SAFETY: slot is live under `DL_LOCK`.
+    unsafe {
+        if (*p).refcount == 0 || (*p).unloaded {
+            return null_mut();
+        }
+        (*p).refcount += 1;
+    }
+    p.cast()
+}
+
+/// Drops a reference taken by [`module_pin_for_addr`]; a null handle is a no-op.
+/// When this was the last reference the module is finalised and unmapped.
+pub(crate) fn module_unpin(handle: *mut c_void) {
+    if !handle.is_null() {
+        let _ = dlclose(handle);
+    }
+}
+
 fn module_id_for_addr(addr: *const c_void) -> Option<usize> {
     let addr_u = addr as usize;
     let count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
@@ -2969,7 +3304,11 @@ fn module_id_for_addr(addr: *const c_void) -> Option<usize> {
 }
 
 /// `RTLD_NEXT`: first global definition in a module loaded after the caller's object.
-fn search_next_symbol(name: &[u8], caller: *const c_void) -> Option<*mut c_void> {
+fn search_next_symbol(
+    name: &[u8],
+    version: Option<&[u8]>,
+    caller: *const c_void,
+) -> Option<*mut c_void> {
     ensure_main_module();
     let _g = DL_LOCK.lock();
     let after_id = module_id_for_addr(caller).unwrap_or(1);
@@ -2983,7 +3322,7 @@ fn search_next_symbol(name: &[u8], caller: *const c_void) -> Option<*mut c_void>
         if other.refcount == 0 || other.unloaded {
             continue;
         }
-        if let Some(addr) = unsafe { lookup_symbol(other, name) } {
+        if let Some(addr) = unsafe { lookup_symbol_versioned(other, name, version) } {
             return Some(addr);
         }
     }
@@ -2999,11 +3338,44 @@ fn search_next_symbol(name: &[u8], caller: *const c_void) -> Option<*mut c_void>
 /// is the definition `RTLD_NEXT` selects for a dynamically linked object.
 ///
 /// Allocation-free: interposed allocators call `dlsym` from inside `malloc`.
+/// For an interposable allocator function, writes its libc-private name
+/// (`__libc_<name>`) into `buf` and returns it.
+fn libc_allocator_alias<'a>(name: &[u8], buf: &'a mut [u8; 32]) -> Option<&'a [u8]> {
+    const PREFIX: &[u8] = b"__libc_";
+    const NAMES: [&[u8]; 8] = [
+        b"malloc",
+        b"free",
+        b"calloc",
+        b"realloc",
+        b"posix_memalign",
+        b"aligned_alloc",
+        b"reallocarray",
+        b"memalign",
+    ];
+    if !NAMES.contains(&name) {
+        return None;
+    }
+    let total = PREFIX.len() + name.len();
+    if total > buf.len() {
+        return None;
+    }
+    buf[..PREFIX.len()].copy_from_slice(PREFIX);
+    buf[PREFIX.len()..total].copy_from_slice(name);
+    Some(&buf[..total])
+}
+
 fn search_static_next(name: &[u8], caller: *const c_void) -> Option<*mut c_void> {
     let (bias, _) = main_load_bias_and_execfn();
     let caller_off = (caller as usize).wrapping_sub(bias);
     // SAFETY: NUL-terminated literal path.
-    let fd = unsafe { openat_raw(AT_FDCWD, c"/proc/self/exe".as_ptr(), O_RDONLY | O_CLOEXEC, 0) };
+    let fd = unsafe {
+        openat_raw(
+            AT_FDCWD,
+            c"/proc/self/exe".as_ptr(),
+            O_RDONLY | O_CLOEXEC,
+            0,
+        )
+    };
     if fd < 0 {
         return None;
     }
@@ -3071,7 +3443,9 @@ unsafe fn scan_static_symtab(
         unsafe { core::ptr::read_unaligned(base.add(shoff + i * shent).cast::<Elf64Shdr>()) }
     };
     let symtab = (0..shnum).map(shdr).find(|s| s.sh_type == SHT_SYMTAB)?;
-    let str_idx = usize::try_from(symtab.sh_link).ok().filter(|&i| i < shnum)?;
+    let str_idx = usize::try_from(symtab.sh_link)
+        .ok()
+        .filter(|&i| i < shnum)?;
     let strtab = shdr(str_idx);
     if symtab.sh_entsize as usize != core::mem::size_of::<Elf64Sym>() {
         return None;
@@ -3166,7 +3540,7 @@ fn caller_return_address() -> *const c_void {
     ra
 }
 
-fn open_candidate(path: &[u8], flags: c_int) -> *mut c_void {
+fn open_candidate(path: &[u8], flags: c_int, lmid: usize) -> *mut c_void {
     let mut buf = [0u8; MAX_PATH];
     if path.len() + 1 > MAX_PATH {
         set_dlerror(Some(c"dlopen: path too long"));
@@ -3184,23 +3558,27 @@ fn open_candidate(path: &[u8], flags: c_int) -> *mut c_void {
     }
     let outcome = {
         let _g = DL_LOCK.lock();
-        if let Some(existing) = find_loaded(path) {
-            unsafe { (*existing).refcount += 1 };
-            if (flags & RTLD_GLOBAL) != 0 {
-                unsafe { (*existing).global = true };
-            }
+        // New modules (and their DT_NEEDED closure) join `lmid`; restored below.
+        CURRENT_LMID.store(lmid, Ordering::Release);
+        let outcome = if let Some(existing) = find_loaded(path) {
+            // SAFETY: `DL_LOCK` held; `existing` is a live module.
+            unsafe { reopen_existing(existing, flags) };
             set_dlerror_locked(None);
             OpenOutcome::Existing(existing)
+        } else if (flags & RTLD_NOLOAD) != 0 {
+            set_dlerror_locked(Some(c"dlopen: shared object not loaded"));
+            OpenOutcome::Fail
         } else {
-            let global = (flags & RTLD_GLOBAL) != 0;
-            match unsafe { load_elf(buf.as_ptr().cast(), global) } {
+            match unsafe { load_elf_with_flags(buf.as_ptr().cast(), flags) } {
                 Some(m) => {
                     set_dlerror_locked(None);
                     OpenOutcome::Fresh(m)
                 }
                 None => OpenOutcome::Fail,
             }
-        }
+        };
+        CURRENT_LMID.store(0, Ordering::Release);
+        outcome
     };
     match outcome {
         OpenOutcome::Existing(m) => {
@@ -3224,6 +3602,16 @@ fn open_candidate(path: &[u8], flags: c_int) -> *mut c_void {
 /// `filename` must be null or a NUL-terminated string.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void {
+    // SAFETY: forwarded with the caller's contract; `0` is the base namespace.
+    unsafe { dlopen_in(filename, flags, 0) }
+}
+
+/// Opens dynamic object `filename` in link-map namespace `lmid` (`0` = base).
+///
+/// # Safety
+///
+/// `filename` must be null or a NUL-terminated string.
+unsafe fn dlopen_in(filename: *const c_char, flags: c_int, lmid: usize) -> *mut c_void {
     if filename.is_null() {
         set_dlerror(None);
         return SELF_HANDLE as *mut c_void;
@@ -3234,10 +3622,29 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
         return null_mut();
     };
 
+    // `$ORIGIN/...` names a file relative to the executable's directory.
+    let mut origin_buf = [0u8; MAX_PATH];
+    let path = match expand_origin(path, &mut origin_buf) {
+        Ok(None) => path,
+        Ok(Some(n)) => &origin_buf[..n],
+        Err(msg) => {
+            set_dlerror(Some(msg));
+            return null_mut();
+        }
+    };
+
+    // A bare libc soname (`libc.so.6`, `libm.so.6`, ...) names this very image:
+    // libc, libm, libpthread, ... are all linked into the program. Only bare
+    // names qualify, so an explicit path to a different file is never hijacked.
+    if !path.contains(&b'/') && soname_provided_by_libc(path) {
+        set_dlerror(None);
+        return SELF_HANDLE as *mut c_void;
+    }
+
     // Absolute path: try as-is. Relative paths with `/` are refused under
     // secure execution (cwd is attacker-controlled for setuid).
     if path.first() == Some(&b'/') {
-        return open_candidate(path, flags);
+        return open_candidate(path, flags, lmid);
     }
     if path.contains(&b'/') {
         if crate::secure::is_secure_execution() {
@@ -3246,13 +3653,15 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
             ));
             return null_mut();
         }
-        return open_candidate(path, flags);
+        return open_candidate(path, flags, lmid);
     }
 
     // Bare soname: never open via cwd/`AT_FDCWD`. Search `$ORIGIN`, optional
     // `LD_LIBRARY_PATH` (non-secure), then standard system directories.
     let _g = DL_LOCK.lock();
+    CURRENT_LMID.store(lmid, Ordering::Release);
     let h = try_library_search_paths(path, flags);
+    CURRENT_LMID.store(0, Ordering::Release);
     drop(_g);
     if h.is_null() {
         set_dlerror(Some(c"dlopen: shared object not found"));
@@ -3264,6 +3673,135 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
         run_pending_inits();
     }
     h
+}
+
+/// Link-map entry type: the main program (`lt_executable`).
+pub const LT_EXECUTABLE: c_int = 0;
+/// Link-map entry type: a loader-provided library (`lt_library`).
+pub const LT_LIBRARY: c_int = 1;
+/// Link-map entry type: an object opened by `dlopen` (`lt_loaded`).
+pub const LT_LOADED: c_int = 2;
+
+/// `struct link_map`: the public glibc prefix (`l_addr` .. `l_prev`) followed by
+/// the loader's entry type, which the glibc test-suite reads as `l_type`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LinkMap {
+    /// Difference between the addresses in the ELF file and in memory.
+    pub l_addr: usize,
+    /// Path the object was loaded from (NUL-terminated).
+    pub l_name: *mut c_char,
+    /// Address of the object's dynamic section.
+    pub l_ld: *mut c_void,
+    /// Next entry of the chain of loaded objects.
+    pub l_next: *mut LinkMap,
+    /// Previous entry of the chain of loaded objects.
+    pub l_prev: *mut LinkMap,
+    /// Entry kind (`LT_*`).
+    pub l_type: c_int,
+}
+
+impl LinkMap {
+    const fn empty() -> Self {
+        Self {
+            l_addr: 0,
+            l_name: null_mut(),
+            l_ld: null_mut(),
+            l_next: null_mut(),
+            l_prev: null_mut(),
+            l_type: LT_LOADED,
+        }
+    }
+}
+
+/// `struct r_debug`: head of the link-map chain (`_r_debug`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RDebug {
+    /// Protocol version (1).
+    pub r_version: c_int,
+    /// Head of the link-map chain (the main program).
+    pub r_map: *mut LinkMap,
+    /// Address of a debugger breakpoint hook (none here).
+    pub r_brk: usize,
+    /// Chain consistency state (`RT_CONSISTENT = 0`).
+    pub r_state: c_int,
+    /// Base address of the dynamic linker (none: the loader is part of libc).
+    pub r_ldbase: usize,
+}
+
+/// Entry for the main program; its name is empty as with glibc.
+static mut MAIN_LINK_MAP: LinkMap = LinkMap {
+    l_name: c"".as_ptr().cast_mut(),
+    l_type: LT_EXECUTABLE,
+    ..LinkMap::empty()
+};
+
+/// The process's link-map chain, as read by debuggers and `dl_iterate_phdr`-style code.
+///
+/// Mutated only while holding `DL_LOCK`; readers observe it racily, exactly as
+/// with glibc's `_r_debug`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)]
+pub static mut _r_debug: RDebug = RDebug {
+    r_version: 1,
+    r_map: &raw mut MAIN_LINK_MAP,
+    r_brk: 0,
+    r_state: 0,
+    r_ldbase: 0,
+};
+
+/// Appends `m` to the base-namespace link-map chain.
+///
+/// # Safety
+///
+/// Caller holds `DL_LOCK`; `m` is a live, fully loaded module that is not yet linked.
+unsafe fn link_map_append(m: *mut DlModule) {
+    // SAFETY: per the function contract; the chain is only mutated under `DL_LOCK`.
+    unsafe {
+        if (*m).lmid != 0 {
+            return;
+        }
+        let node = &raw mut (*m).link;
+        (*node).l_addr = (*m).load_bias;
+        (*node).l_name = (*m).path.as_mut_ptr().cast();
+        (*node).l_ld = (*m).dyn_addr.cast_mut().cast();
+        (*node).l_type = LT_LOADED;
+        (*node).l_next = null_mut();
+        let mut tail: *mut LinkMap = &raw mut MAIN_LINK_MAP;
+        while !(*tail).l_next.is_null() {
+            tail = (*tail).l_next;
+        }
+        (*node).l_prev = tail;
+        (*tail).l_next = node;
+        (*m).link_published = true;
+    }
+}
+
+/// Removes `m` from the link-map chain if it was linked.
+///
+/// # Safety
+///
+/// Caller holds `DL_LOCK`; `m` is a live module.
+unsafe fn link_map_remove(m: *mut DlModule) {
+    // SAFETY: per the function contract.
+    unsafe {
+        if !(*m).link_published {
+            return;
+        }
+        let node = &raw mut (*m).link;
+        let prev = (*node).l_prev;
+        let next = (*node).l_next;
+        if !prev.is_null() {
+            (*prev).l_next = next;
+        }
+        if !next.is_null() {
+            (*next).l_prev = prev;
+        }
+        (*node).l_next = null_mut();
+        (*node).l_prev = null_mut();
+        (*m).link_published = false;
+    }
 }
 
 /// Final teardown for a refcount-0 module.
@@ -3279,6 +3817,7 @@ unsafe fn unload_module(
 ) {
     // SAFETY: unique owner; `m` is live until `free` below.
     unsafe {
+        link_map_remove(m);
         // Drop DT_NEEDED refs; zero-ref deps go to `pending` (fini unlocked later).
         release_needed_refs(m, pending, pending_len);
         let modref = &mut *m;
@@ -3362,7 +3901,11 @@ pub extern "C" fn dlclose(handle: *mut c_void) -> c_int {
                 return -1;
             }
             (*m).refcount -= 1;
-            if (*m).refcount == 0 {
+            if (*m).refcount == 0 && (*m).nodelete {
+                // `RTLD_NODELETE`: keep one permanent reference; the object (and
+                // its constructed state) stays mapped for the process lifetime.
+                (*m).refcount = 1;
+            } else if (*m).refcount == 0 {
                 // Drop from the module table before releasing `DL_LOCK` so a
                 // concurrent `dlopen`/`find_loaded` cannot revive a dying handle.
                 let modid = (*m).modid;
@@ -3395,13 +3938,54 @@ pub extern "C" fn dlclose(handle: *mut c_void) -> c_int {
 pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
     // Capture before any other calls so `RTLD_NEXT` sees the real C caller frame.
     let caller = caller_return_address();
+    // SAFETY: forwarded with the caller's contract; no version requirement.
+    unsafe { dlsym_impl(handle, symbol, null(), caller) }
+}
+
+/// Looks up symbol `symbol` defined under version `version` (`dlvsym(3)`).
+///
+/// An object without symbol versioning matches any `version`, as in glibc.
+///
+/// # Safety
+///
+/// `symbol` and `version` must be NUL-terminated strings.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+#[inline(never)]
+pub unsafe extern "C" fn dlvsym(
+    handle: *mut c_void,
+    symbol: *const c_char,
+    version: *const c_char,
+) -> *mut c_void {
+    let caller = caller_return_address();
+    if version.is_null() {
+        set_dlerror(Some(c"dlvsym: invalid version"));
+        return null_mut();
+    }
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { dlsym_impl(handle, symbol, version, caller) }
+}
+
+/// Shared body of `dlsym`/`dlvsym`; a null `version` means "any version".
+///
+/// # Safety
+///
+/// `symbol` must be NUL-terminated; `version` must be null or NUL-terminated.
+unsafe fn dlsym_impl(
+    handle: *mut c_void,
+    symbol: *const c_char,
+    version: *const c_char,
+    caller: *const c_void,
+) -> *mut c_void {
     // SAFETY: `symbol` is null or NUL-terminated per caller contract.
     let Some(name) = (unsafe { cstr(symbol) }) else {
         set_dlerror(Some(c"dlsym: invalid symbol"));
         return null_mut();
     };
+    // SAFETY: `version` is null or NUL-terminated per caller contract.
+    let version = unsafe { cstr(version) };
     if handle.is_null() || handle == RTLD_DEFAULT {
-        if let Some(addr) = search_global_symbol(name) {
+        // The global scope searched is that of the calling object's namespace.
+        if let Some(addr) = search_global_symbol(name, version, lmid_for_addr(caller)) {
             set_dlerror(None);
             return addr;
         }
@@ -3409,7 +3993,16 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
         return null_mut();
     }
     if handle == RTLD_NEXT {
-        let next = search_next_symbol(name, caller).or_else(|| search_static_next(name, caller));
+        let next = search_next_symbol(name, version, caller)
+            .or_else(|| search_static_next(name, caller))
+            .or_else(|| {
+                // A program that defines its own allocator entry point replaces
+                // libc's under that name; libc's original stays reachable as
+                // `__libc_<name>`, which is what "next" means for interposers.
+                let mut alias = [0u8; 32];
+                let alias = libc_allocator_alias(name, &mut alias)?;
+                search_static_next(alias, caller)
+            });
         if let Some(addr) = next {
             set_dlerror(None);
             return addr;
@@ -3419,7 +4012,7 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
     }
     if handle as usize == SELF_HANDLE {
         // Main handle: executable dynsym + RTLD_GLOBAL modules (glibc/musl).
-        if let Some(addr) = search_global_symbol(name) {
+        if let Some(addr) = search_global_symbol(name, version, 0) {
             set_dlerror(None);
             return addr;
         }
@@ -3434,7 +4027,7 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
             set_dlerror_locked(Some(c"dlsym: invalid handle"));
             return null_mut();
         }
-        lookup_symbol(&*m, name)
+        lookup_symbol_versioned(&*m, name, version)
     };
     if let Some(addr) = addr {
         set_dlerror_locked(None);
@@ -3442,6 +4035,69 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
     }
     set_dlerror_locked(Some(c"dlsym: symbol not found"));
     null_mut()
+}
+
+/// Link-map namespace identifier (`Lmid_t`).
+#[allow(non_camel_case_types, reason = "glibc ABI type name")]
+pub type Lmid_t = core::ffi::c_long;
+/// Initial (base) link-map namespace.
+pub const LM_ID_BASE: Lmid_t = 0;
+/// Request a fresh link-map namespace from `dlmopen`.
+pub const LM_ID_NEWLM: Lmid_t = -1;
+
+/// Opens dynamic object `filename` in link-map namespace `lmid` (`dlmopen(3)`).
+///
+/// `LM_ID_NEWLM` creates a new namespace in which the object (and its `DT_NEEDED`
+/// closure) is loaded independently of copies in other namespaces.
+///
+/// # Safety
+///
+/// `filename` must be a NUL-terminated string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn dlmopen(
+    lmid: Lmid_t,
+    filename: *const c_char,
+    flags: c_int,
+) -> *mut c_void {
+    if filename.is_null() {
+        set_dlerror(Some(c"dlmopen: invalid filename"));
+        return null_mut();
+    }
+    let mut fresh = false;
+    let ns = match lmid {
+        LM_ID_BASE => 0usize,
+        LM_ID_NEWLM => {
+            let ns = loop {
+                let cur = NEXT_LMID.load(Ordering::Acquire);
+                if cur >= MAX_LMIDS {
+                    set_dlerror(Some(c"dlmopen: no more namespaces available"));
+                    return null_mut();
+                }
+                if NEXT_LMID
+                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break cur;
+                }
+            };
+            fresh = true;
+            ns
+        }
+        n => match usize::try_from(n) {
+            Ok(ns) if ns < NEXT_LMID.load(Ordering::Acquire) => ns,
+            _ => {
+                set_dlerror(Some(c"dlmopen: invalid namespace"));
+                return null_mut();
+            }
+        },
+    };
+    // SAFETY: `filename` is non-null and NUL-terminated per caller contract.
+    let handle = unsafe { dlopen_in(filename, flags, ns) };
+    if handle.is_null() && fresh {
+        // Give the unused namespace id back if nobody allocated one after us.
+        let _ = NEXT_LMID.compare_exchange(ns + 1, ns, Ordering::AcqRel, Ordering::Acquire);
+    }
+    handle
 }
 
 /// Returns and clears the last dynamic linker error string (`dlerror(3)`).

@@ -90,10 +90,14 @@ void *rawmemchr(const void *s, int c);
 void *memset_explicit(void *s, int c, size_t n);
 /* glibc-internal equality-only memcmp, exported for the testsuite. */
 int __memcmpeq(const void *a, const void *b, size_t n);
-size_t __strlcpy_chk(char *dest, const char *src, size_t size, size_t destlen);
-size_t __strlcat_chk(char *dest, const char *src, size_t size, size_t destlen);
 const char *sigabbrev_np(int sig);
 const char *sigdescr_np(int sig);
+#endif
+
+/* Fortify entry points for `strlcpy`/`strlcat` (POSIX.1-2024 and GNU). */
+#if defined(_GNU_SOURCE) || (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 202405L)
+size_t __strlcpy_chk(char *dest, const char *src, size_t size, size_t destlen);
+size_t __strlcat_chk(char *dest, const char *src, size_t size, size_t destlen);
 #endif
 
 /* BSD byte-string functions (glibc `__USE_MISC`). */

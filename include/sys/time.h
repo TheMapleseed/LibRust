@@ -29,6 +29,7 @@ int setitimer(int which, const struct itimerval *restrict new_value,
               struct itimerval *restrict old_value);
 
 int gettimeofday(struct timeval *tv, void *tz);
+int settimeofday(const struct timeval *tv, const struct timezone *tz);
 int utimes(const char *filename, const struct timeval times[2]);
 int adjtime(const struct timeval *delta, struct timeval *olddelta);
 

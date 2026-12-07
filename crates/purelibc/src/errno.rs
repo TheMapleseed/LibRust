@@ -31,6 +31,7 @@ pub(crate) fn set_errno(value: c_int) {
 
 #[inline]
 pub(crate) fn release_thread_errno(tid: c_int) {
+    crate::string::release_thread_strerror(tid);
     purelibc_core::errno::release_errno_for(tid);
 }
 

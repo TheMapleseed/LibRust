@@ -19,8 +19,8 @@ pub use purelibc_core::signal::{
     SS_DISABLE, SS_ONSTACK, TRAP_BRKPT, TRAP_TRACE, mcontext_t, ucontext_t,
 };
 use purelibc_core::signal::{
-    mask_for_procmask, sigaddset_safe, sigdelset_safe, sigemptyset_safe, sigfillset_safe,
-    format_signal_text, sigismember_safe, valid_user_signal,
+    format_signal_text, mask_for_procmask, sigaddset_safe, sigdelset_safe, sigemptyset_safe,
+    sigfillset_safe, sigismember_safe, valid_user_signal,
 };
 pub use purelibc_core::types::{SigevThread, SigevUn, sigevent, sigval};
 

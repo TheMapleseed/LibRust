@@ -1,6 +1,6 @@
 //! Scheduling controls and CPU affinity (`<sched.h>`).
 
-use core::ffi::c_int;
+use core::ffi::{c_int, c_void};
 use core::ptr::null_mut;
 
 use pure_syscall::{nr, syscall0, syscall1, syscall2, syscall3};
@@ -10,6 +10,84 @@ pub use purelibc_core::pthread::{
 
 use crate::errno::EFAULT;
 use crate::types::{pid_t, size_t, timespec};
+
+/// Counts the CPUs set in the `setsize`-byte mask `setp` (`CPU_COUNT`).
+///
+/// # Safety
+///
+/// `setp` must be readable for `setsize` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __sched_cpucount(setsize: size_t, setp: *const cpu_set_t) -> c_int {
+    if setp.is_null() {
+        return 0;
+    }
+    // SAFETY: `setp` is readable for `setsize` bytes per the caller contract.
+    let bytes = unsafe { core::slice::from_raw_parts(setp.cast::<u8>(), setsize) };
+    bytes.iter().map(|b| b.count_ones() as c_int).sum()
+}
+
+/// Allocates a CPU set able to hold `count` CPUs (`CPU_ALLOC`); null on failure.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn __sched_cpualloc(count: size_t) -> *mut cpu_set_t {
+    const MASK_BITS: size_t = 8 * core::mem::size_of::<core::ffi::c_ulong>();
+    let Some(words) = count.checked_add(MASK_BITS - 1).map(|n| n / MASK_BITS) else {
+        crate::errno::set_errno(crate::errno::ENOMEM);
+        return null_mut();
+    };
+    let bytes = words.saturating_mul(core::mem::size_of::<core::ffi::c_ulong>());
+    // SAFETY: plain allocation through the linker-resolved (interposable) allocator.
+    unsafe { crate::interpose::malloc(bytes) }.cast()
+}
+
+/// Releases a set obtained from [`__sched_cpualloc`] (`CPU_FREE`).
+///
+/// # Safety
+///
+/// `set` must be null or come from `__sched_cpualloc` and not be used afterwards.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __sched_cpufree(set: *mut cpu_set_t) {
+    // SAFETY: per the caller contract.
+    unsafe { crate::interpose::free(set.cast()) };
+}
+
+/// Creates a child that runs `func(arg)` on `child_stack` (`clone(2)` wrapper, GNU).
+///
+/// `child_stack` is the high end of the child's stack. The trailing `parent_tid`, `tls`
+/// and `child_tid` arguments of the C prototype are read only when the matching `flags`
+/// (`CLONE_PARENT_SETTID`, `CLONE_SETTLS`, `CLONE_CHILD_*`) ask for them. Returns the
+/// child's thread id, or `-1` with `errno` set (`EINVAL` for a null function or stack).
+///
+/// # Safety
+///
+/// `child_stack` must stay valid and writable for the child, and the pointer arguments
+/// must satisfy `clone(2)` for the given `flags`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn clone(
+    func: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    child_stack: *mut c_void,
+    flags: c_int,
+    arg: *mut c_void,
+    parent_tid: *mut pid_t,
+    tls: *mut c_void,
+    child_tid: *mut pid_t,
+) -> c_int {
+    let Some(func) = func else {
+        crate::errno::set_errno(crate::errno::EINVAL);
+        return -1;
+    };
+    // SAFETY: forwarded under this function's contract; the child never returns here.
+    crate::ret_c_int(unsafe {
+        purelibc_arch::thread::purelibc_clone_fn(
+            func,
+            child_stack,
+            flags,
+            arg,
+            parent_tid,
+            tls,
+            child_tid,
+        )
+    })
+}
 
 /// Yields the processor voluntarily to another runnable thread (`sched_yield(2)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]

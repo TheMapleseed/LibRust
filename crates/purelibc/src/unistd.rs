@@ -1811,7 +1811,8 @@ fn min_sigstack_size() -> c_long {
 /// times the minimum, and never less than `SIGSTKSZ`.
 fn sigstack_size() -> c_long {
     let min = min_sigstack_size().max(purelibc_core::signal::MINSIGSTKSZ as c_long);
-    min.saturating_mul(4).max(purelibc_core::signal::SIGSTKSZ as c_long)
+    min.saturating_mul(4)
+        .max(purelibc_core::signal::SIGSTKSZ as c_long)
 }
 
 /// Queries system configuration parameters (`sysconf(3)`).
@@ -1962,7 +1963,8 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
                 1
             }
         }
-        _SC_ATEXIT_MAX => 256,
+        // Registrations are unbounded (heap-backed), as in glibc: report `INT_MAX`.
+        _SC_ATEXIT_MAX => 2_147_483_647,
         _SC_SYMLOOP_MAX => 40,
         _SC_HOST_NAME_MAX => 64,
         _ => {

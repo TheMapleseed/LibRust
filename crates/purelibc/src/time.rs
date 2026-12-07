@@ -33,13 +33,11 @@ fn timebase_clock(base: c_int) -> Option<c_int> {
         _ => None,
     }
 }
-use purelibc_core::time::{
-    get_locale_time_data, gmtime_from_epoch, strftime_slice_with_zone, strptime_slice_locale,
-    tm_to_epoch_i64,
-};
+use purelibc_core::time::{gmtime_from_epoch, tm_to_epoch_i64};
+use purelibc_core::timefmt::{Str, StrptimeEnv, strftime_narrow};
 use purelibc_core::zoneinfo::tzif_local_time;
 
-use crate::errno::{EFAULT, EINVAL, EOVERFLOW, get_errno, set_errno};
+use crate::errno::{EFAULT, EINVAL, EOVERFLOW, ESRCH, get_errno, set_errno};
 use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_RDONLY, openat_raw};
 use crate::ffi::{SyncCell, cstr, slice_mut, write_out};
 use crate::locale::locale_t;
@@ -49,8 +47,8 @@ use crate::signal::{SIG_BLOCK, SIGALRM, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, 
 use crate::sync::SpinLock;
 use crate::sys::stat::{S_IFMT, S_IFREG, fstat, stat};
 use crate::types::{
-    clock_t, clockid_t, itimerspec, itimerval, pid_t, siginfo_t, sigval, size_t, time_t, timer_t,
-    timespec, timeval, tm,
+    clock_t, clockid_t, itimerspec, itimerval, pid_t, siginfo_t, sigval, size_t, time_t, timeb,
+    timer_t, timespec, timeval, tm,
 };
 use crate::unistd::{close, getpid, gettid, read};
 
@@ -1046,6 +1044,9 @@ pub unsafe extern "C" fn clock_getcpuclockid(pid: pid_t, clock_id: *mut clockid_
             unsafe { *clock_id = id };
             0
         }
+        // The kernel reports EINVAL for the clock of a process that does not exist;
+        // POSIX (and glibc) report ESRCH for that case.
+        Err(e) if e.0 == EINVAL => ESRCH,
         Err(e) => e.0,
     }
 }
@@ -1235,6 +1236,56 @@ pub unsafe extern "C" fn gettimeofday(tv: *mut timeval, tz: *mut c_void) -> c_in
     // SAFETY: kernel checks `tv` and `tz` and accepts null for either.
     let raw = unsafe { syscall2(nr::GETTIMEOFDAY, tv as usize, tz as usize) };
     crate::ret_c_int(raw)
+}
+
+/// Sets the system wall clock and timezone (`settimeofday(2)`).
+///
+/// Requires `CAP_SYS_TIME`; the kernel rejects other callers with `EPERM`.
+///
+/// # Safety
+///
+/// `tv` and `tz` must each be null or point to a valid `timeval` / `timezone`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn settimeofday(tv: *const timeval, tz: *const c_void) -> c_int {
+    // SAFETY: the kernel validates both pointers and accepts null for either.
+    let raw = unsafe { syscall2(nr::SETTIMEOFDAY, tv as usize, tz as usize) };
+    crate::ret_c_int(raw)
+}
+
+/// Obsolete wall-clock query with millisecond resolution (`ftime(3)`).
+///
+/// `timezone` is reported in minutes west of Greenwich, and `dstflag` is taken from the
+/// current `daylight` setting, as glibc does.
+///
+/// # Safety
+///
+/// `tp` must be a valid, writable `timeb`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ftime(tp: *mut timeb) -> c_int {
+    if tp.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+    let mut tv = timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    // SAFETY: `tv` is a valid buffer; a null timezone pointer is accepted.
+    if unsafe { gettimeofday(&mut tv, null_mut()) } < 0 {
+        return -1;
+    }
+    tzset();
+    // SAFETY: `timezone` and `daylight` are written only by `tzset`, which has just run.
+    let (zone_secs, dst) = unsafe { (timezone, daylight) };
+    let zone_mins = zone_secs / 60;
+    // SAFETY: `tp` is non-null and writable per the caller contract.
+    unsafe {
+        (*tp).time = tv.tv_sec;
+        (*tp).millitm = (tv.tv_usec / 1000) as u16;
+        (*tp).timezone = zone_mins as i16;
+        (*tp).dstflag = dst as i16;
+    }
+    0
 }
 
 /// Sets file access and modification times with microsecond precision (`utimes(2)`).
@@ -1964,14 +2015,24 @@ pub unsafe extern "C" fn strftime(
     let t = unsafe { *tm_ptr };
     // Resolve `%Z` here: core cannot dereference `tm_zone` under `forbid(unsafe_code)`.
     let mut zone_tmp = [0u8; 64];
-    let zone = resolve_strftime_zone(&t, &mut zone_tmp);
-    let lang = crate::locale::get_locale_spec().lang;
-    strftime_slice_with_zone(dst, fmt, &t, zone, lang)
+    let zone = if format_uses_zone(fmt) {
+        resolve_strftime_zone(&t, &mut zone_tmp)
+    } else {
+        None
+    };
+    let obj = crate::locale::active();
+    strftime_narrow(dst, fmt, &t, zone, &obj.time_locale(), &obj.case_map(false))
+}
+
+/// Returns `true` when `fmt` contains a `%Z` conversion (after any flags, width and
+/// `E`/`O` modifiers). `%%` is skipped so a literal `Z` after it does not count.
+pub(crate) fn format_uses_zone(fmt: &[u8]) -> bool {
+    purelibc_core::timefmt::format_uses_zone(Str::Narrow(fmt))
 }
 
 /// Resolves the `%Z` abbreviation for `strftime`, matching glibc's `tm_zone` /
 /// `tzname` / `"?"` fallback rules.
-fn resolve_strftime_zone<'a>(t: &tm, tmp: &'a mut [u8; 64]) -> Option<&'a [u8]> {
+pub(crate) fn resolve_strftime_zone<'a>(t: &tm, tmp: &'a mut [u8; 64]) -> Option<&'a [u8]> {
     if !t.tm_zone.is_null() {
         // SAFETY: `tm_zone` is a NUL-terminated abbreviation when non-null.
         if let Some(z) = unsafe { cstr(t.tm_zone) } {
@@ -2028,11 +2089,15 @@ pub unsafe extern "C" fn strftime_l(
     };
     let t = unsafe { *tm_ptr };
     let mut zone_tmp = [0u8; 64];
-    let zone = resolve_strftime_zone(&t, &mut zone_tmp);
-    // Extract locale-specific language so that %EY produces the correct era year.
-    // SAFETY: `locale` is null, LC_GLOBAL_LOCALE, or a valid locale_t.
-    let lang = unsafe { crate::locale::locale_spec(locale) }.lang;
-    strftime_slice_with_zone(dst, fmt, &t, zone, lang)
+    // Like `strftime`: `tm_zone` is read only when the format contains `%Z`.
+    let zone = if format_uses_zone(fmt) {
+        resolve_strftime_zone(&t, &mut zone_tmp)
+    } else {
+        None
+    };
+    // SAFETY: `locale` is null, `LC_GLOBAL_LOCALE`, or a valid `locale_t`.
+    let obj = unsafe { crate::locale::object_of(locale) };
+    strftime_narrow(dst, fmt, &t, zone, &obj.time_locale(), &obj.case_map(false))
 }
 
 /// Parses a time string into `tm_ptr` according to `format`.
@@ -2055,13 +2120,65 @@ pub unsafe extern "C" fn strptime(
     };
     // SAFETY: `tm_ptr` is non-null and writable.
     let t = unsafe { &mut *tm_ptr };
-    // Use locale-aware strptime if the active locale has non-C language names.
-    let locale_data = get_locale_time_data(crate::locale::get_locale_spec().lang);
-    let Some(consumed) = strptime_slice_locale(input, fmt, t, locale_data) else {
+    let Some(consumed) = strptime_in(crate::locale::active(), input, fmt, t) else {
         return null_mut();
     };
     // SAFETY: `consumed <= input.len()`, so offset stays inside the C string `s`.
     unsafe { s.add(consumed) }.cast_mut()
+}
+
+/// Parses a time string with the `LC_TIME` data of `locale` (`strptime_l(3)`).
+///
+/// # Safety
+///
+/// `s` and `format` must be NUL-terminated C strings; `tm_ptr` must be writable;
+/// `locale` must be null, `LC_GLOBAL_LOCALE`, or a valid `locale_t`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn strptime_l(
+    s: *const c_char,
+    format: *const c_char,
+    tm_ptr: *mut tm,
+    locale: locale_t,
+) -> *mut c_char {
+    if tm_ptr.is_null() {
+        return null_mut();
+    }
+    // SAFETY: `s` and `format` are NUL-terminated per caller's contract.
+    let (Some(input), Some(fmt)) = (unsafe { cstr(s) }, unsafe { cstr(format) }) else {
+        return null_mut();
+    };
+    // SAFETY: `tm_ptr` is non-null and writable.
+    let t = unsafe { &mut *tm_ptr };
+    // SAFETY: `locale` is valid per the caller's contract.
+    let obj = unsafe { crate::locale::object_of(locale) };
+    let Some(consumed) = strptime_in(obj, input, fmt, t) else {
+        return null_mut();
+    };
+    // SAFETY: `consumed <= input.len()`, so offset stays inside the C string `s`.
+    unsafe { s.add(consumed) }.cast_mut()
+}
+
+/// Runs the `strptime` port against the `LC_TIME` and `LC_CTYPE` data of `obj`.
+fn strptime_in(
+    obj: &crate::locale::LocaleObject,
+    input: &[u8],
+    fmt: &[u8],
+    t: &mut tm,
+) -> Option<usize> {
+    let localtime = |secs: i64| -> Option<tm> {
+        let mut out = tm::default();
+        // SAFETY: both pointers refer to live locals.
+        let r = unsafe { localtime_r(&secs, &mut out) };
+        (!r.is_null()).then_some(out)
+    };
+    let time_locale = obj.time_locale();
+    let case = obj.case_map(false);
+    let env = StrptimeEnv {
+        loc: &time_locale,
+        case: &case,
+        localtime: &localtime,
+    };
+    purelibc_core::timefmt::strptime(input, fmt, t, &env)
 }
 
 /// Parses date/time `string` using templates from the file named by `DATEMSK` (`getdate(3)`).
@@ -2197,8 +2314,7 @@ pub unsafe extern "C" fn getdate(string: *const c_char) -> *mut tm {
             tm_gmtoff: 0,
             tm_zone: core::ptr::null(),
         };
-        let locale_data_gd = get_locale_time_data(crate::locale::get_locale_spec().lang);
-        if let Some(consumed) = strptime_slice_locale(input, line, &mut cand, locale_data_gd)
+        if let Some(consumed) = strptime_in(crate::locale::active(), input, line, &mut cand)
             && consumed == input.len()
         {
             let has_date = cand.tm_year != -1

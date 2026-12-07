@@ -17,7 +17,7 @@ use crate::errno::{
 };
 use crate::fcntl::{O_CREAT, O_EXCL, O_RDWR, openat_raw};
 use crate::ffi::{SyncCell, cstr, cstr_mut};
-use crate::malloc::{free, malloc};
+use crate::malloc::{free, malloc, realloc};
 use crate::signal::{SIG_BLOCK, SIG_SETMASK, SIGABRT, SIGKILL, raise, sigfillset, sigprocmask};
 use crate::string::{memcpy, strchr};
 use crate::sync::SpinLock;
@@ -26,9 +26,9 @@ use crate::sys::stat::mkdir;
 use crate::types::{div_t, imaxdiv_t, intmax_t, ldiv_t, lldiv_t, sigset_t, size_t};
 use crate::unistd::{_exit, environ};
 
-const ATEXIT_CAPACITY: usize = 64;
 const MAX_OWNED_ENV: usize = 512;
-const QUICK_EXIT_CAPACITY: usize = 32;
+/// Initial capacity of the exit-handler stacks; they grow on demand like glibc's lists.
+const EXIT_STACK_INITIAL_CAPACITY: usize = 32;
 
 /// Returns `true` when `name` (the key portion of an env entry, without `=`)
 /// is `TZ` or `TZDIR`.  Mutations of these variables must invalidate the
@@ -58,6 +58,8 @@ const QE_KIND_CXA: u8 = 1; // fn(*mut c_void)
 struct ExitHandler {
     func: usize,
     arg: *mut c_void,
+    /// `__dso_handle` of the registering object (`0` = the program / unknown).
+    dso: usize,
     /// One of `HANDLER_KIND_*` above.
     kind: u8,
 }
@@ -76,45 +78,101 @@ struct QuickExitHandler {
 // SAFETY: same reasoning as ExitHandler.
 unsafe impl Send for QuickExitHandler {}
 
-struct QuickExitTable {
-    entries: [QuickExitHandler; QUICK_EXIT_CAPACITY],
+/// Growable LIFO of exit handlers, backed by `malloc`/`realloc`.
+///
+/// glibc keeps an unbounded list of registrations, so there is no fixed limit here
+/// either; only allocation failure makes a registration fail.
+struct HandlerStack<T: Copy> {
+    entries: *mut T,
+    cap: usize,
     len: usize,
 }
 
-impl QuickExitTable {
+// SAFETY: the stack is only accessed while holding the `SpinLock` that owns it.
+unsafe impl<T: Copy + Send> Send for HandlerStack<T> {}
+
+impl<T: Copy> HandlerStack<T> {
     const fn new() -> Self {
         Self {
-            entries: [QuickExitHandler {
-                func: 0,
-                arg: null_mut(),
-                kind: QE_KIND_PLAIN,
-            }; QUICK_EXIT_CAPACITY],
+            entries: null_mut(),
+            cap: 0,
             len: 0,
         }
     }
-}
 
-static QUICK_EXIT_TABLE: SpinLock<QuickExitTable> = SpinLock::new(QuickExitTable::new());
-
-struct AtexitTable {
-    entries: [ExitHandler; ATEXIT_CAPACITY],
-    len: usize,
-}
-
-impl AtexitTable {
-    const fn new() -> Self {
-        Self {
-            entries: [ExitHandler {
-                func: 0,
-                arg: null_mut(),
-                kind: HANDLER_KIND_PLAIN,
-            }; ATEXIT_CAPACITY],
-            len: 0,
+    /// Pushes `item`; returns `false` when the storage cannot grow.
+    fn push(&mut self, item: T) -> bool {
+        if self.len == self.cap {
+            let new_cap = match self.cap {
+                0 => EXIT_STACK_INITIAL_CAPACITY,
+                c => match c.checked_mul(2) {
+                    Some(v) => v,
+                    None => return false,
+                },
+            };
+            let Some(bytes) = new_cap.checked_mul(core::mem::size_of::<T>()) else {
+                return false;
+            };
+            // SAFETY: `entries` is null or a block previously returned by `malloc`/`realloc`.
+            let grown = unsafe { realloc(self.entries.cast(), bytes) }.cast::<T>();
+            if grown.is_null() {
+                return false;
+            }
+            self.entries = grown;
+            self.cap = new_cap;
         }
+        // SAFETY: `len < cap` after the growth step, so slot `len` lies inside the block.
+        unsafe { self.entries.add(self.len).write(item) };
+        self.len += 1;
+        true
+    }
+
+    /// Removes and returns the most recently pushed item satisfying `pred`.
+    fn take_last_where(&mut self, pred: impl Fn(&T) -> bool) -> Option<T> {
+        let mut idx = self.len;
+        while idx > 0 {
+            idx -= 1;
+            // SAFETY: `idx < len`, so the slot was initialized by `push`.
+            let item = unsafe { self.entries.add(idx).read() };
+            if pred(&item) {
+                // SAFETY: shifts the initialized tail `idx+1..len` down one slot.
+                unsafe {
+                    core::ptr::copy(
+                        self.entries.add(idx + 1),
+                        self.entries.add(idx),
+                        self.len - idx - 1,
+                    );
+                }
+                self.len -= 1;
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    /// Removes and returns the most recently pushed item.
+    fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        // SAFETY: slot `len` (now in range) was initialized by `push`.
+        Some(unsafe { self.entries.add(self.len).read() })
     }
 }
 
-static ATEXIT: SpinLock<AtexitTable> = SpinLock::new(AtexitTable::new());
+static QUICK_EXIT_TABLE: SpinLock<HandlerStack<QuickExitHandler>> =
+    SpinLock::new(HandlerStack::new());
+
+static ATEXIT: SpinLock<HandlerStack<ExitHandler>> = SpinLock::new(HandlerStack::new());
+
+/// Reports a NULL handler registration the way glibc's assertion does, then aborts.
+fn abort_null_handler() -> ! {
+    const MSG: &[u8] = b"assertion failed: func != NULL\n";
+    // SAFETY: `MSG` is a valid readable buffer for the given length; fd 2 is stderr.
+    let _ = unsafe { crate::unistd::write(2, MSG.as_ptr().cast(), MSG.len()) };
+    abort();
+}
 
 struct EnvManager {
     owned_array: *mut *mut c_char,
@@ -279,20 +337,16 @@ pub(crate) unsafe fn unlock_for_fork() {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn atexit(function: Option<extern "C" fn()>) -> c_int {
     let Some(f) = function else {
-        return -1;
+        abort_null_handler();
     };
     let mut table = ATEXIT.lock();
-    if table.len >= ATEXIT_CAPACITY {
-        return -1;
-    }
-    let idx = table.len;
-    table.entries[idx] = ExitHandler {
+    let handler = ExitHandler {
         func: f as usize,
         arg: null_mut(),
+        dso: 0,
         kind: HANDLER_KIND_PLAIN,
     };
-    table.len += 1;
-    0
+    if table.push(handler) { 0 } else { -1 }
 }
 
 /// C++ / DSO destructor registration (`__cxa_atexit`).
@@ -304,30 +358,50 @@ pub extern "C" fn atexit(function: Option<extern "C" fn()>) -> c_int {
 pub unsafe extern "C" fn __cxa_atexit(
     func: Option<unsafe extern "C" fn(*mut c_void)>,
     arg: *mut c_void,
-    _dso_handle: *mut c_void,
+    dso_handle: *mut c_void,
 ) -> c_int {
     let Some(f) = func else {
-        return 0;
+        abort_null_handler();
     };
     let mut table = ATEXIT.lock();
-    if table.len >= ATEXIT_CAPACITY {
-        return -1;
-    }
-    let idx = table.len;
-    table.entries[idx] = ExitHandler {
+    let handler = ExitHandler {
         func: f as usize,
         arg,
+        dso: dso_handle.expose_provenance(),
         kind: HANDLER_KIND_CXA,
     };
-    table.len += 1;
-    0
+    if table.push(handler) { 0 } else { -1 }
+}
+
+/// Runs and removes, newest first, every `__cxa_atexit` handler registered with
+/// a `dso_handle` inside `[base, base + len)` (the mapping of an object being
+/// unloaded). Each handler is taken out of the table before it runs, so a
+/// concurrent `exit` never runs it a second time.
+///
+/// # Safety
+///
+/// The registered callbacks must still be mapped and valid to call.
+pub(crate) unsafe fn cxa_finalize_range(base: usize, len: usize) {
+    let end = base.saturating_add(len);
+    loop {
+        let entry = ATEXIT
+            .lock()
+            .take_last_where(|h| h.dso != 0 && h.dso >= base && h.dso < end);
+        let Some(handler) = entry else {
+            break;
+        };
+        // SAFETY: only `HANDLER_KIND_CXA` entries carry a non-zero `dso`.
+        let f: unsafe extern "C" fn(*mut c_void) = unsafe { core::mem::transmute(handler.func) };
+        // SAFETY: callback contract guaranteed by the registrant.
+        unsafe { f(handler.arg) };
+    }
 }
 
 /// Runs destructors registered for `dso` (`__cxa_finalize`).
 ///
-/// Static purelibc ignores `dso` filtering: process-exit handlers still run via
-/// [`exit`]. A null `dso` drains the `__cxa_atexit` table immediately (glibc
-/// semantics for `exit` / shared-object unload).
+/// A non-null `dso` runs and removes only the `__cxa_atexit` handlers registered
+/// with that `dso_handle`, newest first. A null `dso` drains the whole table
+/// (glibc semantics for `exit`).
 ///
 /// # Safety
 ///
@@ -335,19 +409,24 @@ pub unsafe extern "C" fn __cxa_atexit(
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn __cxa_finalize(dso: *mut c_void) {
     if !dso.is_null() {
-        // Static image: per-DSO filtering is a no-op until a dynamic loader exists.
+        let key = dso.expose_provenance();
+        loop {
+            let entry = ATEXIT
+                .lock()
+                .take_last_where(|h| h.kind == HANDLER_KIND_CXA && h.dso == key);
+            let Some(handler) = entry else {
+                break;
+            };
+            // SAFETY: registered via `__cxa_atexit` with matching `arg`.
+            let f: unsafe extern "C" fn(*mut c_void) =
+                unsafe { core::mem::transmute(handler.func) };
+            // SAFETY: callback contract guaranteed by the registrant.
+            unsafe { f(handler.arg) };
+        }
         return;
     }
     loop {
-        let entry = {
-            let mut table = ATEXIT.lock();
-            if table.len == 0 {
-                None
-            } else {
-                table.len -= 1;
-                Some(table.entries[table.len])
-            }
-        };
+        let entry = ATEXIT.lock().pop();
         let Some(handler) = entry else {
             break;
         };
@@ -379,16 +458,11 @@ pub unsafe extern "C" fn __cxa_finalize(dso: *mut c_void) {
 /// process state after teardown begins.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn exit(status: c_int) -> ! {
+    // Thread-local destructors of the exiting thread run before `atexit` handlers.
+    crate::pthread::run_current_thread_tls_dtors();
+    // Handlers registered by a running handler are popped on the next pass (LIFO).
     loop {
-        let entry = {
-            let mut table = ATEXIT.lock();
-            if table.len == 0 {
-                None
-            } else {
-                table.len -= 1;
-                Some(table.entries[table.len])
-            }
-        };
+        let entry = ATEXIT.lock().pop();
         let Some(handler) = entry else {
             break;
         };
@@ -448,20 +522,15 @@ pub extern "C" fn abort() -> ! {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn at_quick_exit(function: Option<extern "C" fn()>) -> c_int {
     let Some(f) = function else {
-        return -1;
+        abort_null_handler();
     };
     let mut table = QUICK_EXIT_TABLE.lock();
-    if table.len >= QUICK_EXIT_CAPACITY {
-        return -1;
-    }
-    let idx = table.len;
-    table.entries[idx] = QuickExitHandler {
+    let handler = QuickExitHandler {
         func: f as usize,
         arg: null_mut(),
         kind: QE_KIND_PLAIN,
     };
-    table.len += 1;
-    0
+    if table.push(handler) { 0 } else { -1 }
 }
 
 /// C++ DSO variant of [`at_quick_exit`] (`__cxa_at_quick_exit`).
@@ -476,20 +545,15 @@ pub unsafe extern "C" fn __cxa_at_quick_exit(
     _dso_handle: *mut c_void,
 ) -> c_int {
     let Some(f) = func else {
-        return 0;
+        abort_null_handler();
     };
     let mut table = QUICK_EXIT_TABLE.lock();
-    if table.len >= QUICK_EXIT_CAPACITY {
-        return -1;
-    }
-    let idx = table.len;
-    table.entries[idx] = QuickExitHandler {
+    let handler = QuickExitHandler {
         func: f as usize,
         arg,
         kind: QE_KIND_CXA,
     };
-    table.len += 1;
-    0
+    if table.push(handler) { 0 } else { -1 }
 }
 
 /// Calls `at_quick_exit` handlers in LIFO order, then immediately terminates the process
@@ -501,15 +565,7 @@ pub unsafe extern "C" fn __cxa_at_quick_exit(
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn quick_exit(status: c_int) -> ! {
     loop {
-        let entry = {
-            let mut table = QUICK_EXIT_TABLE.lock();
-            if table.len == 0 {
-                None
-            } else {
-                table.len -= 1;
-                Some(table.entries[table.len])
-            }
-        };
+        let entry = QUICK_EXIT_TABLE.lock().pop();
         let Some(handler) = entry else {
             break;
         };
@@ -544,20 +600,16 @@ pub unsafe extern "C" fn on_exit(
     arg: *mut c_void,
 ) -> c_int {
     let Some(f) = func else {
-        return 0;
+        abort_null_handler();
     };
     let mut table = ATEXIT.lock();
-    if table.len >= ATEXIT_CAPACITY {
-        return -1;
-    }
-    let idx = table.len;
-    table.entries[idx] = ExitHandler {
+    let handler = ExitHandler {
         func: f as usize,
         arg,
+        dso: 0,
         kind: HANDLER_KIND_ON_EXIT,
     };
-    table.len += 1;
-    0
+    if table.push(handler) { 0 } else { -1 }
 }
 
 pub use crate::secure::secure_getenv;
@@ -1111,11 +1163,15 @@ unsafe fn strfrom_impl(s: *mut c_char, n: size_t, format: *const c_char, fp: c_d
     // --- Sink: writes directly into the caller's buffer, counts all bytes -----
     struct BufSink {
         dst: *mut u8,
-        cap: usize,  // writable capacity (n - 1 for NUL slot)
-        pos: usize,  // current write position
+        cap: usize,   // writable capacity (n - 1 for NUL slot)
+        pos: usize,   // current write position
         total: usize, // total bytes that would be written
     }
     impl PrintSink for BufSink {
+        fn numeric(&self) -> purelibc_core::strtod::NumFormat<'static> {
+            purelibc_arch::numfmt::current_numeric_format()
+        }
+
         fn write_bytes(&mut self, bytes: &[u8]) {
             let write = bytes.len().min(self.cap.saturating_sub(self.pos));
             if write > 0 && !self.dst.is_null() {
@@ -1135,17 +1191,29 @@ unsafe fn strfrom_impl(s: *mut c_char, n: size_t, format: *const c_char, fp: c_d
     // --- Args: yields `fp` for `%f`/`%g`/`%e`/`%a` (double, not long double) --
     struct FpArgs(f64);
     impl PrintArgs for FpArgs {
-        fn next_cint(&mut self) -> c_int { 0 }
-        fn next_i64(&mut self, _: LenMod) -> i64 { 0 }
-        fn next_u64(&mut self, _: LenMod) -> u64 { 0 }
-        fn next_ptr_addr(&mut self) -> usize { 0 }
-        fn next_f64(&mut self) -> f64 { self.0 }
+        fn next_cint(&mut self) -> c_int {
+            0
+        }
+        fn next_i64(&mut self, _: LenMod) -> i64 {
+            0
+        }
+        fn next_u64(&mut self, _: LenMod) -> u64 {
+            0
+        }
+        fn next_ptr_addr(&mut self) -> usize {
+            0
+        }
+        fn next_f64(&mut self) -> f64 {
+            self.0
+        }
         // `next_ldbl` is only called for `%Lf`; strfromd doesn't use that, but
         // we must implement it.  Convert via bit-pattern (f64 as IEEE binary64).
         fn next_ldbl(&mut self) -> LongDouble {
             LongDouble::zero(false) // placeholder; never reached for valid strfrom formats
         }
-        fn with_next_cstr(&mut self, _: Option<usize>, f: &mut dyn FnMut(&[u8])) { f(b""); }
+        fn with_next_cstr(&mut self, _: Option<usize>, f: &mut dyn FnMut(&[u8])) {
+            f(b"");
+        }
         fn write_count(&mut self, _: LenMod, _: usize) {}
     }
 
@@ -1159,8 +1227,17 @@ unsafe fn strfrom_impl(s: *mut c_char, n: size_t, format: *const c_char, fp: c_d
 
     // Build sink: cap = n-1 so we always have room for the NUL terminator.
     let write_cap = if n > 0 { n - 1 } else { 0 };
-    let dst_ptr: *mut u8 = if !s.is_null() && n > 0 { s.cast::<u8>() } else { core::ptr::null_mut() };
-    let mut sink = BufSink { dst: dst_ptr, cap: write_cap, pos: 0, total: 0 };
+    let dst_ptr: *mut u8 = if !s.is_null() && n > 0 {
+        s.cast::<u8>()
+    } else {
+        core::ptr::null_mut()
+    };
+    let mut sink = BufSink {
+        dst: dst_ptr,
+        cap: write_cap,
+        pos: 0,
+        total: 0,
+    };
     let mut args = FpArgs(fp);
 
     // ErrnoMsgVisitor: strfromX does not support `%m`; supply a no-op closure.
@@ -1185,13 +1262,8 @@ unsafe fn strfrom_impl(s: *mut c_char, n: size_t, format: *const c_char, fp: c_d
 pub extern "C" fn arc4random() -> u32 {
     let mut val = 0u32;
     // SAFETY: `val` is a local 4-byte stack variable.
-    let n = unsafe {
-        crate::sys::random::getrandom(
-            (&raw mut val) as *mut core::ffi::c_void,
-            4,
-            0,
-        )
-    };
+    let n =
+        unsafe { crate::sys::random::getrandom((&raw mut val) as *mut core::ffi::c_void, 4, 0) };
     if n != 4 { 0 } else { val }
 }
 
@@ -1209,11 +1281,7 @@ pub unsafe extern "C" fn arc4random_buf(buf: *mut core::ffi::c_void, nbytes: siz
     while filled < nbytes {
         // SAFETY: `buf.add(filled)` is within the `nbytes`-byte region per caller contract.
         let n = unsafe {
-            crate::sys::random::getrandom(
-                (buf as *mut u8).add(filled).cast(),
-                nbytes - filled,
-                0,
-            )
+            crate::sys::random::getrandom((buf as *mut u8).add(filled).cast(), nbytes - filled, 0)
         };
         if n <= 0 {
             break;
@@ -1869,7 +1937,8 @@ pub unsafe extern "C" fn a64l(str64: *const c_char) -> c_long {
         val |= digit << shift;
         shift += 6;
     }
-    c_long::from(val as i32)
+    // glibc returns the 32-bit accumulator zero-extended, not sign-extended.
+    c_long::from(val)
 }
 
 /// Converts signed `long` to base-64 string in a static buffer (`l64a(3)`).

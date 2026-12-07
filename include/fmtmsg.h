@@ -51,6 +51,9 @@ extern "C" {
 int fmtmsg(long classification, const char *label, int severity,
            const char *text, const char *action, const char *tag);
 
+/* Adds, changes or removes a severity level used by fmtmsg (glibc extension). */
+int addseverity(int severity, const char *string);
+
 #ifdef __cplusplus
 }
 #endif

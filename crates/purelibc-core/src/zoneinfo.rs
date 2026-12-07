@@ -265,8 +265,8 @@ fn year_of_unix(at: i64) -> i32 {
     // outside the interval [jan1, next).
     for _ in 0..8 {
         let jan1 = secs_at_rule(y, PosixRule::JulianLeap(0), 0, 0).unwrap_or(i64::MIN);
-        let next = secs_at_rule(y.saturating_add(1), PosixRule::JulianLeap(0), 0, 0)
-            .unwrap_or(i64::MAX);
+        let next =
+            secs_at_rule(y.saturating_add(1), PosixRule::JulianLeap(0), 0, 0).unwrap_or(i64::MAX);
         if at < jan1 {
             if y == i32::MIN {
                 break;

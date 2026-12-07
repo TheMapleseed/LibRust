@@ -239,7 +239,9 @@ fn collect_from_ioctl(list: &mut IfNameList) -> Result<(), c_int> {
         while len < IF_NAMESIZE - 1 && name_buf[len] != 0 {
             // Cast is needed on x86_64 where c_char = i8; on AArch64 c_char = u8 (identity cast).
             #[allow(clippy::unnecessary_cast)]
-            { bytes[len] = name_buf[len] as u8; }
+            {
+                bytes[len] = name_buf[len] as u8;
+            }
             len += 1;
         }
         if list

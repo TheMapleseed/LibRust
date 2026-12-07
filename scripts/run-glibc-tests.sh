@@ -83,10 +83,12 @@ for src in "$GLIBC_DIR"/support/*.c; do
     # here: GCC then drops the -I entry and the shim wins.
     # `-include limits.h`: upstream support/support_record_failure.c uses UINT_MAX
     # without including <limits.h>, which glibc's own build environment provides.
-    if "$CC" -c "$src" \
+    # `-fPIC`: modules (shared objects) link members of this archive, as glibc's
+    # `LDLIBS-<module>.so = $(libsupport)` does.
+    if "$CC" -c "$src" -fPIC \
         -I"$UPSTREAM_INC" -I"$GLIBC_DIR/support" -I"$SHIM" -I"$SHIM/support" -I"$ROOT/include" \
-        -idirafter "$GLIBC_DIR/include" \
-        -include limits.h \
+        -idirafter "$GLIBC_DIR/include" -idirafter "$GLIBC_DIR" \
+        -include limits.h -include unistd.h -include "$SHIM/purelibc-internal.h" \
         -Werror=implicit-function-declaration \
         -DSRCDIR_PATH="\"$GLIBC_DIR\"" \
         -DOBJDIR_PATH="\"$OUT/run\"" \
@@ -111,6 +113,35 @@ rm -f "$SUPPORT_LIB"
 # shellcheck disable=SC2086
 ar rcs "$SUPPORT_LIB" $SUPPORT_OBJS
 SHIM_OBJS="$SHIM_OBJS $SUPPORT_LIB"
+
+# Equivalent of glibc's `gen-as-const-headers`: evaluate the constant expressions of a
+# `*.sym` file with the target compiler and emit them as `#define NAME VALUE` lines.
+# Tests include the result by name (for example `<jmp_buf-macros.h>`), found via
+# `-I$OUT/src`.
+gen_as_const() {
+    sym="$1"
+    hdr="$2"
+    gen_c="$OUT/tmp/gen-as-const-$(basename "$sym" .sym).c"
+    {
+        grep -E '^#' "$sym"
+        echo '#include <stdio.h>'
+        echo 'int main(void) {'
+        grep -Ev '^(#|--|[[:space:]]*$)' "$sym" | awk '{
+            name = $1; $1 = "";
+            printf("printf(\"#define %s %%lu\\n\", (unsigned long) (%s));\n", name, $0)
+        }'
+        echo 'return 0; }'
+    } >"$gen_c"
+    if ! "$CC" "$gen_c" -D_GNU_SOURCE -o "$gen_c.bin" >"$gen_c.log" 2>&1 ||
+        ! "$gen_c.bin" >"$hdr"; then
+        echo "error: could not generate $(basename "$hdr") from $sym (see $gen_c.log)" >&2
+        rm -f "$hdr"
+        return 1
+    fi
+}
+if [ -f "$GLIBC_DIR/setjmp/jmp_buf-macros.sym" ]; then
+    gen_as_const "$GLIBC_DIR/setjmp/jmp_buf-macros.sym" "$OUT/src/jmp_buf-macros.h" || exit 1
+fi
 
 # glibc's `tests-container` programs run in a private mount namespace where /bin/sh,
 # /bin/echo and /bin/true are the support helpers below (support/*-container.c).
@@ -179,6 +210,58 @@ prepare_source() {
     esac
 }
 
+# Shared-object test helpers: the names upstream lists in a suite Makefile's
+# `modules-names` are built as `<name>.so` (never run as programs) and loaded by the
+# test binaries at run time through the in-process dynamic loader.
+suite_modules() {
+    awk '
+        /^modules-names[[:space:]]*(:|\+)?=/ { grab = 1; sub(/^modules-names[[:space:]]*(:|\+)?=/, "") }
+        grab {
+            line = $0
+            cont = (line ~ /\\[[:space:]]*$/)
+            sub(/#.*/, "", line)
+            gsub(/\\/, " ", line)
+            n = split(line, w, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) if (w[i] != "") print w[i]
+            if (!cont) grab = 0
+        }' "$1/Makefile"
+}
+
+# Builds `$suite/$name.c` into `$OUT/run/$suite/$name.so`, with a link beside the test
+# binaries so `$ORIGIN/$name.so` resolves too. A module that does not build is
+# reported as BUILD-FAIL like any other source.
+build_module() {
+    src="$1"
+    rel="${src#$GLIBC_DIR/}"
+    suite="${rel%%/*}"
+    base="$(basename "$rel" .c)"
+    name="$(echo "$rel" | tr '/' '-')"
+    name="${name%.c}"
+    log="$OUT/logs/$name.log"
+    so="$OUT/run/$suite/$base.so"
+    mkdir -p "$OUT/run/$suite"
+    # glibc's Makefile links a module against libsupport when it says so
+    # (`LDLIBS-<module>.so = $(libsupport) ...`); honour exactly that.
+    module_libs=""
+    if grep -Eq "^LDLIBS-$base\.so[[:space:]]*=.*\\\$\(libsupport\)" "$GLIBC_DIR/$suite/Makefile" 2>/dev/null; then
+        module_libs="$SUPPORT_LIB"
+    fi
+    # shellcheck disable=SC2086
+    if ! "$CC" "$src" -shared -fPIC \
+        -include "$SHIM/purelibc-internal.h" \
+        -I"$SHIM" -I"$SHIM/support" -I"$UPSTREAM_INC" \
+        -iquote "$GLIBC_DIR/$suite" \
+        -idirafter "$GLIBC_DIR/$suite" -idirafter "$GLIBC_DIR" \
+        -idirafter "$GLIBC_DIR/include" -idirafter "$GLIBC_DIR/sysdeps/generic" \
+        -D_GNU_SOURCE -DOBJPFX="\"$OUT/tmp\"" -O2 -o "$so" $module_libs >"$log" 2>&1; then
+        echo "BUILD-FAIL $rel" | tee -a "$log"
+        echo "BUILD-FAIL $rel" >>"$OUT/REPORT"
+        return 0
+    fi
+    ln -sf "$so" "$OUT/bin/$base.so"
+    echo "MODULE $rel" >>"$OUT/REPORT"
+}
+
 run_one() {
     src="$1"
     rel="${src#$GLIBC_DIR/}"
@@ -230,6 +313,7 @@ run_one() {
     # -isystem include/ (GCC ignores -I for dirs already given with -isystem).
     # Suite-local and glibc-tree includes use -idirafter so public headers stay ours.
     if ! "$CC" "$compile_src" $EXTRA_SRC $SHIM_OBJS $STD_FLAG $EXTRA_INCLUDE \
+        -include "$SHIM/purelibc-internal.h" \
         -I"$SHIM" -I"$SHIM/support" -I"$UPSTREAM_INC" \
         -I"$OUT/src" -I"$OUT/src/string" \
         -iquote "$GLIBC_DIR/$suite" \
@@ -252,7 +336,19 @@ run_one() {
     # Per-test time-setting opt-in: only the clock_settime variants (see top of file).
     TIME_SET_ENV=""
     case "$rel" in
-        time/tst-clock_settime*.c) TIME_SET_ENV="GLIBC_TEST_ALLOW_TIME_SETTING=1" ;;
+            time/tst-clock_settime*.c | time/tst-settimeofday*.c)
+                TIME_SET_ENV="GLIBC_TEST_ALLOW_TIME_SETTING=1" ;;
+    esac
+    # Upstream runs some tests through a wrapper script (Makefile `$(SHELL) $<` rules).
+    # stdlib/tst-setcontext3.sh passes a scratch filename and passes only if the test's
+    # exit() handler created it; mirror that here.
+    EXTRA_ARGS=""
+    CREATED_FILE=""
+    case "$rel" in
+            stdlib/tst-setcontext3.c)
+                CREATED_FILE="$rundir/tst-setcontext3.created"
+                rm -f "$CREATED_FILE"
+                EXTRA_ARGS="$CREATED_FILE" ;;
     esac
     set +e
     case " $CONTAINER_TESTS " in
@@ -276,11 +372,18 @@ run_one() {
             exec "$@"' container-setup "$cdir" "$bin" --direct) >"$log.out" 2>&1
         ;;
     *)
-        (cd "$rundir" && env $TIME_SET_ENV timeout -k 5s "${GLIBC_TEST_TIMEOUT:-600}s" "$bin" --direct) >"$log.out" 2>&1
+        (cd "$rundir" && env $TIME_SET_ENV timeout -k 5s "${GLIBC_TEST_TIMEOUT:-600}s" "$bin" --direct $EXTRA_ARGS) >"$log.out" 2>&1
         ;;
     esac
     rc=$?
     set -e
+    if [ -n "$CREATED_FILE" ]; then
+        if [ "$rc" -eq 0 ] && [ ! -e "$CREATED_FILE" ]; then
+            echo "FAIL: exit() did not create $CREATED_FILE" >>"$log.out"
+            rc=1
+        fi
+        rm -f "$CREATED_FILE"
+    fi
     cat "$log.out" >>"$log" || true
 
     if [ "$rc" -eq 77 ]; then
@@ -296,6 +399,49 @@ run_one() {
 }
 
 : >"$OUT/REPORT"
+
+# Compiled locales. Tests call setlocale()/newlocale() with names such as
+# "de_DE.UTF-8"; glibc's own test run builds those with localedef from
+# localedata/ into a LOCPATH directory (localedata/gen-locales.mk). The same is
+# done here for every locale a selected suite names. A locale that cannot be built
+# is recorded in logs/locale-build.log and its tests then fail loudly.
+LOCALE_DIR="$OUT/locales"
+mkdir -p "$LOCALE_DIR"
+: >"$OUT/logs/locale-build.log"
+build_locales() {
+    command -v localedef >/dev/null 2>&1 || {
+        echo "warn: localedef not found; locale-dependent tests will fail" >&2
+        return 0
+    }
+    names="$(for suite in $SUITES; do
+            grep -hoE '"[a-z]{2,3}_[A-Z]{2}(\.[A-Za-z0-9_-]+)?(@[a-z]+)?"' \
+                "$GLIBC_DIR/$suite"/*.c 2>/dev/null || true
+        done | tr -d '"' | sort -u)"
+    for name in $names; do
+        [ -d "$LOCALE_DIR/$name" ] && continue
+        base="${name%%.*}"
+        case "$name" in
+            *.*) cs="${name#*.}"; cs="${cs%%@*}" ;;
+            *) cs="" ;;
+        esac
+        case "$name" in
+            *@*) mod="@${name#*@}" ;;
+            *) mod="" ;;
+        esac
+        src="$base$mod"
+        # The charmap named by localedata/SUPPORTED (`name/CHARMAP \`), else the suffix.
+        cm="$(sed -n "s|^$name/\([^ \\\\]*\).*|\1|p" "$GLIBC_DIR/localedata/SUPPORTED" | head -n 1)"
+        [ -n "$cm" ] || cm="$cs"
+        [ -n "$cm" ] || continue
+        if ! I18NPATH="$GLIBC_DIR/localedata" localedef --no-archive -c \
+            -i "$src" -f "$cm" "$LOCALE_DIR/$name" >>"$OUT/logs/locale-build.log" 2>&1 \
+            && [ ! -f "$LOCALE_DIR/$name/LC_CTYPE" ]; then
+            echo "locale $name: localedef failed (see logs/locale-build.log)" >&2
+        fi
+    done
+}
+build_locales
+export LOCPATH="$LOCALE_DIR"
 
 # Pre-filter string IFUNC sources so wcsmbs wrappers can #include ../string/…
 if [ -d "$GLIBC_DIR/string" ]; then
@@ -319,9 +465,16 @@ for suite in $SUITES; do
         inblock && /^[[:space:]]*#/ { inblock = 0 }
         inblock { gsub(/\\/, ""); for (i = 1; i <= NF; i++) if ($i !~ /^#/) print $i }
     ' "$dir/Makefile" | tr '\n' ' ')"
+    MODULES=" $(suite_modules "$dir" | tr '\n' ' ') "
+    for m in $MODULES; do
+        [ -f "$dir/$m.c" ] && build_module "$dir/$m.c"
+    done
     # shellcheck disable=SC2045
     for src in "$dir"/tst-*.c "$dir"/test-*.c; do
         [ -f "$src" ] || continue
+        case "$MODULES" in
+            *" $(basename "$src" .c) "*) continue ;;
+        esac
         is_program_source "$src" || continue
         # Upstream's suite Makefile names every standalone test program. A source
         # it never names is an include-only fragment (e.g. string/test-Xncmp-nonarray.c,

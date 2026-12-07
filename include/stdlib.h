@@ -46,6 +46,8 @@ void *memalign(size_t alignment, size_t size);
 int atexit(void (*function)(void));
 int __cxa_atexit(void (*func)(void *), void *arg, void *dso_handle);
 void __cxa_finalize(void *dso);
+/* Run FUNC(OBJ) when the calling thread exits; DSO_HANDLE is the caller's __dso_handle. */
+int __cxa_thread_atexit_impl(void (*func)(void *), void *obj, void *dso_handle);
 int at_quick_exit(void (*function)(void));
 int __cxa_at_quick_exit(void (*func)(void *), void *arg, void *dso_handle);
 int on_exit(void (*function)(int, void *), void *arg);
@@ -170,6 +172,46 @@ long mrand48(void);
 long jrand48(unsigned short xsubi[3]);
 double drand48(void);
 double erand48(unsigned short xsubi[3]);
+
+/* Reentrant generators (glibc `__USE_MISC`). */
+#if defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE)
+struct random_data {
+    int32_t *fptr;
+    int32_t *rptr;
+    int32_t *state;
+    int rand_type;
+    int rand_deg;
+    int rand_sep;
+    int32_t *end_ptr;
+};
+
+struct drand48_data {
+    unsigned short int __x[3];
+    unsigned short int __old_x[3];
+    unsigned short int __c;
+    unsigned short int __init;
+    unsigned long long int __a;
+};
+
+int random_r(struct random_data *buf, int32_t *result);
+int srandom_r(unsigned int seed, struct random_data *buf);
+int initstate_r(unsigned int seed, char *statebuf, size_t statelen,
+                struct random_data *buf);
+int setstate_r(char *statebuf, struct random_data *buf);
+
+int drand48_r(struct drand48_data *buffer, double *result);
+int erand48_r(unsigned short int xsubi[3], struct drand48_data *buffer,
+              double *result);
+int lrand48_r(struct drand48_data *buffer, long int *result);
+int nrand48_r(unsigned short int xsubi[3], struct drand48_data *buffer,
+              long int *result);
+int mrand48_r(struct drand48_data *buffer, long int *result);
+int jrand48_r(unsigned short int xsubi[3], struct drand48_data *buffer,
+              long int *result);
+int srand48_r(long int seedval, struct drand48_data *buffer);
+int seed48_r(unsigned short int seed16v[3], struct drand48_data *buffer);
+int lcong48_r(unsigned short int param[7], struct drand48_data *buffer);
+#endif
 
 long a64l(const char *str64);
 char *l64a(long value);

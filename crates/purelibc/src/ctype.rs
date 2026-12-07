@@ -80,6 +80,39 @@ pub extern "C" fn isxdigit(c: c_int) -> c_int {
     purelibc_core::ctype::isxdigit(c)
 }
 
+/// Case conversion of `c` in a locale whose charset is `codeset`: ASCII everywhere,
+/// bytes `0x80..=0xFF` through the charset's own case tables, anything else unchanged.
+fn locale_case(c: c_int, upper: bool, codeset: purelibc_core::locale::Codeset) -> c_int {
+    if (0x80..=0xff).contains(&c) {
+        return crate::locale::narrow_case(c as u32, upper, codeset) as c_int;
+    }
+    if upper {
+        purelibc_core::ctype::toupper(c)
+    } else {
+        purelibc_core::ctype::tolower(c)
+    }
+}
+
+/// Byte-wise `tolower` table of a locale whose charset is `codeset`.
+fn lower_in(codeset: purelibc_core::locale::Codeset) -> impl Fn(u8) -> u8 {
+    move |b| u8::try_from(locale_case(c_int::from(b), false, codeset)).unwrap_or(b)
+}
+
+/// Byte-wise `tolower` of the active locale, as used by `strcasecmp` and friends.
+pub(crate) fn active_lower() -> impl Fn(u8) -> u8 {
+    lower_in(crate::locale::active_category_spec(crate::locale::LC_CTYPE).codeset)
+}
+
+/// Byte-wise `tolower` of the explicit locale handle `loc`.
+///
+/// # Safety
+///
+/// `loc` must be null, `LC_GLOBAL_LOCALE`, or a valid `locale_t`.
+pub(crate) unsafe fn locale_lower(loc: crate::locale::locale_t) -> impl Fn(u8) -> u8 {
+    // SAFETY: forwarded caller contract.
+    lower_in(unsafe { crate::locale::category_spec_of(loc, crate::locale::LC_CTYPE) }.codeset)
+}
+
 /// Masks `c` to a 7-bit ASCII value.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn toascii(c: c_int) -> c_int {
@@ -89,13 +122,21 @@ pub extern "C" fn toascii(c: c_int) -> c_int {
 /// Converts an uppercase ASCII letter to lowercase; returns `c` unchanged otherwise.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tolower(c: c_int) -> c_int {
-    purelibc_core::ctype::tolower(c)
+    locale_case(
+        c,
+        false,
+        crate::locale::active_category_spec(crate::locale::LC_CTYPE).codeset,
+    )
 }
 
 /// Converts a lowercase ASCII letter to uppercase; returns `c` unchanged otherwise.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn toupper(c: c_int) -> c_int {
-    purelibc_core::ctype::toupper(c)
+    locale_case(
+        c,
+        true,
+        crate::locale::active_category_spec(crate::locale::LC_CTYPE).codeset,
+    )
 }
 
 /// Locale-parameterized `isalnum_l`.
@@ -172,14 +213,18 @@ pub extern "C" fn isxdigit_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
 
 /// Locale-parameterized `tolower_l`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub extern "C" fn tolower_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
-    purelibc_core::ctype::tolower(c)
+pub extern "C" fn tolower_l(c: c_int, loc: crate::locale::locale_t) -> c_int {
+    // SAFETY: `loc` is null, `LC_GLOBAL_LOCALE`, or a valid `locale_t` per the C contract.
+    let codeset = unsafe { crate::locale::category_spec_of(loc, crate::locale::LC_CTYPE) }.codeset;
+    locale_case(c, false, codeset)
 }
 
 /// Locale-parameterized `toupper_l`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub extern "C" fn toupper_l(c: c_int, _loc: crate::locale::locale_t) -> c_int {
-    purelibc_core::ctype::toupper(c)
+pub extern "C" fn toupper_l(c: c_int, loc: crate::locale::locale_t) -> c_int {
+    // SAFETY: `loc` is null, `LC_GLOBAL_LOCALE`, or a valid `locale_t` per the C contract.
+    let codeset = unsafe { crate::locale::category_spec_of(loc, crate::locale::LC_CTYPE) }.codeset;
+    locale_case(c, true, codeset)
 }
 
 #[cfg(test)]

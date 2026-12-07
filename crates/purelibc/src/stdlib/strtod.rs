@@ -4,23 +4,51 @@
 
 use core::ffi::{c_char, c_int};
 
+use purelibc_arch::fenv::{current_round_mode, raise_conversion_flags};
 #[cfg(target_arch = "x86_64")]
 pub use purelibc_arch::ldbl::purelibc_strtold_bytes;
 #[cfg(target_arch = "aarch64")]
 pub use purelibc_arch::ldbl::strtold;
-use purelibc_core::strtod::{parse_f32_slice, parse_f64_slice};
+use purelibc_arch::numfmt::current_numeric_format;
+use purelibc_core::strtod::{parse_f32_with, parse_f64_with};
 
 use crate::errno::set_errno;
 use crate::ffi::{cstr, write_out};
 
-unsafe fn parse_f64_core(nptr: *const c_char, endptr: *mut *mut c_char) -> f64 {
+unsafe fn parse_f64_core(nptr: *const c_char, endptr: *mut *mut c_char, group: bool) -> f64 {
     // SAFETY: `nptr` is null or NUL-terminated per caller's contract.
     let Some(bytes) = (unsafe { cstr(nptr) }) else {
         return 0.0;
     };
-    let parsed = parse_f64_slice(bytes);
+    let parsed = parse_f64_with(
+        bytes,
+        current_round_mode(),
+        &current_numeric_format(),
+        group,
+    );
     // SAFETY: `parsed.consumed <= bytes.len()` and `endptr` is null or writable.
     unsafe { write_out(endptr, nptr.add(parsed.consumed).cast_mut()) };
+    raise_conversion_flags(parsed.status);
+    if let Some(err) = parsed.errno {
+        set_errno(err);
+    }
+    parsed.value
+}
+
+unsafe fn parse_f32_core(nptr: *const c_char, endptr: *mut *mut c_char, group: bool) -> f32 {
+    // SAFETY: `nptr` is null or NUL-terminated per caller's contract.
+    let Some(bytes) = (unsafe { cstr(nptr) }) else {
+        return 0.0;
+    };
+    let parsed = parse_f32_with(
+        bytes,
+        current_round_mode(),
+        &current_numeric_format(),
+        group,
+    );
+    // SAFETY: `parsed.consumed <= bytes.len()` and `endptr` is null or writable.
+    unsafe { write_out(endptr, nptr.add(parsed.consumed).cast_mut()) };
+    raise_conversion_flags(parsed.status);
     if let Some(err) = parsed.errno {
         set_errno(err);
     }
@@ -35,7 +63,7 @@ unsafe fn parse_f64_core(nptr: *const c_char, endptr: *mut *mut c_char) -> f64 {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn strtod(nptr: *const c_char, endptr: *mut *mut c_char) -> f64 {
     // SAFETY: forwarded with caller's invariants.
-    unsafe { parse_f64_core(nptr, endptr) }
+    unsafe { parse_f64_core(nptr, endptr, false) }
 }
 
 /// `strtof32` (TS 18661-3 / C23): same as [`strtof`] for binary32.
@@ -73,8 +101,7 @@ pub unsafe extern "C" fn strtof32x(nptr: *const c_char, endptr: *mut *mut c_char
 
 /// glibc-internal `__strtof_internal`: `strtof` with a locale-grouping flag.
 ///
-/// The flag only enables thousands-separator grouping in non-C locales. The
-/// locale model here has no grouping rules, so the flag does not change parsing.
+/// A non-zero flag enables thousands-separator grouping where the locale defines it.
 ///
 /// # Safety
 ///
@@ -83,10 +110,10 @@ pub unsafe extern "C" fn strtof32x(nptr: *const c_char, endptr: *mut *mut c_char
 pub unsafe extern "C" fn __strtof_internal(
     nptr: *const c_char,
     endptr: *mut *mut c_char,
-    _group: c_int,
+    group: c_int,
 ) -> f32 {
     // SAFETY: forwarded with the caller's contract.
-    unsafe { strtof(nptr, endptr) }
+    unsafe { parse_f32_core(nptr, endptr, group != 0) }
 }
 
 /// glibc-internal `__strtod_internal`: `strtod` with a locale-grouping flag (see
@@ -99,10 +126,10 @@ pub unsafe extern "C" fn __strtof_internal(
 pub unsafe extern "C" fn __strtod_internal(
     nptr: *const c_char,
     endptr: *mut *mut c_char,
-    _group: c_int,
+    group: c_int,
 ) -> f64 {
     // SAFETY: forwarded with the caller's contract.
-    unsafe { strtod(nptr, endptr) }
+    unsafe { parse_f64_core(nptr, endptr, group != 0) }
 }
 
 /// Converts string `nptr` to `float` (`strtof(3)`).
@@ -112,17 +139,8 @@ pub unsafe extern "C" fn __strtod_internal(
 /// See [`strtod`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn strtof(nptr: *const c_char, endptr: *mut *mut c_char) -> f32 {
-    // SAFETY: `nptr` is null or NUL-terminated per caller's contract.
-    let Some(bytes) = (unsafe { cstr(nptr) }) else {
-        return 0.0;
-    };
-    let parsed = parse_f32_slice(bytes);
-    // SAFETY: `parsed.consumed <= bytes.len()` and `endptr` is null or writable.
-    unsafe { write_out(endptr, nptr.add(parsed.consumed).cast_mut()) };
-    if let Some(err) = parsed.errno {
-        set_errno(err);
-    }
-    parsed.value
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { parse_f32_core(nptr, endptr, false) }
 }
 
 /// Converts string `nptr` to `double` (`atof(3)`).

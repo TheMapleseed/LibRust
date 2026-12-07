@@ -209,4 +209,13 @@
 # define __attribute_optimization_barrier__ __attribute__ ((noinline, noclone))
 #endif
 
+/* Deprecation markers (glibc `misc/sys/cdefs.h`). */
+#if __GNUC_PREREQ (3, 2) || __glibc_has_attribute (__deprecated__)
+# define __attribute_deprecated__ __attribute__ ((__deprecated__))
+# define __attribute_deprecated_msg__(msg) __attribute__ ((__deprecated__ (msg)))
+#else
+# define __attribute_deprecated__
+# define __attribute_deprecated_msg__(msg) __attribute_deprecated__
+#endif
+
 #endif /* _SYS_CDEFS_H */

@@ -25,6 +25,10 @@ struct BufSink {
 }
 
 impl PrintSink for BufSink {
+    fn numeric(&self) -> purelibc_core::strtod::NumFormat<'static> {
+        purelibc_arch::numfmt::current_numeric_format()
+    }
+
     fn write_bytes(&mut self, bytes: &[u8]) {
         if !self.dst.is_null() && self.cap > 1 && self.total < self.cap - 1 {
             let avail = (self.cap - 1 - self.total).min(bytes.len());
@@ -51,6 +55,10 @@ struct UnboundedBufSink {
 }
 
 impl PrintSink for UnboundedBufSink {
+    fn numeric(&self) -> purelibc_core::strtod::NumFormat<'static> {
+        purelibc_arch::numfmt::current_numeric_format()
+    }
+
     fn write_bytes(&mut self, bytes: &[u8]) {
         // SAFETY: `sprintf` caller guarantees destination capacity.
         unsafe {
@@ -75,6 +83,10 @@ struct FileSink<'a> {
 }
 
 impl PrintSink for FileSink<'_> {
+    fn numeric(&self) -> purelibc_core::strtod::NumFormat<'static> {
+        purelibc_arch::numfmt::current_numeric_format()
+    }
+
     fn write_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
             // SAFETY: `self.file` is locked by caller.
@@ -101,6 +113,10 @@ struct FdSink {
 }
 
 impl PrintSink for FdSink {
+    fn numeric(&self) -> purelibc_core::strtod::NumFormat<'static> {
+        purelibc_arch::numfmt::current_numeric_format()
+    }
+
     fn write_bytes(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             // SAFETY: `bytes` is readable.
@@ -152,6 +168,10 @@ impl AllocSink {
 }
 
 impl PrintSink for AllocSink {
+    fn numeric(&self) -> purelibc_core::strtod::NumFormat<'static> {
+        purelibc_arch::numfmt::current_numeric_format()
+    }
+
     fn write_bytes(&mut self, bytes: &[u8]) {
         if self.err {
             return;

@@ -33,28 +33,30 @@ pub fn cmp_bytes_n(a: &[u8], b: &[u8], n: usize) -> c_int {
     0
 }
 
-/// Case-insensitive comparison of two NUL-free C-string byte slices.
+/// Case-insensitive comparison of two NUL-free C-string byte slices (ASCII folding).
 pub fn casecmp_bytes(a: &[u8], b: &[u8]) -> c_int {
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let lx = x.to_ascii_lowercase();
-        let ly = y.to_ascii_lowercase();
-        if lx != ly {
-            return c_int::from(lx) - c_int::from(ly);
-        }
-    }
-    match a.len().cmp(&b.len()) {
-        core::cmp::Ordering::Less => -c_int::from(b[a.len()].to_ascii_lowercase()),
-        core::cmp::Ordering::Greater => c_int::from(a[b.len()].to_ascii_lowercase()),
-        core::cmp::Ordering::Equal => 0,
-    }
+    casecmp_bytes_by(a, b, |c| c.to_ascii_lowercase())
 }
 
-/// Bounded case-insensitive comparison of up to `n` bytes of two C-string byte slices.
+/// Case-insensitive comparison of two NUL-free C-string byte slices, folding every
+/// byte through `lower` (the locale's `tolower` table).
+pub fn casecmp_bytes_by(a: &[u8], b: &[u8], lower: impl Fn(u8) -> u8) -> c_int {
+    casecmp_bytes_n_by(a, b, usize::MAX, lower)
+}
+
+/// Bounded case-insensitive comparison of up to `n` bytes of two C-string byte slices
+/// (ASCII folding).
 pub fn casecmp_bytes_n(a: &[u8], b: &[u8], n: usize) -> c_int {
+    casecmp_bytes_n_by(a, b, n, |c| c.to_ascii_lowercase())
+}
+
+/// Bounded case-insensitive comparison of up to `n` bytes, folding every byte through
+/// `lower`. Bytes past the end of a slice read as the terminating NUL.
+pub fn casecmp_bytes_n_by(a: &[u8], b: &[u8], n: usize, lower: impl Fn(u8) -> u8) -> c_int {
     let mut i = 0;
     while i < n {
-        let x = a.get(i).copied().unwrap_or(0).to_ascii_lowercase();
-        let y = b.get(i).copied().unwrap_or(0).to_ascii_lowercase();
+        let x = lower(a.get(i).copied().unwrap_or(0));
+        let y = lower(b.get(i).copied().unwrap_or(0));
         if x != y {
             return c_int::from(x) - c_int::from(y);
         }
@@ -71,8 +73,13 @@ pub fn memmem_offset(hay: &[u8], ndl: &[u8]) -> Option<usize> {
     crate::two_way::find(hay, ndl)
 }
 
-/// Case-insensitive substring search returning byte offset inside `hay`.
+/// Case-insensitive substring search returning byte offset inside `hay` (ASCII folding).
 pub fn strcasestr_offset(hay: &[u8], ndl: &[u8]) -> Option<usize> {
+    strcasestr_offset_by(hay, ndl, |c| c.to_ascii_lowercase())
+}
+
+/// Case-insensitive substring search folding every byte through `lower`.
+pub fn strcasestr_offset_by(hay: &[u8], ndl: &[u8], lower: impl Fn(u8) -> u8) -> Option<usize> {
     if ndl.is_empty() {
         return Some(0);
     }
@@ -80,7 +87,7 @@ pub fn strcasestr_offset(hay: &[u8], ndl: &[u8]) -> Option<usize> {
         return None;
     }
     hay.windows(ndl.len())
-        .position(|w| w.eq_ignore_ascii_case(ndl))
+        .position(|w| w.iter().zip(ndl).all(|(&x, &y)| lower(x) == lower(y)))
 }
 
 /// Returns the length of the initial segment of `hay` whose bytes all appear in `accept`.

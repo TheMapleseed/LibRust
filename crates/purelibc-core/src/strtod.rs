@@ -1,10 +1,18 @@
 //! Safe byte-slice floating-point parsing (`strtod`, `strtof`, `strtold`).
+//!
+//! Scanning (whitespace, sign, `inf`/`nan`, decimal and hexadecimal syntax, locale
+//! radix character and digit grouping) lives here; the numeric conversion is the
+//! exact, rounding-mode aware [`crate::fpconv`] converter, so every format
+//! reports the same IEEE status (`inexact`, `underflow`, `overflow`).
 
 use core::ffi::c_int;
-use core::str::FromStr;
 
 use crate::errno::ERANGE;
-use crate::ldbl::{LongDouble, dec_to_f32, dec_to_ldbl, pack_f32, pack_ldbl};
+use crate::fpconv::{
+    self, CAP_F32, CAP_F64, CAP_WIDE, Decimal, F32, F64, Format, LDBL, Outcome, Value,
+};
+use crate::ldbl::LongDouble;
+use crate::math::RoundMode;
 
 #[inline]
 const fn is_c_space(b: u8) -> bool {
@@ -21,307 +29,300 @@ const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn pack_f64(neg: bool, mut sig: u64, mut exp2: i64, sticky: bool) -> (f64, bool) {
-    let sign_bit = u64::from(neg) << 63;
-    if sig == 0 {
-        return (f64::from_bits(sign_bit), false);
-    }
-
-    let lz = sig.leading_zeros() as i64;
-    if lz > 1 {
-        sig <<= (lz - 1) as u32;
-        exp2 -= lz - 1;
-    } else if lz == 0 {
-        let lost = (sig & 1) != 0;
-        sig >>= 1;
-        exp2 += 1;
-        return pack_f64_aligned(sign_bit, sig, exp2, sticky || lost);
-    }
-    pack_f64_aligned(sign_bit, sig, exp2, sticky)
+/// IEEE status of a conversion; what a caller turns into `FE_*` flags and `errno`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FpStatus {
+    /// The result differs from the exact input (`FE_INEXACT`).
+    pub inexact: bool,
+    /// The result is tiny and inexact (`FE_UNDERFLOW`, `ERANGE`).
+    pub underflow: bool,
+    /// The exact value exceeds the format's range (`FE_OVERFLOW`, `ERANGE`).
+    pub overflow: bool,
 }
 
-fn pack_f64_aligned(sign_bit: u64, sig: u64, exp2: i64, mut sticky: bool) -> (f64, bool) {
-    let mut unbiased = exp2 + 62;
-    let mut shift = 10i64;
+impl FpStatus {
+    const NONE: Self = Self {
+        inexact: false,
+        underflow: false,
+        overflow: false,
+    };
 
-    if unbiased < -1022 {
-        let extra = -1022 - unbiased;
-        if extra > 55 {
-            return (f64::from_bits(sign_bit), true);
-        }
-        shift += extra;
-        unbiased = -1023;
-    }
-
-    let round_bit_pos = (shift - 1) as u32;
-    let round_mask = 1u64 << round_bit_pos;
-    let sticky_mask = round_mask - 1;
-    if (sig & sticky_mask) != 0 {
-        sticky = true;
-    }
-    let round = (sig & round_mask) != 0;
-    let mut mant = sig >> (shift as u32);
-
-    if round && (sticky || (mant & 1) != 0) {
-        mant += 1;
-        if unbiased == -1023 && mant == (1u64 << 52) {
-            unbiased = -1022;
-        } else if mant == (1u64 << 53) {
-            mant >>= 1;
-            unbiased += 1;
+    fn of(o: &Outcome) -> Self {
+        Self {
+            inexact: o.inexact,
+            underflow: o.underflow,
+            overflow: o.overflow,
         }
     }
 
-    if unbiased > 1023 {
-        return (f64::from_bits(sign_bit | (0x7ffu64 << 52)), true);
+    /// `ERANGE` when the conversion overflowed or underflowed.
+    fn errno(self) -> Option<c_int> {
+        (self.overflow || self.underflow).then_some(ERANGE)
     }
-
-    if unbiased == -1023 {
-        let underflow = mant == 0;
-        return (f64::from_bits(sign_bit | mant), underflow);
-    }
-
-    let biased = (unbiased + 1023) as u64;
-    let bits = sign_bit | (biased << 52) | (mant & ((1u64 << 52) - 1));
-    (f64::from_bits(bits), false)
 }
 
-fn parse_hex_float(s: &[u8], neg: bool) -> Option<(f64, usize, bool)> {
+/// Locale-dependent number syntax (`LC_NUMERIC`).
+#[derive(Clone, Copy, Debug)]
+pub struct NumFormat<'a> {
+    /// Radix character sequence (`decimal_point`); empty means `"."`.
+    pub radix: &'a [u8],
+    /// Thousands separator sequence (`thousands_sep`).
+    pub thousands: &'a [u8],
+    /// Digit grouping, glibc style: sizes from the right, last entry repeats,
+    /// `CHAR_MAX` (127) ends grouping. Empty disables grouping.
+    pub grouping: &'a [u8],
+}
+
+impl NumFormat<'static> {
+    /// The `"C"` locale: radix `.`, no grouping.
+    pub const C: Self = Self {
+        radix: b".",
+        thousands: b"",
+        grouping: b"",
+    };
+}
+
+/// What the subject sequence turned out to be.
+enum Class {
+    /// No valid subject sequence.
+    None,
+    /// `nan` / `nan(...)`.
+    Nan(bool),
+    /// `inf` / `infinity`.
+    Inf(bool),
+    /// A number, converted.
+    Number(Outcome),
+}
+
+struct Converted {
+    class: Class,
+    consumed: usize,
+}
+
+/// Limit on digit groups tracked while validating thousands grouping.
+const MAX_GROUPS: usize = 256;
+/// glibc's `CHAR_MAX` terminator in grouping strings.
+const GROUP_END: u8 = 127;
+
+/// Scans a hexadecimal mantissa (after `0x`): `(sig, exp2, sticky, consumed)`.
+///
+/// Up to ~120 significant bits are kept; the rest only feeds `sticky`.
+fn scan_hex(s: &[u8], radix: &[u8]) -> Option<(u128, i64, bool, usize)> {
     let mut i = 0usize;
     let mut saw_digit = false;
-    let mut saw_dot = false;
-    let mut sig: u64 = 0;
+    let mut saw_radix = false;
+    let mut sig: u128 = 0;
     let mut sticky = false;
     let mut exp2: i64 = 0;
 
     while i < s.len() {
-        let b = s[i];
-        if b == b'.' && !saw_dot {
-            saw_dot = true;
-            i += 1;
+        if !saw_radix && s[i..].starts_with(radix) {
+            saw_radix = true;
+            i += radix.len();
             continue;
         }
-        if let Some(d) = hex_val(b) {
-            saw_digit = true;
-            if sig == 0 && d == 0 {
-                if saw_dot {
-                    exp2 = exp2.saturating_sub(4);
-                }
-            } else if sig < (1u64 << 59) {
-                sig = (sig << 4) | u64::from(d);
-                if saw_dot {
-                    exp2 = exp2.saturating_sub(4);
-                }
-            } else {
-                if d != 0 {
-                    sticky = true;
-                }
-                if !saw_dot {
-                    exp2 = exp2.saturating_add(4);
-                }
-            }
-            i += 1;
-        } else {
+        let Some(d) = hex_val(s[i]) else {
             break;
+        };
+        saw_digit = true;
+        if sig == 0 && d == 0 {
+            if saw_radix {
+                exp2 = exp2.saturating_sub(4);
+            }
+        } else if sig < (1u128 << 120) {
+            sig = (sig << 4) | u128::from(d);
+            if saw_radix {
+                exp2 = exp2.saturating_sub(4);
+            }
+        } else {
+            if d != 0 {
+                sticky = true;
+            }
+            if !saw_radix {
+                exp2 = exp2.saturating_add(4);
+            }
         }
+        i += 1;
     }
     if !saw_digit {
         return None;
     }
-
-    if i < s.len() && (s[i] == b'p' || s[i] == b'P') {
-        let save = i;
-        i += 1;
-        let mut eneg = false;
-        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
-            eneg = s[i] == b'-';
-            i += 1;
-        }
-        let exp_start = i;
-        let mut pexp: i64 = 0;
-        while i < s.len() && s[i].is_ascii_digit() {
-            pexp = pexp
-                .saturating_mul(10)
-                .saturating_add(i64::from(s[i] - b'0'));
-            i += 1;
-        }
-        if i == exp_start {
-            i = save;
-        } else if eneg {
-            exp2 = exp2.saturating_sub(pexp);
-        } else {
-            exp2 = exp2.saturating_add(pexp);
-        }
+    if i < s.len()
+        && (s[i] == b'p' || s[i] == b'P')
+        && let Some((e, used)) = scan_exponent(&s[i + 1..])
+    {
+        exp2 = exp2.saturating_add(e);
+        i += 1 + used;
     }
-
-    let (val, range_err) = pack_f64(neg, sig, exp2, sticky);
-    Some((val, i, range_err))
+    Some((sig, exp2, sticky, i))
 }
 
-fn parse_dec_float(s: &[u8], neg: bool) -> Option<(f64, usize, bool)> {
+/// Scans `[+-]digits`, returning the saturated value and bytes used.
+fn scan_exponent(s: &[u8]) -> Option<(i64, usize)> {
+    let mut j = 0usize;
+    let mut neg = false;
+    if j < s.len() && (s[j] == b'+' || s[j] == b'-') {
+        neg = s[j] == b'-';
+        j += 1;
+    }
+    let start = j;
+    let mut v: i64 = 0;
+    while j < s.len() && s[j].is_ascii_digit() {
+        v = v.saturating_mul(10).saturating_add(i64::from(s[j] - b'0'));
+        j += 1;
+    }
+    if j == start {
+        return None;
+    }
+    Some((if neg { -v } else { v }, j))
+}
+
+/// Decides how much of an integer part with thousands separators is validly
+/// grouped; returns the end offset of the accepted prefix.
+///
+/// Separators are only recognised between digits. Groups are checked right to
+/// left against `grouping` (sizes repeat; `CHAR_MAX` ends the checks); the
+/// leftmost group may be shorter. On the first wrong group the number ends at
+/// the separator in front of it.
+fn grouped_int_end(s: &[u8], nf: &NumFormat<'_>) -> (usize, bool) {
+    let tlen = nf.thousands.len();
+    let mut glens = [0usize; MAX_GROUPS];
+    let mut seps = [0usize; MAX_GROUPS];
+    let mut ng = 0usize;
+    let mut glen = 0usize;
     let mut i = 0usize;
-    let mut saw_digit = false;
-    let mut saw_dot = false;
-    let mut nonzero = false;
-
-    while i < s.len() {
-        let b = s[i];
-        if b.is_ascii_digit() {
-            saw_digit = true;
-            if b != b'0' {
-                nonzero = true;
-            }
+    loop {
+        if i < s.len() && s[i].is_ascii_digit() {
+            glen += 1;
             i += 1;
-        } else if b == b'.' && !saw_dot {
-            saw_dot = true;
-            i += 1;
+        } else if glen > 0
+            && ng + 1 < MAX_GROUPS
+            && s[i..].starts_with(nf.thousands)
+            && s.get(i + tlen).is_some_and(u8::is_ascii_digit)
+        {
+            glens[ng] = glen;
+            seps[ng] = i;
+            ng += 1;
+            glen = 0;
+            i += tlen;
         } else {
             break;
         }
     }
-    if !saw_digit {
-        return None;
+    glens[ng] = glen;
+    if ng == 0 || nf.grouping.is_empty() {
+        return (i, false);
     }
-
-    let mant_end = i;
-    if i < s.len() && (s[i] == b'e' || s[i] == b'E') {
-        let save = i;
-        i += 1;
-        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
-            i += 1;
+    let size_for = |k: usize| -> usize {
+        let idx = k.min(nf.grouping.len() - 1);
+        usize::from(nf.grouping[idx])
+    };
+    // Group `ng` is the rightmost; walk towards the leftmost (index 0).
+    for idx in (1..=ng).rev() {
+        let e = size_for(ng - idx);
+        if e == usize::from(GROUP_END) {
+            // Grouping stops here: everything to the left is one free group.
+            return (i, false);
         }
-        let exp_start = i;
+        if glens[idx] != e {
+            return (seps[idx - 1], true);
+        }
+    }
+    let e = size_for(ng);
+    if e != usize::from(GROUP_END) && glens[0] > e {
+        return (seps[0], true);
+    }
+    (i, false)
+}
+
+/// Scans a decimal mantissa and exponent into a [`Decimal`]; returns
+/// `(decimal, exp10, consumed)`.
+fn scan_decimal<const N: usize>(
+    s: &[u8],
+    nf: &NumFormat<'_>,
+    group: bool,
+) -> Option<(Decimal<N>, i64, usize)> {
+    let radix: &[u8] = if nf.radix.is_empty() { b"." } else { nf.radix };
+    let grouping_on = group && !nf.thousands.is_empty();
+
+    // Integer part (with optional thousands separators).
+    let (int_end, cut_short) = if grouping_on {
+        grouped_int_end(s, nf)
+    } else {
+        let mut i = 0usize;
         while i < s.len() && s[i].is_ascii_digit() {
             i += 1;
         }
-        if i == exp_start {
-            i = save;
+        (i, false)
+    };
+    let mut dec = Decimal::<N>::new();
+    let mut int_digits = 0usize;
+    let mut j = 0usize;
+    while j < int_end {
+        if s[j].is_ascii_digit() {
+            dec.push_digit(s[j]);
+            int_digits += 1;
+            j += 1;
+        } else {
+            j += nf.thousands.len();
         }
     }
+    if cut_short {
+        // A misgrouped tail ends the number at the last valid separator.
+        return (int_digits > 0).then_some((dec, 0, int_end));
+    }
 
-    let mut slice_buf = [0u8; 1024];
-    let parsed: f64 = if i < slice_buf.len() {
-        slice_buf[0] = if neg { b'-' } else { b'+' };
-        slice_buf[1..1 + i].copy_from_slice(&s[..i]);
-        core::str::from_utf8(&slice_buf[..1 + i])
-            .ok()
-            .and_then(|t| f64::from_str(t).ok())
-            .unwrap_or(if neg { -0.0 } else { 0.0 })
-    } else {
-        let mut norm = [0u8; 900];
-        let mut pos = 0usize;
-        norm[pos] = if neg { b'-' } else { b'+' };
-        pos += 1;
-        let mut sig_digits = 0usize;
-        let mut seen_nz = false;
-        let mut seen_dot = false;
-        let mut extra_exp: i64 = 0;
-        let mut sticky_nonzero = false;
+    let mut end = int_end;
+    if s[end..].starts_with(radix) {
+        let frac_start = end + radix.len();
+        let mut k = frac_start;
+        while k < s.len() && s[k].is_ascii_digit() {
+            k += 1;
+        }
+        if int_digits > 0 || k > frac_start {
+            dec.radix_point();
+            for &b in &s[frac_start..k] {
+                dec.push_digit(b);
+            }
+            end = k;
+        }
+    }
+    if int_digits == 0 && end == int_end {
+        return None;
+    }
 
-        for &b in &s[..mant_end] {
-            if b == b'.' {
-                seen_dot = true;
-                if pos < 820 {
-                    norm[pos] = b'.';
-                    pos += 1;
-                }
-                continue;
-            }
-            if !seen_nz && b == b'0' {
-                if seen_dot {
-                    extra_exp -= 1;
-                }
-                continue;
-            }
-            seen_nz = true;
-            if sig_digits < 780 {
-                norm[pos] = b;
-                pos += 1;
-                sig_digits += 1;
-            } else {
-                if b != b'0' {
-                    sticky_nonzero = true;
-                }
-                if !seen_dot {
-                    extra_exp += 1;
-                }
-            }
-        }
-        if sig_digits == 0 {
-            let z = if neg { -0.0 } else { 0.0 };
-            return Some((z, i, false));
-        }
-        if sticky_nonzero {
-            norm[pos] = b'1';
-            pos += 1;
-            if !seen_dot {
-                extra_exp -= 1;
-            }
-        }
-        let mut orig_exp: i64 = 0;
-        if mant_end < i {
-            let mut ei = mant_end + 1;
-            let mut eneg = false;
-            if ei < i && (s[ei] == b'+' || s[ei] == b'-') {
-                eneg = s[ei] == b'-';
-                ei += 1;
-            }
-            while ei < i {
-                orig_exp = orig_exp
-                    .saturating_mul(10)
-                    .saturating_add(i64::from(s[ei] - b'0'));
-                ei += 1;
-            }
-            if eneg {
-                orig_exp = -orig_exp;
-            }
-        }
-        let total_exp = orig_exp + extra_exp;
-        norm[pos] = b'e';
-        pos += 1;
-        if total_exp < 0 {
-            norm[pos] = b'-';
-            pos += 1;
-        }
-        let mut mag = total_exp.unsigned_abs();
-        let mut edig = [0u8; 24];
-        let mut en = 0usize;
-        loop {
-            edig[en] = b'0' + (mag % 10) as u8;
-            en += 1;
-            mag /= 10;
-            if mag == 0 {
-                break;
-            }
-        }
-        while en > 0 {
-            en -= 1;
-            norm[pos] = edig[en];
-            pos += 1;
-        }
-        core::str::from_utf8(&norm[..pos])
-            .ok()
-            .and_then(|t| f64::from_str(t).ok())
-            .unwrap_or(if neg { -0.0 } else { 0.0 })
-    };
-
-    let range_err = parsed.is_infinite() || (nonzero && parsed == 0.0);
-    Some((parsed, i, range_err))
+    let mut exp10: i64 = 0;
+    if end < s.len()
+        && (s[end] == b'e' || s[end] == b'E')
+        && let Some((e, used)) = scan_exponent(&s[end + 1..])
+    {
+        exp10 = e;
+        end += 1 + used;
+    }
+    Some((dec, exp10, end))
 }
 
-/// Parsed `f64` result from a byte slice.
-#[derive(Clone, Copy, Debug)]
-pub struct ParsedF64 {
-    /// Parsed `f64` value (`0.0` if no valid subject sequence).
-    pub value: f64,
-    /// Bytes consumed (`0` if no valid subject sequence).
-    pub consumed: usize,
-    /// Optional `errno` (`ERANGE` on overflow/underflow).
-    pub errno: Option<c_int>,
+/// Scans and converts a decimal number with a digit buffer of `N` digits.
+fn convert_decimal<const N: usize>(
+    s: &[u8],
+    neg: bool,
+    fmt: &Format,
+    mode: RoundMode,
+    nf: &NumFormat<'_>,
+    group: bool,
+) -> Option<(Outcome, usize)> {
+    let (dec, exp10, consumed) = scan_decimal::<N>(s, nf, group)?;
+    Some((dec.convert(neg, exp10, fmt, mode), consumed))
 }
 
-/// Parses an IEEE-754 `double` from a byte slice according to C11 `strtod`.
-pub fn parse_f64_slice(bytes: &[u8]) -> ParsedF64 {
+/// Parses a subject sequence (C11 7.22.1.3) and converts it to `fmt`.
+fn convert(
+    bytes: &[u8],
+    fmt: &Format,
+    mode: RoundMode,
+    nf: &NumFormat<'_>,
+    group: bool,
+) -> Converted {
     let mut i = 0usize;
     while i < bytes.len() && is_c_space(bytes[i]) {
         i += 1;
@@ -331,7 +332,6 @@ pub fn parse_f64_slice(bytes: &[u8]) -> ParsedF64 {
         neg = bytes[i] == b'-';
         i += 1;
     }
-
     let rest = &bytes[i..];
 
     if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"inf") {
@@ -340,14 +340,9 @@ pub fn parse_f64_slice(bytes: &[u8]) -> ParsedF64 {
         } else {
             3
         };
-        return ParsedF64 {
-            value: if neg {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            },
+        return Converted {
+            class: Class::Inf(neg),
             consumed: i + adv,
-            errno: None,
         };
     }
 
@@ -362,37 +357,140 @@ pub fn parse_f64_slice(bytes: &[u8]) -> ParsedF64 {
                 adv = j + 1;
             }
         }
-        return ParsedF64 {
-            value: if neg { -f64::NAN } else { f64::NAN },
+        return Converted {
+            class: Class::Nan(neg),
             consumed: i + adv,
-            errno: None,
         };
     }
 
     if rest.len() >= 2
         && rest[0] == b'0'
         && (rest[1] == b'x' || rest[1] == b'X')
-        && let Some((val, consumed, range_err)) = parse_hex_float(&rest[2..], neg)
+        && let radix = if nf.radix.is_empty() {
+            b".".as_slice()
+        } else {
+            nf.radix
+        }
+        && let Some((sig, exp2, sticky, used)) = scan_hex(&rest[2..], radix)
     {
-        return ParsedF64 {
-            value: val,
-            consumed: i + 2 + consumed,
-            errno: range_err.then_some(ERANGE),
+        let outcome = if sig == 0 && !sticky {
+            Outcome::zero(neg)
+        } else {
+            fpconv::round_binary(neg, sig, exp2, sticky, fmt, mode)
+        };
+        return Converted {
+            class: Class::Number(outcome),
+            consumed: i + 2 + used,
         };
     }
 
-    if let Some((val, consumed, range_err)) = parse_dec_float(rest, neg) {
-        return ParsedF64 {
-            value: val,
-            consumed: i + consumed,
-            errno: range_err.then_some(ERANGE),
+    let converted = match fpconv::decimal_capacity(fmt) {
+        CAP_F32 => convert_decimal::<CAP_F32>(rest, neg, fmt, mode, nf, group),
+        CAP_F64 => convert_decimal::<CAP_F64>(rest, neg, fmt, mode, nf, group),
+        _ => convert_decimal::<CAP_WIDE>(rest, neg, fmt, mode, nf, group),
+    };
+    if let Some((outcome, used)) = converted {
+        return Converted {
+            class: Class::Number(outcome),
+            consumed: i + used,
         };
     }
-
-    ParsedF64 {
-        value: 0.0,
+    Converted {
+        class: Class::None,
         consumed: 0,
-        errno: None,
+    }
+}
+
+fn f64_from_outcome(o: &Outcome) -> f64 {
+    let sign = u64::from(o.neg) << 63;
+    match o.value {
+        Value::Zero => f64::from_bits(sign),
+        Value::Inf => f64::from_bits(sign | (0x7ff << 52)),
+        Value::Finite { sig, exp2 } => {
+            let sig = sig as u64;
+            if sig < (1 << 52) {
+                f64::from_bits(sign | sig)
+            } else {
+                let biased = (exp2 + 52 + 1023) as u64;
+                f64::from_bits(sign | (biased << 52) | (sig & ((1 << 52) - 1)))
+            }
+        }
+    }
+}
+
+fn f32_from_outcome(o: &Outcome) -> f32 {
+    let sign = u32::from(o.neg) << 31;
+    match o.value {
+        Value::Zero => f32::from_bits(sign),
+        Value::Inf => f32::from_bits(sign | (0xff << 23)),
+        Value::Finite { sig, exp2 } => {
+            let sig = sig as u32;
+            if sig < (1 << 23) {
+                f32::from_bits(sign | sig)
+            } else {
+                let biased = (exp2 + 23 + 127) as u32;
+                f32::from_bits(sign | (biased << 23) | (sig & ((1 << 23) - 1)))
+            }
+        }
+    }
+}
+
+fn ldbl_from_outcome(o: &Outcome) -> LongDouble {
+    match o.value {
+        Value::Zero => LongDouble::zero(o.neg),
+        Value::Inf => LongDouble::infinity(o.neg),
+        Value::Finite { sig, exp2 } => LongDouble {
+            neg: o.neg,
+            is_zero: false,
+            is_inf: false,
+            is_nan: false,
+            sig,
+            exp2,
+        },
+    }
+}
+
+/// Parsed `f64` result from a byte slice.
+#[derive(Clone, Copy, Debug)]
+pub struct ParsedF64 {
+    /// Parsed `f64` value (`0.0` if no valid subject sequence).
+    pub value: f64,
+    /// Bytes consumed (`0` if no valid subject sequence).
+    pub consumed: usize,
+    /// Optional `errno` (`ERANGE` on overflow/underflow).
+    pub errno: Option<c_int>,
+    /// IEEE status of the conversion.
+    pub status: FpStatus,
+}
+
+/// Parses an IEEE-754 `double` from a byte slice according to C11 `strtod`
+/// (round to nearest, `"C"` number syntax).
+pub fn parse_f64_slice(bytes: &[u8]) -> ParsedF64 {
+    parse_f64_with(bytes, RoundMode::ToNearest, &NumFormat::C, false)
+}
+
+/// Parses a `double` under rounding mode `mode` and locale number syntax `nf`
+/// (`group` enables thousands grouping, as for `__strtod_internal(.., 1)`).
+pub fn parse_f64_with(bytes: &[u8], mode: RoundMode, nf: &NumFormat<'_>, group: bool) -> ParsedF64 {
+    let c = convert(bytes, &F64, mode, nf, group);
+    let (value, status) = match &c.class {
+        Class::None => (0.0, FpStatus::NONE),
+        Class::Nan(neg) => (if *neg { -f64::NAN } else { f64::NAN }, FpStatus::NONE),
+        Class::Inf(neg) => (
+            if *neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            },
+            FpStatus::NONE,
+        ),
+        Class::Number(o) => (f64_from_outcome(o), FpStatus::of(o)),
+    };
+    ParsedF64 {
+        value,
+        consumed: c.consumed,
+        errno: status.errno(),
+        status,
     }
 }
 
@@ -405,441 +503,37 @@ pub struct ParsedF32 {
     pub consumed: usize,
     /// Optional `errno` (`ERANGE` on overflow/underflow).
     pub errno: Option<c_int>,
-}
-
-fn parse_hex_f32(s: &[u8], neg: bool) -> Option<(f32, usize, bool)> {
-    let mut i = 0usize;
-    let mut saw_digit = false;
-    let mut saw_dot = false;
-    let mut sig: u64 = 0;
-    let mut sticky = false;
-    let mut exp2: i32 = 0;
-
-    while i < s.len() {
-        let b = s[i];
-        if b == b'.' && !saw_dot {
-            saw_dot = true;
-            i += 1;
-            continue;
-        }
-        if let Some(d) = hex_val(b) {
-            saw_digit = true;
-            if sig == 0 && d == 0 {
-                if saw_dot {
-                    exp2 = exp2.saturating_sub(4);
-                }
-            } else if sig < (1u64 << 59) {
-                sig = (sig << 4) | u64::from(d);
-                if saw_dot {
-                    exp2 = exp2.saturating_sub(4);
-                }
-            } else {
-                if d != 0 {
-                    sticky = true;
-                }
-                if !saw_dot {
-                    exp2 = exp2.saturating_add(4);
-                }
-            }
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    if !saw_digit {
-        return None;
-    }
-
-    if i < s.len() && (s[i] == b'p' || s[i] == b'P') {
-        let save = i;
-        i += 1;
-        let mut eneg = false;
-        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
-            eneg = s[i] == b'-';
-            i += 1;
-        }
-        let exp_start = i;
-        let mut pexp: i64 = 0;
-        while i < s.len() && s[i].is_ascii_digit() {
-            pexp = pexp
-                .saturating_mul(10)
-                .saturating_add(i64::from(s[i] - b'0'));
-            i += 1;
-        }
-        if i == exp_start {
-            i = save;
-        } else {
-            let delta = pexp.min(50_000) as i32;
-            exp2 = if eneg {
-                exp2.saturating_sub(delta)
-            } else {
-                exp2.saturating_add(delta)
-            };
-        }
-    }
-
-    if sig == 0 {
-        return Some((if neg { -0.0 } else { 0.0 }, i, false));
-    }
-    if exp2 > 5000 {
-        return Some((
-            if neg {
-                f32::NEG_INFINITY
-            } else {
-                f32::INFINITY
-            },
-            i,
-            true,
-        ));
-    }
-    if exp2 < -5000 {
-        return Some((if neg { -0.0 } else { 0.0 }, i, true));
-    }
-    let (val, range_err) = pack_f32(neg, sig, exp2, sticky);
-    Some((val, i, range_err))
-}
-
-fn parse_dec_f32(s: &[u8], neg: bool) -> Option<(f32, usize, bool)> {
-    let mut i = 0usize;
-    let mut saw_digit = false;
-    let mut saw_dot = false;
-    let mut seen_nz = false;
-    let mut digits = [0u8; 804];
-    let mut ndig = 0usize;
-    let mut sticky_tail = false;
-    let mut frac_digits: i64 = 0;
-
-    while i < s.len() {
-        let b = s[i];
-        if b.is_ascii_digit() {
-            saw_digit = true;
-            if !seen_nz && b == b'0' {
-                if saw_dot {
-                    frac_digits = frac_digits.saturating_add(1);
-                }
-            } else {
-                seen_nz = true;
-                if ndig < 800 {
-                    digits[ndig] = b;
-                    ndig += 1;
-                    if saw_dot {
-                        frac_digits = frac_digits.saturating_add(1);
-                    }
-                } else {
-                    if b != b'0' {
-                        sticky_tail = true;
-                    }
-                    if !saw_dot {
-                        frac_digits = frac_digits.saturating_sub(1);
-                    }
-                }
-            }
-            i += 1;
-        } else if b == b'.' && !saw_dot {
-            saw_dot = true;
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    if !saw_digit {
-        return None;
-    }
-
-    let mut orig_exp: i64 = 0;
-    if i < s.len() && (s[i] == b'e' || s[i] == b'E') {
-        let save = i;
-        i += 1;
-        let mut eneg = false;
-        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
-            eneg = s[i] == b'-';
-            i += 1;
-        }
-        let exp_start = i;
-        while i < s.len() && s[i].is_ascii_digit() {
-            orig_exp = orig_exp
-                .saturating_mul(10)
-                .saturating_add(i64::from(s[i] - b'0'));
-            i += 1;
-        }
-        if i == exp_start {
-            i = save;
-            orig_exp = 0;
-        } else if eneg {
-            orig_exp = -orig_exp;
-        }
-    }
-
-    if ndig == 0 {
-        return Some((if neg { -0.0 } else { 0.0 }, i, false));
-    }
-    let mut p10 = orig_exp.saturating_sub(frac_digits);
-    if sticky_tail {
-        digits[ndig] = b'1';
-        ndig += 1;
-        p10 = p10.saturating_sub(1);
-    }
-    if p10 > 5000 {
-        return Some((
-            if neg {
-                f32::NEG_INFINITY
-            } else {
-                f32::INFINITY
-            },
-            i,
-            true,
-        ));
-    }
-    if p10 < -5000 {
-        return Some((if neg { -0.0 } else { 0.0 }, i, true));
-    }
-    let (val, range_err) = dec_to_f32(&digits[..ndig], p10 as i32, neg);
-    Some((val, i, range_err))
+    /// IEEE status of the conversion.
+    pub status: FpStatus,
 }
 
 /// Parses an IEEE-754 `float` from a byte slice with exact single-rounding (`strtof`).
 pub fn parse_f32_slice(bytes: &[u8]) -> ParsedF32 {
-    let mut i = 0usize;
-    while i < bytes.len() && is_c_space(bytes[i]) {
-        i += 1;
-    }
-    let mut neg = false;
-    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
-        neg = bytes[i] == b'-';
-        i += 1;
-    }
+    parse_f32_with(bytes, RoundMode::ToNearest, &NumFormat::C, false)
+}
 
-    let rest = &bytes[i..];
-
-    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"inf") {
-        let adv = if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"infinity") {
-            8
-        } else {
-            3
-        };
-        return ParsedF32 {
-            value: if neg {
+/// Parses a `float` under rounding mode `mode` and locale number syntax `nf`.
+pub fn parse_f32_with(bytes: &[u8], mode: RoundMode, nf: &NumFormat<'_>, group: bool) -> ParsedF32 {
+    let c = convert(bytes, &F32, mode, nf, group);
+    let (value, status) = match &c.class {
+        Class::None => (0.0, FpStatus::NONE),
+        Class::Nan(neg) => (if *neg { -f32::NAN } else { f32::NAN }, FpStatus::NONE),
+        Class::Inf(neg) => (
+            if *neg {
                 f32::NEG_INFINITY
             } else {
                 f32::INFINITY
             },
-            consumed: i + adv,
-            errno: None,
-        };
-    }
-
-    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"nan") {
-        let mut adv = 3usize;
-        if rest.get(3) == Some(&b'(') {
-            let mut j = 4usize;
-            while j < rest.len() && (rest[j].is_ascii_alphanumeric() || rest[j] == b'_') {
-                j += 1;
-            }
-            if j < rest.len() && rest[j] == b')' {
-                adv = j + 1;
-            }
-        }
-        return ParsedF32 {
-            value: if neg { -f32::NAN } else { f32::NAN },
-            consumed: i + adv,
-            errno: None,
-        };
-    }
-
-    if rest.len() >= 2
-        && rest[0] == b'0'
-        && (rest[1] == b'x' || rest[1] == b'X')
-        && let Some((val, consumed, range_err)) = parse_hex_f32(&rest[2..], neg)
-    {
-        return ParsedF32 {
-            value: val,
-            consumed: i + 2 + consumed,
-            errno: range_err.then_some(ERANGE),
-        };
-    }
-
-    if let Some((val, consumed, range_err)) = parse_dec_f32(rest, neg) {
-        return ParsedF32 {
-            value: val,
-            consumed: i + consumed,
-            errno: range_err.then_some(ERANGE),
-        };
-    }
-
+            FpStatus::NONE,
+        ),
+        Class::Number(o) => (f32_from_outcome(o), FpStatus::of(o)),
+    };
     ParsedF32 {
-        value: 0.0,
-        consumed: 0,
-        errno: None,
+        value,
+        consumed: c.consumed,
+        errno: status.errno(),
+        status,
     }
-}
-
-fn parse_hex_ldbl(s: &[u8], neg: bool) -> Option<(LongDouble, usize, bool)> {
-    let mut i = 0usize;
-    let mut saw_digit = false;
-    let mut saw_dot = false;
-    let mut sig: u128 = 0;
-    let mut sticky = false;
-    let mut exp2: i64 = 0;
-
-    while i < s.len() {
-        let b = s[i];
-        if b == b'.' && !saw_dot {
-            saw_dot = true;
-            i += 1;
-            continue;
-        }
-        if let Some(d) = hex_val(b) {
-            saw_digit = true;
-            if sig == 0 && d == 0 {
-                if saw_dot {
-                    exp2 = exp2.saturating_sub(4);
-                }
-            } else if sig < (1u128 << 123) {
-                sig = (sig << 4) | u128::from(d);
-                if saw_dot {
-                    exp2 = exp2.saturating_sub(4);
-                }
-            } else {
-                if d != 0 {
-                    sticky = true;
-                }
-                if !saw_dot {
-                    exp2 = exp2.saturating_add(4);
-                }
-            }
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    if !saw_digit {
-        return None;
-    }
-    if i < s.len() && (s[i] == b'p' || s[i] == b'P') {
-        let save = i;
-        i += 1;
-        let mut eneg = false;
-        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
-            eneg = s[i] == b'-';
-            i += 1;
-        }
-        let exp_start = i;
-        let mut pexp: i64 = 0;
-        while i < s.len() && s[i].is_ascii_digit() {
-            pexp = pexp
-                .saturating_mul(10)
-                .saturating_add(i64::from(s[i] - b'0'));
-            i += 1;
-        }
-        if i == exp_start {
-            i = save;
-        } else if eneg {
-            exp2 = exp2.saturating_sub(pexp);
-        } else {
-            exp2 = exp2.saturating_add(pexp);
-        }
-    }
-    if sig == 0 {
-        return Some((LongDouble::zero(neg), i, false));
-    }
-    if exp2 > 20_000 {
-        return Some((LongDouble::infinity(neg), i, true));
-    }
-    if exp2 < -20_000 {
-        return Some((LongDouble::zero(neg), i, true));
-    }
-    let (val, range_err) = pack_ldbl(neg, sig, exp2 as i32, sticky);
-    Some((val, i, range_err))
-}
-
-fn parse_dec_ldbl(s: &[u8], neg: bool) -> Option<(LongDouble, usize, bool)> {
-    let mut i = 0usize;
-    let mut saw_digit = false;
-    let mut saw_dot = false;
-    let mut seen_nz = false;
-    let mut digits = [0u8; 804];
-    let mut ndig = 0usize;
-    let mut sticky_tail = false;
-    let mut frac_digits: i64 = 0;
-
-    while i < s.len() {
-        let b = s[i];
-        if b.is_ascii_digit() {
-            saw_digit = true;
-            if !seen_nz && b == b'0' {
-                if saw_dot {
-                    frac_digits = frac_digits.saturating_add(1);
-                }
-            } else {
-                seen_nz = true;
-                if ndig < 800 {
-                    digits[ndig] = b;
-                    ndig += 1;
-                    if saw_dot {
-                        frac_digits = frac_digits.saturating_add(1);
-                    }
-                } else {
-                    if b != b'0' {
-                        sticky_tail = true;
-                    }
-                    if !saw_dot {
-                        frac_digits = frac_digits.saturating_sub(1);
-                    }
-                }
-            }
-            i += 1;
-        } else if b == b'.' && !saw_dot {
-            saw_dot = true;
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    if !saw_digit {
-        return None;
-    }
-
-    let mut orig_exp: i64 = 0;
-    if i < s.len() && (s[i] == b'e' || s[i] == b'E') {
-        let save = i;
-        i += 1;
-        let mut eneg = false;
-        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
-            eneg = s[i] == b'-';
-            i += 1;
-        }
-        let exp_start = i;
-        while i < s.len() && s[i].is_ascii_digit() {
-            orig_exp = orig_exp
-                .saturating_mul(10)
-                .saturating_add(i64::from(s[i] - b'0'));
-            i += 1;
-        }
-        if i == exp_start {
-            i = save;
-            orig_exp = 0;
-        } else if eneg {
-            orig_exp = -orig_exp;
-        }
-    }
-
-    if ndig == 0 {
-        return Some((LongDouble::zero(neg), i, false));
-    }
-    let mut p10 = orig_exp.saturating_sub(frac_digits);
-    if sticky_tail {
-        digits[ndig] = b'1';
-        ndig += 1;
-        p10 = p10.saturating_sub(1);
-    }
-    if p10 > 10_000 {
-        return Some((LongDouble::infinity(neg), i, true));
-    }
-    if p10 < -10_000 {
-        return Some((LongDouble::zero(neg), i, true));
-    }
-    let (val, range_err) = dec_to_ldbl(&digits[..ndig], p10 as i32, neg);
-    Some((val, i, range_err))
 }
 
 /// Parsed `LongDouble` result from a byte slice.
@@ -851,76 +545,34 @@ pub struct ParsedLdbl {
     pub consumed: usize,
     /// Optional `errno` (`ERANGE` on overflow/underflow).
     pub errno: Option<c_int>,
+    /// IEEE status of the conversion.
+    pub status: FpStatus,
 }
 
 /// Parses a `long double` from a byte slice according to C11 `strtold`.
 pub fn parse_ldbl_slice(bytes: &[u8]) -> ParsedLdbl {
-    let mut i = 0usize;
-    while i < bytes.len() && is_c_space(bytes[i]) {
-        i += 1;
-    }
-    let mut neg = false;
-    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
-        neg = bytes[i] == b'-';
-        i += 1;
-    }
+    parse_ldbl_with(bytes, RoundMode::ToNearest, &NumFormat::C, false)
+}
 
-    let rest = &bytes[i..];
-    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"inf") {
-        let adv = if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"infinity") {
-            8
-        } else {
-            3
-        };
-        return ParsedLdbl {
-            value: LongDouble::infinity(neg),
-            consumed: i + adv,
-            errno: None,
-        };
-    }
-
-    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"nan") {
-        let mut adv = 3usize;
-        if rest.get(3) == Some(&b'(') {
-            let mut j = 4usize;
-            while j < rest.len() && (rest[j].is_ascii_alphanumeric() || rest[j] == b'_') {
-                j += 1;
-            }
-            if j < rest.len() && rest[j] == b')' {
-                adv = j + 1;
-            }
-        }
-        return ParsedLdbl {
-            value: LongDouble::nan(neg),
-            consumed: i + adv,
-            errno: None,
-        };
-    }
-
-    if rest.len() >= 2
-        && rest[0] == b'0'
-        && (rest[1] == b'x' || rest[1] == b'X')
-        && let Some((val, consumed, range_err)) = parse_hex_ldbl(&rest[2..], neg)
-    {
-        return ParsedLdbl {
-            value: val,
-            consumed: i + 2 + consumed,
-            errno: range_err.then_some(ERANGE),
-        };
-    }
-
-    if let Some((val, consumed, range_err)) = parse_dec_ldbl(rest, neg) {
-        return ParsedLdbl {
-            value: val,
-            consumed: i + consumed,
-            errno: range_err.then_some(ERANGE),
-        };
-    }
-
+/// Parses a `long double` under rounding mode `mode` and locale number syntax `nf`.
+pub fn parse_ldbl_with(
+    bytes: &[u8],
+    mode: RoundMode,
+    nf: &NumFormat<'_>,
+    group: bool,
+) -> ParsedLdbl {
+    let c = convert(bytes, &LDBL, mode, nf, group);
+    let (value, status) = match &c.class {
+        Class::None => (LongDouble::zero(false), FpStatus::NONE),
+        Class::Nan(neg) => (LongDouble::nan(*neg), FpStatus::NONE),
+        Class::Inf(neg) => (LongDouble::infinity(*neg), FpStatus::NONE),
+        Class::Number(o) => (ldbl_from_outcome(o), FpStatus::of(o)),
+    };
     ParsedLdbl {
-        value: LongDouble::zero(false),
-        consumed: 0,
-        errno: None,
+        value,
+        consumed: c.consumed,
+        errno: status.errno(),
+        status,
     }
 }
 
@@ -936,5 +588,94 @@ mod tests {
         let r = parse_f64_slice(&big);
         assert!(r.value.is_infinite());
         assert_eq!(r.errno, Some(ERANGE));
+    }
+
+    #[test]
+    fn strtod_subnormal_round_trip_does_not_panic() {
+        // Long subnormal input from glibc `tst-strtod-round` (wide variant).
+        let s = b"-3.50324616081204267730932395822479032820065485469128942939267070972447770671465150371659547090530395507812501e-45";
+        let d = parse_f64_slice(s);
+        let f = parse_f32_slice(s);
+        let l = parse_ldbl_slice(s);
+        assert_eq!(d.consumed, s.len());
+        assert_eq!(f.consumed, s.len());
+        assert_eq!(l.consumed, s.len());
+        assert!(d.value < 0.0 && f.value < 0.0);
+    }
+
+    #[test]
+    fn decimal_matches_hardware_rounding() {
+        for text in [
+            "0.1",
+            "3.14159265358979323846",
+            "1e22",
+            "1e23",
+            "123456789012345678901234567890",
+            "4.9406564584124654e-324",
+            "2.2250738585072011e-308",
+            "1.7976931348623157e308",
+            "8.5e-5",
+            "0.30000000000000004",
+            "9007199254740993",
+            "1.0000000000000002220446049250313e0",
+        ] {
+            let ours = parse_f64_slice(text.as_bytes());
+            let expected: f64 = text.parse().unwrap();
+            assert_eq!(ours.value.to_bits(), expected.to_bits(), "{text}");
+            assert_eq!(ours.consumed, text.len());
+        }
+        for text in ["0.1", "1e-45", "3.4028235e38", "16777217", "1.17549435e-38"] {
+            let ours = parse_f32_slice(text.as_bytes());
+            let expected: f32 = text.parse().unwrap();
+            assert_eq!(ours.value.to_bits(), expected.to_bits(), "{text}");
+        }
+    }
+
+    #[test]
+    fn status_flags_follow_glibc() {
+        let r = parse_f64_slice(b"0.1");
+        assert!(r.status.inexact && r.errno.is_none());
+        let r = parse_f64_slice(b"0.5");
+        assert!(!r.status.inexact);
+        let r = parse_f64_slice(b"1e-400");
+        assert!(r.status.underflow && r.errno == Some(ERANGE));
+        let r = parse_f64_slice(b"4.9406564584124654e-324");
+        assert!(r.status.underflow, "inexact subnormal underflows");
+        let r = parse_f64_slice(b"0x1p-1074");
+        assert!(!r.status.underflow && r.errno.is_none(), "exact subnormal");
+    }
+
+    #[test]
+    fn rounding_modes_apply() {
+        let nf = NumFormat::C;
+        let down = parse_f64_with(b"0.1", RoundMode::Downward, &nf, false).value;
+        let up = parse_f64_with(b"0.1", RoundMode::Upward, &nf, false).value;
+        assert!(down < 0.1 && up >= 0.1 && down < up);
+        let zero = parse_f64_with(b"-0.1", RoundMode::TowardZero, &nf, false).value;
+        assert!(zero > -0.1);
+    }
+
+    #[test]
+    fn locale_radix_and_grouping() {
+        let nf = NumFormat {
+            radix: b",",
+            thousands: b".",
+            grouping: &[3, 3],
+        };
+        let r = parse_f64_with(b"1,5", RoundMode::ToNearest, &nf, false);
+        assert_eq!((r.value, r.consumed), (1.5, 3));
+        let r = parse_f64_with(b"1.500", RoundMode::ToNearest, &nf, true);
+        assert_eq!((r.value, r.consumed), (1500.0, 5));
+        // Without the grouping flag the separator ends the number.
+        let r = parse_f64_with(b"1.500", RoundMode::ToNearest, &nf, false);
+        assert_eq!((r.value, r.consumed), (1.0, 1));
+        let r = parse_f64_with(
+            b"36.893.488.147.419.103.232",
+            RoundMode::ToNearest,
+            &nf,
+            true,
+        );
+        assert_eq!(r.consumed, 26);
+        assert!((r.value - 36893488147419103232.0).abs() < 1.0);
     }
 }

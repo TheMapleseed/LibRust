@@ -243,8 +243,14 @@ pub fn mbrtowc_slice_codeset(
             }
             *state = mbstate_t::default();
             let b = bytes[0];
-            if b == 0 { return MbDecode::Nul; }
-            if b < 0x80 { MbDecode::Char(1, u32::from(b)) } else { MbDecode::Invalid }
+            if b == 0 {
+                return MbDecode::Nul;
+            }
+            if b < 0x80 {
+                MbDecode::Char(1, u32::from(b))
+            } else {
+                MbDecode::Invalid
+            }
         }
         Codeset::Iso8859_1 => {
             if bytes.is_empty() {
@@ -252,7 +258,9 @@ pub fn mbrtowc_slice_codeset(
             }
             *state = mbstate_t::default();
             let b = bytes[0];
-            if b == 0 { return MbDecode::Nul; }
+            if b == 0 {
+                return MbDecode::Nul;
+            }
             MbDecode::Char(1, u32::from(b)) // Latin-1: direct Unicode mapping
         }
         Codeset::Iso8859_2 => {
@@ -261,7 +269,9 @@ pub fn mbrtowc_slice_codeset(
             }
             *state = mbstate_t::default();
             let b = bytes[0];
-            if b == 0 { return MbDecode::Nul; }
+            if b == 0 {
+                return MbDecode::Nul;
+            }
             MbDecode::Char(1, crate::iconv::iso8859_2_lookup(b))
         }
         Codeset::Iso8859_9 => {
@@ -270,7 +280,9 @@ pub fn mbrtowc_slice_codeset(
             }
             *state = mbstate_t::default();
             let b = bytes[0];
-            if b == 0 { return MbDecode::Nul; }
+            if b == 0 {
+                return MbDecode::Nul;
+            }
             MbDecode::Char(1, crate::iconv::iso8859_9_lookup(b))
         }
         Codeset::EucJp => decode_euc_jp(state, bytes),

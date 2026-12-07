@@ -107,9 +107,7 @@ pub unsafe extern "C" fn purelibc_getcontext_save_mask(ucp: *mut u8) {
     let mut kold: u64 = 0;
     // rt_sigprocmask(SIG_BLOCK, NULL, &kold, 8) — with NULL set, this is a pure read.
     // SAFETY: `kold` is a local stack variable.
-    let raw = unsafe {
-        syscall4(nr::RT_SIGPROCMASK, 0, 0, (&raw mut kold) as usize, 8)
-    };
+    let raw = unsafe { syscall4(nr::RT_SIGPROCMASK, 0, 0, (&raw mut kold) as usize, 8) };
     if decode(raw).is_ok() {
         // SAFETY: `sigmask_ptr` is writable per caller contract.
         unsafe {

@@ -88,22 +88,30 @@ fn decode_utf8(bytes: &[u8]) -> (u32, usize) {
 /// written or 0 on failure (invalid codepoint or buffer too small).
 fn encode_utf8(buf: &mut [u8], cp: u32) -> usize {
     if cp < 0x80 {
-        if buf.is_empty() { return 0; }
+        if buf.is_empty() {
+            return 0;
+        }
         buf[0] = cp as u8;
         1
     } else if cp < 0x800 {
-        if buf.len() < 2 { return 0; }
+        if buf.len() < 2 {
+            return 0;
+        }
         buf[0] = 0xC0 | (cp >> 6) as u8;
         buf[1] = 0x80 | (cp & 0x3F) as u8;
         2
     } else if cp < 0x10000 {
-        if buf.len() < 3 { return 0; }
+        if buf.len() < 3 {
+            return 0;
+        }
         buf[0] = 0xE0 | (cp >> 12) as u8;
         buf[1] = 0x80 | ((cp >> 6) & 0x3F) as u8;
         buf[2] = 0x80 | (cp & 0x3F) as u8;
         3
     } else if cp <= 0x10FFFF {
-        if buf.len() < 4 { return 0; }
+        if buf.len() < 4 {
+            return 0;
+        }
         buf[0] = 0xF0 | (cp >> 18) as u8;
         buf[1] = 0x80 | ((cp >> 12) & 0x3F) as u8;
         buf[2] = 0x80 | ((cp >> 6) & 0x3F) as u8;
@@ -141,7 +149,12 @@ pub unsafe extern "C" fn mbrtoc32(
     // Null `s` → reset state (stateless for UTF-8).
     if s.is_null() {
         // SAFETY: `state_ptr` is valid.
-        unsafe { *state_ptr = mbstate_t { __count: 0, __value: 0 } };
+        unsafe {
+            *state_ptr = mbstate_t {
+                __count: 0,
+                __value: 0,
+            }
+        };
         return 0;
     }
 

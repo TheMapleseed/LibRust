@@ -4,7 +4,7 @@ use core::ffi::c_int;
 
 use pure_syscall::{nr, syscall1, syscall2};
 
-use crate::errno::{set_errno, EINVAL};
+use crate::errno::{EINVAL, set_errno};
 use crate::types::{clockid_t, timeval};
 
 /// Kernel `struct timex` (Linux LP64 layout used by `adjtimex(2)`).

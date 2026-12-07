@@ -8,15 +8,19 @@
 extern "C" {
 #endif
 
-typedef struct {
+/* Same type structure and field names as glibc: `jmp_buf` is an array of one
+   `struct __jmp_buf_tag`, whose register area is `__jmpbuf`. */
+struct __jmp_buf_tag {
 #if defined(__aarch64__)
-    unsigned long __regs[22];
+    long long __jmpbuf[22];
 #else
-    unsigned long __regs[8];
+    long __jmpbuf[8];
 #endif
-    long __mask_was_saved;
+    int __mask_was_saved;
     sigset_t __saved_mask;
-} jmp_buf[1];
+};
+
+typedef struct __jmp_buf_tag jmp_buf[1];
 
 typedef jmp_buf sigjmp_buf;
 

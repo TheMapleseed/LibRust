@@ -161,6 +161,8 @@ pub mod nr {
     pub const UMASK: usize = 95;
     /// `gettimeofday(2)`.
     pub const GETTIMEOFDAY: usize = 96;
+    /// `settimeofday(2)`.
+    pub const SETTIMEOFDAY: usize = 164;
     /// `getrusage(2)`.
     pub const GETRUSAGE: usize = 98;
     /// `times(2)`.

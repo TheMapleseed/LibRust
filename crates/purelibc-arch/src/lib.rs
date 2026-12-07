@@ -13,6 +13,7 @@ extern crate std;
 pub mod crt;
 pub mod fenv;
 pub mod ldbl;
+pub mod numfmt;
 pub mod setjmp;
 pub mod sigreturn;
 pub mod syscall_asm;

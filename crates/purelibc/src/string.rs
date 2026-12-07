@@ -12,8 +12,9 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use purelibc_core::errno::error_message;
 use purelibc_core::signal::format_signal_text;
 use purelibc_core::string::{
-    PathSlice, basename_plan, casecmp_bytes, casecmp_bytes_n, cmp_bytes, cmp_bytes_n, dirname_plan,
-    memmem_offset, strcasestr_offset, strcspn_bytes, strspn_bytes, strverscmp_bytes, write_unknown,
+    PathSlice, basename_plan, casecmp_bytes_by, casecmp_bytes_n_by, cmp_bytes, cmp_bytes_n,
+    dirname_plan, memmem_offset, strcasestr_offset_by, strcspn_bytes, strspn_bytes,
+    strverscmp_bytes, write_unknown,
 };
 
 use crate::errno::{EINVAL, ERANGE};
@@ -22,7 +23,6 @@ use crate::malloc::malloc;
 use crate::types::size_t;
 
 static STRTOK_STATE: AtomicPtr<c_char> = AtomicPtr::new(null_mut());
-static STRERROR_BUF: SyncCell<[c_char; 128]> = SyncCell::new([0; 128]);
 static STRSIGNAL_BUF: SyncCell<[c_char; 64]> = SyncCell::new([0; 64]);
 
 /// Copies `n` bytes from `src` to `dest`. The regions must not overlap.
@@ -466,10 +466,8 @@ pub unsafe extern "C" fn strxfrm_l(
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn strcasecmp(a: *const c_char, b: *const c_char) -> c_int {
     // SAFETY: both strings are NUL-terminated per caller's contract.
-    casecmp_bytes(
-        unsafe { CStr::from_ptr(a) }.to_bytes(),
-        unsafe { CStr::from_ptr(b) }.to_bytes(),
-    )
+    let (sa, sb) = unsafe { (CStr::from_ptr(a).to_bytes(), CStr::from_ptr(b).to_bytes()) };
+    casecmp_bytes_by(sa, sb, crate::ctype::active_lower())
 }
 
 /// Locale-parameterized `strcasecmp_l`.
@@ -481,10 +479,18 @@ pub unsafe extern "C" fn strcasecmp(a: *const c_char, b: *const c_char) -> c_int
 pub unsafe extern "C" fn strcasecmp_l(
     a: *const c_char,
     b: *const c_char,
-    _loc: crate::locale::locale_t,
+    loc: crate::locale::locale_t,
 ) -> c_int {
-    // SAFETY: forwarded to `strcasecmp`.
-    unsafe { strcasecmp(a, b) }
+    // SAFETY: both strings are NUL-terminated and `loc` is null, `LC_GLOBAL_LOCALE` or a
+    // valid `locale_t`, per the caller's contract.
+    let (sa, sb, lower) = unsafe {
+        (
+            CStr::from_ptr(a).to_bytes(),
+            CStr::from_ptr(b).to_bytes(),
+            crate::ctype::locale_lower(loc),
+        )
+    };
+    casecmp_bytes_by(sa, sb, lower)
 }
 
 /// Bounded case-insensitive string comparison (`<strings.h>`).
@@ -508,7 +514,7 @@ pub unsafe extern "C" fn strncasecmp(a: *const c_char, b: *const c_char, n: size
         // SAFETY: `b` is readable for `lb` bytes.
         unsafe { core::slice::from_raw_parts(b.cast::<u8>(), lb) }
     };
-    casecmp_bytes_n(sa, sb, n)
+    casecmp_bytes_n_by(sa, sb, n, crate::ctype::active_lower())
 }
 
 /// Locale-parameterized `strncasecmp_l`.
@@ -521,10 +527,18 @@ pub unsafe extern "C" fn strncasecmp_l(
     a: *const c_char,
     b: *const c_char,
     n: size_t,
-    _loc: crate::locale::locale_t,
+    loc: crate::locale::locale_t,
 ) -> c_int {
-    // SAFETY: forwarded to `strncasecmp`.
-    unsafe { strncasecmp(a, b, n) }
+    // SAFETY: `strnlen` stops at `n` or NUL, so each slice covers readable bytes only;
+    // `loc` is null, `LC_GLOBAL_LOCALE` or a valid `locale_t` per the caller's contract.
+    let (sa, sb, lower) = unsafe {
+        (
+            core::slice::from_raw_parts(a.cast::<u8>(), strnlen(a, n)),
+            core::slice::from_raw_parts(b.cast::<u8>(), strnlen(b, n)),
+            crate::ctype::locale_lower(loc),
+        )
+    };
+    casecmp_bytes_n_by(sa, sb, n, lower)
 }
 
 /// Copies NUL-terminated string `src` to `dest`, returning a pointer to the NUL terminator.
@@ -884,7 +898,7 @@ pub unsafe extern "C" fn strcasestr(haystack: *const c_char, needle: *const c_ch
     let h = unsafe { CStr::from_ptr(haystack) }.to_bytes();
     // SAFETY: as above.
     let n = unsafe { CStr::from_ptr(needle) }.to_bytes();
-    match strcasestr_offset(h, n) {
+    match strcasestr_offset_by(h, n, crate::ctype::active_lower()) {
         // SAFETY: `idx <= h.len()`, within `haystack`.
         Some(idx) => unsafe { haystack.add(idx) }.cast_mut(),
         None => null_mut(),
@@ -1090,7 +1104,11 @@ pub unsafe extern "C" fn __xpg_strerror_r(
 ///
 /// `buf` must be valid for writes of `buflen` bytes.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn strerror_r(errnum: c_int, buf: *mut c_char, buflen: size_t) -> *mut c_char {
+pub unsafe extern "C" fn strerror_r(
+    errnum: c_int,
+    buf: *mut c_char,
+    buflen: size_t,
+) -> *mut c_char {
     if let Some(msg) = error_message(errnum) {
         return msg.as_ptr().cast_mut();
     }
@@ -1102,19 +1120,62 @@ pub unsafe extern "C" fn strerror_r(errnum: c_int, buf: *mut c_char, buflen: siz
 /// Returns a human-readable string describing `errnum`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn strerror(errnum: c_int) -> *mut c_char {
-    let buf_ptr = STRERROR_BUF.as_ptr().cast::<c_char>();
-    // SAFETY: `STRERROR_BUF` is a 128-byte static buffer per C standard.
     // `strerror` reports an unknown `errnum` in its text only; it must not change `errno`
-    // (glibc string/test-strerror-errno.c), so the `EINVAL` status from `__xpg_strerror_r`
-    // is deliberately ignored here.
-    let _ = unsafe { __xpg_strerror_r(errnum, buf_ptr, 128) };
-    buf_ptr
+    // (glibc string/test-strerror-errno.c).
+    match error_message(errnum) {
+        Some(msg) => msg.as_ptr().cast_mut(),
+        None => unknown_error_text(errnum),
+    }
 }
 
 /// Locale-parameterized `strerror_l`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn strerror_l(errnum: c_int, _loc: crate::locale::locale_t) -> *mut c_char {
     strerror(errnum)
+}
+
+/// Releases the per-thread `strerror` buffer of thread `tid` (thread exit).
+pub(crate) fn release_thread_strerror(tid: c_int) {
+    let old = purelibc_core::errno::swap_thread_aux(tid, null_mut());
+    if !old.is_null() {
+        // SAFETY: `old` came from `crate::interpose::malloc` in `unknown_error_text`
+        // and was just detached from the thread slot, so we are its sole owner.
+        unsafe { crate::interpose::free(old.cast()) };
+    }
+}
+
+/// `"Unknown error N"` for an unrecognised `errnum`, in a buffer owned by the
+/// calling thread and valid until its next unknown-error `strerror` call
+/// (glibc `string/strerror_l.c`). If memory is exhausted the number is dropped
+/// and the static string `"Unknown error"` is returned instead.
+fn unknown_error_text(errnum: c_int) -> *mut c_char {
+    let mut tmp = [0u8; 96];
+    let n = write_unknown(&mut tmp, b"Unknown error ", errnum);
+    // The caller's `errno` must survive: a program-supplied `malloc` is free to set
+    // it (glibc string/test-strerror-errno.c). Restored on every exit path below.
+    let errno_slot = crate::errno::__errno_location();
+    // SAFETY: `__errno_location` returns this thread's live errno slot.
+    let saved_errno = unsafe { errno_slot.read() };
+    // SAFETY: plain allocation of `n + 1` bytes; the result is checked below.
+    let p = unsafe { crate::interpose::malloc(n + 1) }.cast::<u8>();
+    if p.is_null() {
+        // SAFETY: same slot as above.
+        unsafe { errno_slot.write(saved_errno) };
+        return c"Unknown error".as_ptr().cast_mut();
+    }
+    // SAFETY: `p` holds `n + 1` writable bytes and `tmp` holds at least `n`.
+    unsafe {
+        ptr::copy_nonoverlapping(tmp.as_ptr(), p, n);
+        *p.add(n) = 0;
+    }
+    let old = purelibc_core::errno::swap_thread_aux(crate::unistd::gettid(), p);
+    if !old.is_null() {
+        // SAFETY: `old` is the previous buffer from this function, now detached.
+        unsafe { crate::interpose::free(old.cast()) };
+    }
+    // SAFETY: same slot as above.
+    unsafe { errno_slot.write(saved_errno) };
+    p.cast()
 }
 
 /// GNU `strerrorname_np`: the symbolic errno name (for example `"EINVAL"`), or NULL

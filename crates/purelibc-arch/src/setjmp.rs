@@ -19,7 +19,8 @@ use purelibc_core::types::sigset_t;
 #[derive(Clone, Copy)]
 pub struct jmp_buf {
     regs: [u64; 8],
-    mask_was_saved: i64,
+    mask_was_saved: i32,
+    _pad: i32,
     saved_mask: sigset_t,
 }
 
@@ -29,7 +30,8 @@ pub struct jmp_buf {
 #[derive(Clone, Copy)]
 pub struct jmp_buf {
     regs: [u64; 22],
-    mask_was_saved: i64,
+    mask_was_saved: i32,
+    _pad: i32,
     saved_mask: sigset_t,
 }
 
@@ -73,7 +75,7 @@ global_asm!(
     "xor rdx, qword ptr fs:[0x30]",
     "rol rdx, 0x11",
     "mov [rdi + 56], rdx",
-    "mov qword ptr [rdi + 64], 0",
+    "mov dword ptr [rdi + 64], 0",
     "xor eax, eax",
     "ret",
 
@@ -96,7 +98,7 @@ global_asm!(
     "mov [rdi + 56], rdx",
     "test esi, esi",
     "jnz 1f",
-    "mov qword ptr [rdi + 64], 0",
+    "mov dword ptr [rdi + 64], 0",
     "xor eax, eax",
     "ret",
     "1:",
@@ -137,7 +139,7 @@ global_asm!(
     ".globl purelibc_siglongjmp",
     ".type purelibc_siglongjmp,@function",
     "purelibc_siglongjmp:",
-    "cmp qword ptr [rdi + 64], 0",
+    "cmp dword ptr [rdi + 64], 0",
     "je purelibc_longjmp",
     "mov rbx, rdi",
     "mov r12d, esi",
@@ -177,7 +179,7 @@ global_asm!(
     "stp d10, d11, [x0, #120]",
     "stp d12, d13, [x0, #136]",
     "stp d14, d15, [x0, #152]",
-    "str xzr, [x0, #176]",
+    "str wzr, [x0, #176]",
     "mov x0, #0",
     "ret",
 
@@ -204,7 +206,7 @@ global_asm!(
     "stp d12, d13, [x0, #136]",
     "stp d14, d15, [x0, #152]",
     "cbnz w1, 1f",
-    "str xzr, [x0, #176]",
+    "str wzr, [x0, #176]",
     "mov x0, #0",
     "ret",
     "1:",
@@ -248,7 +250,7 @@ global_asm!(
     ".globl purelibc_siglongjmp",
     ".type purelibc_siglongjmp,%function",
     "purelibc_siglongjmp:",
-    "ldr x2, [x0, #176]",
+    "ldr w2, [x0, #176]",
     "cbz x2, purelibc_longjmp",
     "mov x19, x0",
     "mov w20, w1",

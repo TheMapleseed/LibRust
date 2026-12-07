@@ -370,6 +370,37 @@ pub extern "C" fn fegetround() -> c_int {
     arch::hw_getround()
 }
 
+/// The current rounding direction as the portable [`RoundMode`](purelibc_core::math::RoundMode).
+#[inline]
+pub fn current_round_mode() -> purelibc_core::math::RoundMode {
+    use purelibc_core::math::RoundMode;
+    match fegetround() {
+        FE_DOWNWARD => RoundMode::Downward,
+        FE_UPWARD => RoundMode::Upward,
+        FE_TOWARDZERO => RoundMode::TowardZero,
+        _ => RoundMode::ToNearest,
+    }
+}
+
+/// Raises the IEEE exceptions a string-to-float conversion reported, the way
+/// glibc's `strtod` family does: overflow and underflow always come with
+/// `FE_INEXACT`.
+pub fn raise_conversion_flags(status: purelibc_core::strtod::FpStatus) {
+    let mut excepts = 0;
+    if status.overflow {
+        excepts |= FE_OVERFLOW | FE_INEXACT;
+    }
+    if status.underflow {
+        excepts |= FE_UNDERFLOW | FE_INEXACT;
+    }
+    if status.inexact {
+        excepts |= FE_INEXACT;
+    }
+    if excepts != 0 {
+        feraiseexcept(excepts);
+    }
+}
+
 /// Sets the IEEE rounding direction (`fesetround`). Returns `0` on success, non-zero otherwise.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fesetround(round: c_int) -> c_int {

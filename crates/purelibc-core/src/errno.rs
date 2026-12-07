@@ -1,46 +1,63 @@
 //! Linux error number constants (`<errno.h>`), atomic `errno` storage, and message lookup.
 
 use core::ffi::{CStr, c_int};
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 
 const ERRNO_SLOTS: usize = 4096;
 const ERRNO_MASK: usize = ERRNO_SLOTS - 1;
 const TOMBSTONE_TID: c_int = -1;
 
+/// Per-thread storage: the `errno` value plus one opaque auxiliary pointer that
+/// the C library uses for lazily allocated per-thread buffers (for example the
+/// `strerror` text of an unknown error number).
+struct ThreadCell {
+    err: AtomicI32,
+    aux: AtomicPtr<u8>,
+}
+
+impl ThreadCell {
+    const fn new() -> Self {
+        Self {
+            err: AtomicI32::new(0),
+            aux: AtomicPtr::new(core::ptr::null_mut()),
+        }
+    }
+}
+
 struct ErrnoSlot {
     tid: AtomicI32,
-    err: AtomicI32,
+    cell: ThreadCell,
 }
 
 impl ErrnoSlot {
     const fn new() -> Self {
         Self {
             tid: AtomicI32::new(0),
-            err: AtomicI32::new(0),
+            cell: ThreadCell::new(),
         }
     }
 }
 
 static MAIN_TID: AtomicI32 = AtomicI32::new(0);
-static MAIN_ERRNO: AtomicI32 = AtomicI32::new(0);
-static FALLBACK_ERRNO: AtomicI32 = AtomicI32::new(0);
+static MAIN_CELL: ThreadCell = ThreadCell::new();
+static FALLBACK_CELL: ThreadCell = ThreadCell::new();
 static ERRNO_TABLE: [ErrnoSlot; ERRNO_SLOTS] = [const { ErrnoSlot::new() }; ERRNO_SLOTS];
 
 #[inline]
-fn slot_for_tid(tid: c_int) -> &'static AtomicI32 {
+fn slot_for_tid(tid: c_int) -> &'static ThreadCell {
     if tid <= 0 {
-        return &MAIN_ERRNO;
+        return &MAIN_CELL;
     }
     let main = MAIN_TID.load(Ordering::Acquire);
     if main == tid {
-        return &MAIN_ERRNO;
+        return &MAIN_CELL;
     }
     if main == 0
         && MAIN_TID
             .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     {
-        return &MAIN_ERRNO;
+        return &MAIN_CELL;
     }
 
     let start = ((tid as u32).wrapping_mul(2_654_435_761) as usize) & ERRNO_MASK;
@@ -50,7 +67,7 @@ fn slot_for_tid(tid: c_int) -> &'static AtomicI32 {
         let idx = (start + step) & ERRNO_MASK;
         let cur = ERRNO_TABLE[idx].tid.load(Ordering::Acquire);
         if cur == tid {
-            return &ERRNO_TABLE[idx].err;
+            return &ERRNO_TABLE[idx].cell;
         }
         if cur == TOMBSTONE_TID && first_reusable.is_none() {
             first_reusable = Some(idx);
@@ -66,8 +83,8 @@ fn slot_for_tid(tid: c_int) -> &'static AtomicI32 {
                 .compare_exchange(expected, tid, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                ERRNO_TABLE[target].err.store(0, Ordering::Release);
-                return &ERRNO_TABLE[target].err;
+                ERRNO_TABLE[target].cell.err.store(0, Ordering::Release);
+                return &ERRNO_TABLE[target].cell;
             }
             return claim_after_race(tid, start);
         }
@@ -79,19 +96,19 @@ fn slot_for_tid(tid: c_int) -> &'static AtomicI32 {
             .compare_exchange(TOMBSTONE_TID, tid, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     {
-        ERRNO_TABLE[idx].err.store(0, Ordering::Release);
-        return &ERRNO_TABLE[idx].err;
+        ERRNO_TABLE[idx].cell.err.store(0, Ordering::Release);
+        return &ERRNO_TABLE[idx].cell;
     }
 
-    &FALLBACK_ERRNO
+    &FALLBACK_CELL
 }
 
-fn claim_after_race(tid: c_int, start: usize) -> &'static AtomicI32 {
+fn claim_after_race(tid: c_int, start: usize) -> &'static ThreadCell {
     for step in 0..ERRNO_SLOTS {
         let idx = (start + step) & ERRNO_MASK;
         let cur = ERRNO_TABLE[idx].tid.load(Ordering::Acquire);
         if cur == tid {
-            return &ERRNO_TABLE[idx].err;
+            return &ERRNO_TABLE[idx].cell;
         }
         if (cur == 0 || cur == TOMBSTONE_TID)
             && ERRNO_TABLE[idx]
@@ -99,11 +116,11 @@ fn claim_after_race(tid: c_int, start: usize) -> &'static AtomicI32 {
                 .compare_exchange(cur, tid, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            ERRNO_TABLE[idx].err.store(0, Ordering::Release);
-            return &ERRNO_TABLE[idx].err;
+            ERRNO_TABLE[idx].cell.err.store(0, Ordering::Release);
+            return &ERRNO_TABLE[idx].cell;
         }
     }
-    &FALLBACK_ERRNO
+    &FALLBACK_CELL
 }
 
 /// Releases the thread-local `errno` slot owned by `tid` upon thread exit.
@@ -119,7 +136,11 @@ pub fn release_errno_for(tid: c_int) {
             return;
         }
         if cur == tid {
-            ERRNO_TABLE[idx].err.store(0, Ordering::Release);
+            ERRNO_TABLE[idx].cell.err.store(0, Ordering::Release);
+            ERRNO_TABLE[idx]
+                .cell
+                .aux
+                .store(core::ptr::null_mut(), Ordering::Release);
             let next = (idx + 1) & ERRNO_MASK;
             let replacement = if ERRNO_TABLE[next].tid.load(Ordering::Acquire) == 0 {
                 0
@@ -132,40 +153,47 @@ pub fn release_errno_for(tid: c_int) {
     }
 }
 
+/// Atomically replaces thread `tid`'s auxiliary buffer pointer and returns the
+/// previous one (null when none). The caller owns the returned allocation.
+#[inline]
+pub fn swap_thread_aux(tid: c_int, new: *mut u8) -> *mut u8 {
+    slot_for_tid(tid).aux.swap(new, Ordering::AcqRel)
+}
+
 /// Stores `value` as the error number for thread `tid`.
 #[inline]
 pub fn set_errno_for(tid: c_int, value: c_int) {
-    slot_for_tid(tid).store(value, Ordering::Relaxed);
+    slot_for_tid(tid).err.store(value, Ordering::Relaxed);
 }
 
 /// Reads the current error number for thread `tid`.
 #[inline]
 pub fn get_errno_for(tid: c_int) -> c_int {
-    slot_for_tid(tid).load(Ordering::Relaxed)
+    slot_for_tid(tid).err.load(Ordering::Relaxed)
 }
 
 /// Returns the mutable pointer to thread `tid`'s `errno` storage (`__errno_location`).
 #[inline]
 pub fn errno_ptr_for(tid: c_int) -> *mut c_int {
-    slot_for_tid(tid).as_ptr()
+    slot_for_tid(tid).err.as_ptr()
 }
 
 /// Stores `value` as the current error number (main/fallback slot).
 #[inline]
 pub fn set_errno(value: c_int) {
-    MAIN_ERRNO.store(value, Ordering::Relaxed);
+    MAIN_CELL.err.store(value, Ordering::Relaxed);
 }
 
 /// Reads the current error number (main/fallback slot).
 #[inline]
 pub fn get_errno() -> c_int {
-    MAIN_ERRNO.load(Ordering::Relaxed)
+    MAIN_CELL.err.load(Ordering::Relaxed)
 }
 
 /// Returns the mutable pointer to the main `errno` storage.
 #[inline]
 pub fn errno_ptr() -> *mut c_int {
-    MAIN_ERRNO.as_ptr()
+    MAIN_CELL.err.as_ptr()
 }
 
 /// Operation not permitted.
@@ -452,22 +480,137 @@ pub fn error_name(errnum: c_int) -> Option<&'static [u8]> {
         };
     }
     names!(
-        EPERM, ENOENT, ESRCH, EINTR, EIO, ENXIO, E2BIG, ENOEXEC, EBADF, ECHILD, EAGAIN,
-        ENOMEM, EACCES, EFAULT, ENOTBLK, EBUSY, EEXIST, EXDEV, ENODEV, ENOTDIR, EISDIR,
-        EINVAL, ENFILE, EMFILE, ENOTTY, ETXTBSY, EFBIG, ENOSPC, ESPIPE, EROFS, EMLINK,
-        EPIPE, EDOM, ERANGE, EDEADLK, ENAMETOOLONG, ENOLCK, ENOSYS, ENOTEMPTY, ELOOP,
-        ENOMSG, EIDRM, ECHRNG, EL2NSYNC, EL3HLT, EL3RST, ELNRNG, EUNATCH, ENOCSI, EL2HLT,
-        EBADE, EBADR, EXFULL, ENOANO, EBADRQC, EBADSLT, EBFONT, ENOSTR, ENODATA, ETIME,
-        ENOSR, ENONET, ENOPKG, EREMOTE, ENOLINK, EADV, ESRMNT, ECOMM, EPROTO, EMULTIHOP,
-        EDOTDOT, EBADMSG, EOVERFLOW, ENOTUNIQ, EBADFD, EREMCHG, ELIBACC, ELIBBAD, ELIBSCN,
-        ELIBMAX, ELIBEXEC, EILSEQ, ERESTART, ESTRPIPE, EUSERS, ENOTSOCK, EDESTADDRREQ,
-        EMSGSIZE, EPROTOTYPE, ENOPROTOOPT, EPROTONOSUPPORT, ESOCKTNOSUPPORT, EOPNOTSUPP,
-        EPFNOSUPPORT, EAFNOSUPPORT, EADDRINUSE, EADDRNOTAVAIL, ENETDOWN, ENETUNREACH,
-        ENETRESET, ECONNABORTED, ECONNRESET, ENOBUFS, EISCONN, ENOTCONN, ESHUTDOWN,
-        ETOOMANYREFS, ETIMEDOUT, ECONNREFUSED, EHOSTDOWN, EHOSTUNREACH, EALREADY,
-        EINPROGRESS, ESTALE, EUCLEAN, ENOTNAM, ENAVAIL, EISNAM, EREMOTEIO, EDQUOT,
-        ENOMEDIUM, EMEDIUMTYPE, ECANCELED, ENOKEY, EKEYEXPIRED, EKEYREVOKED, EKEYREJECTED,
-        EOWNERDEAD, ENOTRECOVERABLE, ERFKILL, EHWPOISON,
+        EPERM,
+        ENOENT,
+        ESRCH,
+        EINTR,
+        EIO,
+        ENXIO,
+        E2BIG,
+        ENOEXEC,
+        EBADF,
+        ECHILD,
+        EAGAIN,
+        ENOMEM,
+        EACCES,
+        EFAULT,
+        ENOTBLK,
+        EBUSY,
+        EEXIST,
+        EXDEV,
+        ENODEV,
+        ENOTDIR,
+        EISDIR,
+        EINVAL,
+        ENFILE,
+        EMFILE,
+        ENOTTY,
+        ETXTBSY,
+        EFBIG,
+        ENOSPC,
+        ESPIPE,
+        EROFS,
+        EMLINK,
+        EPIPE,
+        EDOM,
+        ERANGE,
+        EDEADLK,
+        ENAMETOOLONG,
+        ENOLCK,
+        ENOSYS,
+        ENOTEMPTY,
+        ELOOP,
+        ENOMSG,
+        EIDRM,
+        ECHRNG,
+        EL2NSYNC,
+        EL3HLT,
+        EL3RST,
+        ELNRNG,
+        EUNATCH,
+        ENOCSI,
+        EL2HLT,
+        EBADE,
+        EBADR,
+        EXFULL,
+        ENOANO,
+        EBADRQC,
+        EBADSLT,
+        EBFONT,
+        ENOSTR,
+        ENODATA,
+        ETIME,
+        ENOSR,
+        ENONET,
+        ENOPKG,
+        EREMOTE,
+        ENOLINK,
+        EADV,
+        ESRMNT,
+        ECOMM,
+        EPROTO,
+        EMULTIHOP,
+        EDOTDOT,
+        EBADMSG,
+        EOVERFLOW,
+        ENOTUNIQ,
+        EBADFD,
+        EREMCHG,
+        ELIBACC,
+        ELIBBAD,
+        ELIBSCN,
+        ELIBMAX,
+        ELIBEXEC,
+        EILSEQ,
+        ERESTART,
+        ESTRPIPE,
+        EUSERS,
+        ENOTSOCK,
+        EDESTADDRREQ,
+        EMSGSIZE,
+        EPROTOTYPE,
+        ENOPROTOOPT,
+        EPROTONOSUPPORT,
+        ESOCKTNOSUPPORT,
+        EOPNOTSUPP,
+        EPFNOSUPPORT,
+        EAFNOSUPPORT,
+        EADDRINUSE,
+        EADDRNOTAVAIL,
+        ENETDOWN,
+        ENETUNREACH,
+        ENETRESET,
+        ECONNABORTED,
+        ECONNRESET,
+        ENOBUFS,
+        EISCONN,
+        ENOTCONN,
+        ESHUTDOWN,
+        ETOOMANYREFS,
+        ETIMEDOUT,
+        ECONNREFUSED,
+        EHOSTDOWN,
+        EHOSTUNREACH,
+        EALREADY,
+        EINPROGRESS,
+        ESTALE,
+        EUCLEAN,
+        ENOTNAM,
+        ENAVAIL,
+        EISNAM,
+        EREMOTEIO,
+        EDQUOT,
+        ENOMEDIUM,
+        EMEDIUMTYPE,
+        ECANCELED,
+        ENOKEY,
+        EKEYEXPIRED,
+        EKEYREVOKED,
+        EKEYREJECTED,
+        EOWNERDEAD,
+        ENOTRECOVERABLE,
+        ERFKILL,
+        EHWPOISON,
     )
 }
 

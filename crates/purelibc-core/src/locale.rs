@@ -299,11 +299,17 @@ pub struct LocaleSpec {
 impl LocaleSpec {
     /// C / POSIX locale with ASCII encoding.
     pub const fn c() -> Self {
-        Self { codeset: Codeset::Ascii, lang: LangId::C }
+        Self {
+            codeset: Codeset::Ascii,
+            lang: LangId::C,
+        }
     }
     /// C.UTF-8 locale.
     pub const fn c_utf8() -> Self {
-        Self { codeset: Codeset::Utf8, lang: LangId::C }
+        Self {
+            codeset: Codeset::Utf8,
+            lang: LangId::C,
+        }
     }
     /// Returns `true` when the codeset is UTF-8.
     #[inline]
@@ -636,7 +642,10 @@ pub fn parse_locale_spec(bytes: &[u8]) -> Option<LocaleSpec> {
     let Some(dot) = bytes.iter().position(|&b| b == b'.') else {
         // No dot → try to interpret the whole string as a codeset (e.g. "UTF-8").
         let codeset = parse_codeset_part(bytes)?;
-        return Some(LocaleSpec { codeset, lang: LangId::Unknown });
+        return Some(LocaleSpec {
+            codeset,
+            lang: LangId::Unknown,
+        });
     };
     let lang_country = &bytes[..dot];
     let codeset_part = &bytes[dot + 1..];
@@ -742,4 +751,17 @@ pub const fn langinfo_cstr(item: nl_item, utf8: bool) -> &'static core::ffi::CSt
         RADIXCHAR => c".",
         _ => c"",
     }
+}
+
+/// Maps a codeset name (`UTF-8`, `ISO-8859-1`, `EUC-JP`, ...) to a [`Codeset`].
+///
+/// Accepts the spellings found in locale names and in the `CODESET` item of
+/// compiled locale files. Returns `None` for charsets without built-in support.
+pub fn codeset_from_name(raw: &[u8]) -> Option<Codeset> {
+    parse_codeset_part(raw)
+}
+
+/// Maps the language prefix of a locale name (`de_DE`, `ja`) to a [`LangId`].
+pub fn lang_from_locale_name(raw: &[u8]) -> LangId {
+    parse_lang_part(raw)
 }

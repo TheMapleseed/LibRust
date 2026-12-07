@@ -155,7 +155,11 @@ mod tests {
                 let nlen = (rng.next() % 9) as usize;
                 let hay: Vec<u8> = (0..hlen).map(|_| (rng.next() % alphabet) as u8).collect();
                 let ndl: Vec<u8> = (0..nlen).map(|_| (rng.next() % alphabet) as u8).collect();
-                assert_eq!(find(&hay, &ndl), naive(&hay, &ndl), "hay={hay:?} ndl={ndl:?}");
+                assert_eq!(
+                    find(&hay, &ndl),
+                    naive(&hay, &ndl),
+                    "hay={hay:?} ndl={ndl:?}"
+                );
             }
         }
     }

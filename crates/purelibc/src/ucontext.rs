@@ -89,14 +89,12 @@ pub unsafe extern "C" fn makecontext(
     let uc = unsafe { &mut *ucp };
 
     // Compute a 16-byte-aligned top-of-stack from the supplied stack region.
-    let stack_top = (uc.uc_stack.ss_sp as usize)
-        .wrapping_add(uc.uc_stack.ss_size);
+    let stack_top = (uc.uc_stack.ss_sp as usize).wrapping_add(uc.uc_stack.ss_size);
 
     #[cfg(target_arch = "x86_64")]
     {
         use purelibc_arch::ucontext::offsets::{
-            REG_R8, REG_R9, REG_RDI, REG_RSI, REG_RDX, REG_RCX,
-            REG_RBX, REG_RAX, REG_RSP, REG_RIP,
+            REG_R8, REG_R9, REG_RAX, REG_RBX, REG_RCX, REG_RDI, REG_RDX, REG_RIP, REG_RSI, REG_RSP,
         };
         type Reg = core::ffi::c_ulong;
         let gregs = &mut uc.uc_mcontext.gregs;
@@ -126,7 +124,11 @@ pub unsafe extern "C" fn makecontext(
             let aligned = sp & !15; // round down to 16-byte boundary
             // If sp is already 16-byte aligned, subtract 8 so the final push of
             // the return address leaves it 16-byte aligned inside func.
-            if aligned % 16 == 0 { aligned.wrapping_sub(8) } else { aligned }
+            if aligned % 16 == 0 {
+                aligned.wrapping_sub(8)
+            } else {
+                aligned
+            }
         };
 
         // Write stack arguments at positions above the return address.

@@ -2,8 +2,11 @@
 #ifndef _TININESS_H
 #define _TININESS_H 1
 
-/* Matches the hardware/compiler behavior that stdlib/tst-tininess measures:
- * underflow is detected before rounding on the test targets. */
-#define TININESS_AFTER_ROUNDING 0
+/* x86 detects tininess after rounding; AArch64 (and most other targets) before. */
+#if defined __x86_64__ || defined __i386__
+# define TININESS_AFTER_ROUNDING 1
+#else
+# define TININESS_AFTER_ROUNDING 0
+#endif
 
 #endif
