@@ -800,8 +800,34 @@ pub unsafe extern "C" fn getaddrinfo(
     if hint.ai_family != AF_UNSPEC && hint.ai_family != AF_INET && hint.ai_family != AF_INET6 {
         return EAI_FAMILY;
     }
+    // Match glibc's accepted `ai_flags` mask (IDN bits are accepted and ignored).
+    const AI_VALID_MASK: c_int = AI_PASSIVE
+        | AI_CANONNAME
+        | AI_NUMERICHOST
+        | AI_V4MAPPED
+        | AI_ALL
+        | AI_ADDRCONFIG
+        | AI_NUMERICSERV
+        | 0x0040 // AI_IDN
+        | 0x0080 // AI_CANONIDN
+        | 0x0100 // DEPRECATED_AI_IDN_ALLOW_UNASSIGNED
+        | 0x0200; // DEPRECATED_AI_IDN_USE_STD3_ASCII_RULES
+    if (hint.ai_flags & !AI_VALID_MASK) != 0 {
+        return EAI_BADFLAGS;
+    }
+    if (hint.ai_flags & AI_CANONNAME) != 0 && node.is_null() {
+        return EAI_BADFLAGS;
+    }
     if hint.ai_socktype != 0 && hint.ai_socktype != SOCK_STREAM && hint.ai_socktype != SOCK_DGRAM {
         return EAI_SOCKTYPE;
+    }
+    // Inconsistent socktype/protocol pairs are EAI_SOCKTYPE; an unsupported
+    // protocol with no socktype is EAI_SERVICE (glibc get_servtuples).
+    match (hint.ai_socktype, hint.ai_protocol) {
+        (SOCK_STREAM, p) if p != 0 && p != IPPROTO_TCP => return EAI_SOCKTYPE,
+        (SOCK_DGRAM, p) if p != 0 && p != IPPROTO_UDP => return EAI_SOCKTYPE,
+        (0, p) if p != 0 && p != IPPROTO_TCP && p != IPPROTO_UDP => return EAI_SERVICE,
+        _ => {}
     }
 
     // SAFETY: `node` and `service` are null or NUL-terminated per caller contract.

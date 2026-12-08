@@ -521,6 +521,14 @@ unsafe fn free_block(heap: &mut Heap, payload: *mut u8) {
         STATE_LIVE => {}
         STATE_FORWARD => {
             let base = forward_base(payload, extra);
+            // Invalidate the forward header before releasing the base so a
+            // stale aligned pointer cannot free a later allocation that
+            // reused the same address (the forward slot lives inside `base`).
+            // SAFETY: `header` is still inside the live base block.
+            unsafe {
+                (*header).tag = STATE_FREED;
+                (*header).extra = 0;
+            }
             // SAFETY: `base` is the real block named by the forwarding header.
             return unsafe { free_block(heap, base) };
         }

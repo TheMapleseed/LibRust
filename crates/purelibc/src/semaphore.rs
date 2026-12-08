@@ -16,7 +16,7 @@ use crate::pthread::{
 };
 use crate::sys::mman::{MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, mmap, munmap};
 use crate::sys::stat::fstat;
-use crate::types::{dev_t, ino_t, mode_t, stat, timespec};
+use crate::types::{dev_t, ino_t, mode_t, off_t, stat, timespec};
 use crate::unistd::{close, link, unlink, write};
 
 /// Failed return sentinel for `sem_open`.
@@ -554,6 +554,14 @@ pub unsafe extern "C" fn sem_open(name: *const c_char, oflag: c_int, mut ap: ...
     if unsafe { fstat(fd, &mut st) } < 0 {
         // SAFETY: `fd` is open.
         unsafe { close(fd) };
+        return SEM_FAILED;
+    }
+    // Refuse truncated/corrupt semaphore files before mmap so we never map
+    // less than one `sem_t` and then touch past EOF (SIGBUS).
+    if st.st_size < core::mem::size_of::<sem_t>() as off_t {
+        // SAFETY: `fd` is open.
+        unsafe { close(fd) };
+        set_errno(EINVAL);
         return SEM_FAILED;
     }
 

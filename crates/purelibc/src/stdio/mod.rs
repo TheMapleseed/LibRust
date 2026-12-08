@@ -317,11 +317,6 @@ impl FILE {
         self.publish();
     }
 
-    fn disable_cancel_for_lock(&self) {
-        let prev = crate::pthread::cancel_disable_swap();
-        self.lock_cancel_prev.store(prev, Ordering::Relaxed);
-    }
-
     fn restore_cancel_after_lock(&self) {
         let prev = self.lock_cancel_prev.load(Ordering::Relaxed);
         crate::pthread::cancel_restore(prev);
@@ -374,8 +369,11 @@ impl FILE {
             self.lock_depth.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        // Disable cancel before acquiring so a cancel cannot orphan the lock.
-        self.disable_cancel_for_lock();
+        // Keep the previous cancel state in a local until we own the lock.
+        // Publishing into `lock_cancel_prev` while spinning would let a waiter
+        // overwrite the owner's restore value (and a failed try_lock restore
+        // the wrong thread's state).
+        let prev = crate::pthread::cancel_disable_swap();
         while self
             .lock_owner
             .compare_exchange_weak(0, tid, Ordering::Acquire, Ordering::Relaxed)
@@ -383,6 +381,7 @@ impl FILE {
         {
             core::hint::spin_loop();
         }
+        self.lock_cancel_prev.store(prev, Ordering::Relaxed);
         self.lock_depth.store(1, Ordering::Relaxed);
     }
 
@@ -392,16 +391,17 @@ impl FILE {
             self.lock_depth.fetch_add(1, Ordering::Relaxed);
             return true;
         }
-        self.disable_cancel_for_lock();
+        let prev = crate::pthread::cancel_disable_swap();
         if self
             .lock_owner
             .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
+            self.lock_cancel_prev.store(prev, Ordering::Relaxed);
             self.lock_depth.store(1, Ordering::Relaxed);
             true
         } else {
-            self.restore_cancel_after_lock();
+            crate::pthread::cancel_restore(prev);
             false
         }
     }

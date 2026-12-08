@@ -41,7 +41,7 @@ use crate::errno::{
 use crate::fcntl::{AT_FDCWD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, FD_CLOEXEC, O_CLOEXEC};
 use crate::malloc::{free, malloc, realloc};
 use crate::signal::{
-    SIG_BLOCK, SIG_DFL, SIG_IGN, SIGCHLD, block_all_signals_raw, kernel_handler,
+    SIG_BLOCK, SIG_DFL, SIG_IGN, SIGCHLD, SIGKILL, SIGSTOP, block_all_signals_raw, kernel_handler,
     set_kernel_handler, set_signal_mask_raw,
 };
 use crate::string::{memcpy, strlen};
@@ -843,6 +843,12 @@ unsafe fn child_setup(
         )
     };
     for sig in 1..NSIG {
+        // Dispositions for SIGKILL/SIGSTOP are fixed by the kernel; attempting
+        // to change them always fails and must not abort an otherwise-valid
+        // spawn (including when SETSIGDEF lists those bits).
+        if sig == SIGKILL || sig == SIGSTOP {
+            continue;
+        }
         let bit = 1u64 << (sig - 1);
         let handler = if (flags & POSIX_SPAWN_SETSIGDEF) != 0 && (attr.__sd.__val[0] & bit) != 0 {
             SIG_DFL
