@@ -715,7 +715,7 @@ fn ensure_cancel_handler() {
                 mask: 0,
             };
             // SAFETY: `kact` is a valid 32-byte kernel `rt_sigaction` descriptor for internal `SIGCANCEL`.
-            let _ = unsafe {
+            let raw = unsafe {
                 syscall4(
                     nr::RT_SIGACTION,
                     SIGCANCEL as usize,
@@ -724,7 +724,13 @@ fn ensure_cancel_handler() {
                     core::mem::size_of::<u64>(),
                 )
             };
-            CANCEL_HANDLER_INIT.store(2, Ordering::Release);
+            if decode(raw).is_ok() {
+                CANCEL_HANDLER_INIT.store(2, Ordering::Release);
+            } else {
+                // Leave uninitialized so a later caller can retry; do not claim
+                // cancellation is armed when the handler install failed.
+                CANCEL_HANDLER_INIT.store(0, Ordering::Release);
+            }
         }
         _ => {
             while CANCEL_HANDLER_INIT.load(Ordering::Acquire) != 2 {
@@ -1085,14 +1091,16 @@ fn ensure_robust_list(rec: &ThreadRecord) {
         .store(head_addr, Ordering::Release);
     rec.robust_head.list_op_pending.store(0, Ordering::Release);
     // SAFETY: `rec.robust_head` stays live for the lifetime of this thread.
-    let _ = unsafe {
+    let raw = unsafe {
         syscall2(
             nr::SET_ROBUST_LIST,
             (&raw const rec.robust_head) as usize,
             core::mem::size_of::<RobustListHead>(),
         )
     };
-    rec.robust_registered.store(true, Ordering::Release);
+    if decode(raw).is_ok() {
+        rec.robust_registered.store(true, Ordering::Release);
+    }
 }
 
 fn robust_list_push(rec: &ThreadRecord, m: &MutexRepr) {
@@ -3528,6 +3536,9 @@ unsafe fn robust_or_pi_lock(
             && m.owner.load(Ordering::Acquire) == tid
         {
             if trylock {
+                if is_robust {
+                    rec.robust_head.list_op_pending.store(0, Ordering::Release);
+                }
                 return EBUSY;
             }
             let never = AtomicI32::new(0);
@@ -3538,6 +3549,9 @@ unsafe fn robust_or_pi_lock(
                     futex_wait_shared(&never, 0, None)
                 };
                 if err == -ETIMEDOUT {
+                    if is_robust {
+                        rec.robust_head.list_op_pending.store(0, Ordering::Release);
+                    }
                     return ETIMEDOUT;
                 }
             }

@@ -1176,6 +1176,10 @@ unsafe fn faccessat_fallback(
     }
 
     if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        // Do not re-check via `/proc/self/fd/N` with flags 0: that follows the
+        // proc symlink and can test the target instead of the final component.
+        // Open the final component without following, then permission-check the
+        // inode we actually opened.
         // SAFETY: open the final component without following a trailing symlink.
         let pathfd = unsafe {
             crate::fcntl::openat_raw(
@@ -1188,20 +1192,22 @@ unsafe fn faccessat_fallback(
         if pathfd < 0 {
             return -1;
         }
-        let name = purelibc_core::fcntl::FdFilename::new(pathfd as u32);
-        // SAFETY: `name` is a NUL-terminated `/proc/self/fd/<pathfd>` path.
-        let raw = unsafe {
-            syscall4(
-                nr::FACCESSAT,
-                AT_FDCWD as usize,
-                name.as_c_str().as_ptr() as usize,
-                mode as usize,
-                0,
-            )
+        let mut st = crate::sys::stat::stat::default();
+        // SAFETY: empty path + `AT_EMPTY_PATH` stats `pathfd` itself.
+        let st_rc = unsafe {
+            crate::sys::stat::fstatat(pathfd, c"".as_ptr(), &mut st, AT_EMPTY_PATH)
         };
-        // SAFETY: `pathfd` was opened above; preserve `errno` from the access check.
+        // SAFETY: `pathfd` was opened above; keep access/`fstatat` errno.
         let _ = unsafe { syscall1(nr::CLOSE, pathfd as usize) };
-        return crate::ret_c_int(raw);
+        if st_rc != 0 {
+            return -1;
+        }
+        let (uid, gid) = if flags & AT_EACCESS != 0 {
+            (geteuid(), getegid())
+        } else {
+            (getuid(), getgid())
+        };
+        return access_mode_against_stat(&st, mode, uid, gid);
     }
 
     // `AT_EACCESS` alone (or other residual): old `faccessat` ignores flags.
@@ -1217,6 +1223,36 @@ unsafe fn faccessat_fallback(
         )
     };
     crate::ret_c_int(raw)
+}
+
+/// Permission check against an already-stat'd inode (F_OK / R_OK / W_OK / X_OK).
+fn access_mode_against_stat(
+    st: &crate::sys::stat::stat,
+    mode: c_int,
+    uid: uid_t,
+    gid: gid_t,
+) -> c_int {
+    const R_W_X: c_int = 0o7;
+    let need = mode & R_W_X;
+    if need == 0 {
+        return 0;
+    }
+    let st_mode = st.st_mode as c_int;
+    if uid == 0 && (need & 0o1 == 0 || st_mode & 0o111 != 0) {
+        return 0;
+    }
+    let granted = if uid == st.st_uid {
+        (st_mode & (need << 6)) >> 6
+    } else if gid == st.st_gid || group_member(st.st_gid) != 0 {
+        (st_mode & (need << 3)) >> 3
+    } else {
+        st_mode & need
+    };
+    if granted == need {
+        return 0;
+    }
+    set_errno(EACCES);
+    -1
 }
 
 /// Checks accessibility of `pathname` using real UID/GID.
@@ -3175,15 +3211,10 @@ pub extern "C" fn getdtablesize() -> c_int {
 /// `path` must be a NUL-terminated string.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn euidaccess(path: *const c_char, mode: c_int) -> c_int {
-    const R_W_X: c_int = 0o7;
     let mut st = crate::sys::stat::stat::default();
     // SAFETY: `path` is NUL-terminated per the contract; `st` is a local.
     if unsafe { stat(path, &mut st) } != 0 {
         return -1;
-    }
-    let mode = mode & R_W_X;
-    if mode == 0 {
-        return 0;
     }
     let euid = geteuid();
     let egid = getegid();
@@ -3191,22 +3222,7 @@ pub unsafe extern "C" fn euidaccess(path: *const c_char, mode: c_int) -> c_int {
         // SAFETY: forwarded under this function's contract.
         return unsafe { access(path, mode) };
     }
-    let st_mode = st.st_mode as c_int;
-    if euid == 0 && (mode & 0o1 == 0 || st_mode & 0o111 != 0) {
-        return 0;
-    }
-    let granted = if euid == st.st_uid {
-        (st_mode & (mode << 6)) >> 6
-    } else if egid == st.st_gid || group_member(st.st_gid) != 0 {
-        (st_mode & (mode << 3)) >> 3
-    } else {
-        st_mode & mode
-    };
-    if granted == mode {
-        return 0;
-    }
-    set_errno(EACCES);
-    -1
+    access_mode_against_stat(&st, mode, euid, egid)
 }
 
 /// The current directory as a `malloc`ed string, preferring `$PWD` when it

@@ -47,6 +47,7 @@ pub(crate) fn is_secure_execution() -> bool {
 ///
 /// All `PURELIBC_*` names are untrusted: harness hooks must never survive
 /// `AT_SECURE` / setuid scrubbing (see `docs/security-policy.kdl`).
+#[cfg(feature = "crt")]
 fn env_name_is_untrusted(name: &[u8]) -> bool {
     if name.starts_with(b"LD_")
         || name.starts_with(b"MALLOC_")
@@ -77,19 +78,6 @@ fn env_name_is_untrusted(name: &[u8]) -> bool {
             | b"TESSDATA_PREFIX"
             | b"ARGP_HELP_FMT"
     )
-}
-
-#[cfg(test)]
-mod trust_tests {
-    use super::env_name_is_untrusted;
-
-    #[test]
-    fn purelibc_env_names_are_untrusted() {
-        assert!(env_name_is_untrusted(b"PURELIBC_SELF_EXE"));
-        assert!(env_name_is_untrusted(b"PURELIBC_ANYTHING"));
-        assert!(!env_name_is_untrusted(b"PATH"));
-        assert!(!env_name_is_untrusted(b"HOME"));
-    }
 }
 
 /// Compacts `environ` in place, dropping untrusted names when secure.
@@ -217,4 +205,17 @@ pub unsafe extern "C" fn secure_getenv(name: *const c_char) -> *mut c_char {
 
 c_function_alias! {
     "__secure_getenv" => secure_getenv,
+}
+
+#[cfg(all(test, feature = "crt"))]
+mod trust_tests {
+    use super::env_name_is_untrusted;
+
+    #[test]
+    fn purelibc_env_names_are_untrusted() {
+        assert!(env_name_is_untrusted(b"PURELIBC_SELF_EXE"));
+        assert!(env_name_is_untrusted(b"PURELIBC_ANYTHING"));
+        assert!(!env_name_is_untrusted(b"PATH"));
+        assert!(!env_name_is_untrusted(b"HOME"));
+    }
 }

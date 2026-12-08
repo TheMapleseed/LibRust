@@ -43,10 +43,8 @@ fn load_cache() -> NssCache {
 
 fn with_cache<R>(f: impl FnOnce(&NssCache) -> R) -> R {
     let mut guard = NSS_STATE.lock();
-    if guard.is_none() {
-        *guard = Some(load_cache());
-    }
-    f(guard.as_ref().expect("NSS cache just installed"))
+    let cache = guard.get_or_insert_with(load_cache);
+    f(cache)
 }
 
 /// Returns configured `passwd` sources.

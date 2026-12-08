@@ -615,7 +615,7 @@ pub(crate) fn reset_file_locks_after_fork() {
 /// Snapshots registered streams under `STREAMS`, then flushes **outside** that
 /// spinlock so a blocking `write` on a pipe/socket cannot pin other threads in
 /// a busy-spin on `fopen`/`fclose`. Each candidate is re-validated under
-/// `STREAMS` and `try_lock`ed on the `FILE` before the registry lock is dropped
+/// `STREAMS` held across a non-blocking `try_lock` on the `FILE`
 /// (so `fclose`, which takes the `FILE` lock first, cannot free under us).
 /// Multiple passes let mid-`fclose` / mid-I/O holders finish.
 pub(crate) fn flush_all_streams() -> c_int {
@@ -651,20 +651,25 @@ pub(crate) fn flush_all_streams() -> c_int {
         let mut missed = false;
         for &addr in snap[..snap_len].iter() {
             let f = {
+                // Hold `STREAMS` across `try_lock` so `fclose` cannot unregister
+                // and free between the membership check and the lock. `try_lock`
+                // (never a blocking `lock`) avoids ABBA: `fclose` takes the
+                // `FILE` lock first, then `STREAMS`.
                 let reg = STREAMS.lock();
                 let still = reg.slots.iter().take(reg.len).any(|&a| a == addr);
                 if !still {
                     continue;
                 }
                 let f = core::ptr::with_exposed_provenance_mut::<FILE>(addr);
-                // SAFETY: still registered; `try_lock` avoids ABBA with `fclose`.
+                // SAFETY: still registered under `STREAMS`; `try_lock` is non-blocking.
                 if unsafe { !(*f).try_lock() } {
                     missed = true;
                     continue;
                 }
                 f
             };
-            // `STREAMS` released; we hold the per-`FILE` lock so `fclose` waits.
+            // `STREAMS` released; we hold the per-`FILE` lock so `fclose` cannot
+            // free until we unlock (it unregisters only while holding this lock).
             // SAFETY: `f` locked above and still alive until we unlock.
             unsafe {
                 if flush_unlocked(&mut *f) != 0 {
@@ -728,18 +733,19 @@ fn unbuffer_all_streams() {
     }
     for &addr in &snap[..snap_len] {
         let f = {
+            // Same discipline as [`flush_all_streams`]: `STREAMS` + `try_lock`.
             let reg = STREAMS.lock();
             if !reg.slots.iter().take(reg.len).any(|&a| a == addr) {
                 continue;
             }
             let f = core::ptr::with_exposed_provenance_mut::<FILE>(addr);
-            // SAFETY: still registered; `try_lock` avoids ABBA with `fclose`.
+            // SAFETY: still registered under `STREAMS`; `try_lock` is non-blocking.
             if unsafe { !(*f).try_lock() } {
                 continue;
             }
             f
         };
-        // SAFETY: `f` is locked above, so `fclose` cannot free it meanwhile.
+        // SAFETY: `f` is locked above; `fclose` cannot free it until we unlock.
         unsafe {
             unbuffer_locked(&mut *f);
             (*f).unlock();
@@ -1396,9 +1402,14 @@ pub unsafe extern "C" fn fclose(stream: *mut FILE) -> c_int {
             f.buf = null_mut();
         }
         let is_perm = (f.flags & F_PERM) != 0;
-        f.unlock();
+        // Unregister while still holding the `FILE` lock so
+        // [`flush_all_streams`] / [`unbuffer_all_streams`] cannot observe a
+        // registered address, then race a free after we unlock.
         if !is_perm {
             STREAMS.lock().unregister(stream);
+        }
+        f.unlock();
+        if !is_perm {
             free(stream.cast());
         }
         rc
@@ -3343,7 +3354,16 @@ pub unsafe extern "C" fn getdelim(
                 break;
             }
             if len + 2 > *n {
-                let new_cap = (*n) * 2;
+                let Some(new_cap) = (*n).checked_mul(2) else {
+                    f.unlock();
+                    set_errno(EOVERFLOW);
+                    return -1;
+                };
+                if new_cap < len + 2 {
+                    f.unlock();
+                    set_errno(EOVERFLOW);
+                    return -1;
+                }
                 let np = realloc((*lineptr).cast(), new_cap).cast::<c_char>();
                 if np.is_null() {
                     f.unlock();

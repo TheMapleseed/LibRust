@@ -161,6 +161,70 @@ fn res_ensure_init_locked() {
     }
 }
 
+fn is_global_res_state(state: *mut __res_state) -> bool {
+    state.is_null() || core::ptr::eq(state, core::ptr::addr_of_mut!(_res))
+}
+
+fn dnsrch_points_at_global(p: *mut c_char) -> bool {
+    if p.is_null() {
+        return false;
+    }
+    let base = core::ptr::addr_of!(SEARCH_BUFS) as usize;
+    let end = base + core::mem::size_of::<[[u8; 256]; MAXDNSRCH]>();
+    let addr = p as usize;
+    addr >= base && addr < end
+}
+
+/// Frees `dnsrch` strings owned by a per-state context (not the global buffers).
+///
+/// # Safety
+///
+/// `state` must be a live `__res_state` previously filled by [`res_ninit`].
+unsafe fn free_owned_dnsrch(state: *mut __res_state) {
+    // SAFETY: caller guarantees `state` is live.
+    let st = unsafe { &mut *state };
+    for slot in st.dnsrch.iter_mut() {
+        let p = *slot;
+        if p.is_null() {
+            continue;
+        }
+        if !dnsrch_points_at_global(p) {
+            // SAFETY: owned copy from `strdup` in [`own_dnsrch_copies`].
+            unsafe { crate::malloc::free(p.cast()) };
+        }
+        *slot = null_mut();
+    }
+}
+
+/// Replace global `SEARCH_BUFS` aliases in `state` with private `strdup` copies.
+///
+/// # Safety
+///
+/// Caller holds `RES_LOCK` when `state` was just copied from `_res`.
+unsafe fn own_dnsrch_copies(state: *mut __res_state) -> c_int {
+    // SAFETY: caller guarantees `state` is live.
+    let st = unsafe { &mut *state };
+    for slot in st.dnsrch.iter_mut().take(MAXDNSRCH) {
+        let p = *slot;
+        if p.is_null() {
+            break;
+        }
+        if !dnsrch_points_at_global(p) {
+            continue;
+        }
+        // SAFETY: `p` is a NUL-terminated search string from `res_init`.
+        let dup = unsafe { crate::string::strdup(p) };
+        if dup.is_null() {
+            // SAFETY: roll back copies installed earlier in this call.
+            unsafe { free_owned_dnsrch(state) };
+            set_errno(crate::errno::ENOMEM);
+            return -1;
+        }
+        *slot = dup;
+    }
+    0
+}
+
 fn parse_ipv4(s: &[u8]) -> Option<u32> {
     let mut parts = [0u8; 4];
     let mut idx = 0usize;
@@ -519,44 +583,22 @@ fn bind_ephemeral_v4(fd: c_int) -> bool {
     }
 }
 
-/// Constructs a DNS query message in `buf` (`res_mkquery(3)`).
+/// Builds a DNS query into `buf` once recurse/txid are known.
 ///
 /// # Safety
 ///
 /// `dname` must be NUL-terminated; `buf` must be writable for `buflen` bytes.
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn res_mkquery(
+#[allow(clippy::too_many_arguments)]
+unsafe fn res_mkquery_build(
     op: c_int,
     dname: *const c_char,
     class_val: c_int,
     type_val: c_int,
-    _data: *const c_uchar,
-    _datalen: c_int,
-    _newrr: *const c_uchar,
     buf: *mut c_uchar,
     buflen: c_int,
+    recurse: bool,
+    id: u16,
 ) -> c_int {
-    if dname.is_null() || buf.is_null() || buflen < 17 {
-        set_errno(EINVAL);
-        return -1;
-    }
-    let recurse = {
-        let _guard = RES_LOCK.lock();
-        res_ensure_init_locked();
-        // SAFETY: `RES_LOCK` held while reading `_res.options`.
-        unsafe { (_res.options & 0x40) != 0 }
-    };
-    let Some(id) = random_txid() else {
-        set_errno(crate::errno::EAGAIN);
-        return -1;
-    };
-    {
-        let _guard = RES_LOCK.lock();
-        // SAFETY: publish last id for ABI observers of `_res.id`.
-        unsafe {
-            _res.id = id;
-        }
-    }
     // SAFETY: `buf` is writable for `buflen` bytes.
     let out = unsafe { core::slice::from_raw_parts_mut(buf, buflen as usize) };
     out[..12].fill(0);
@@ -581,6 +623,40 @@ pub unsafe extern "C" fn res_mkquery(
     (pos + 4) as c_int
 }
 
+/// Constructs a DNS query message in `buf` (`res_mkquery(3)`).
+///
+/// # Safety
+///
+/// `dname` must be NUL-terminated; `buf` must be writable for `buflen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_mkquery(
+    op: c_int,
+    dname: *const c_char,
+    class_val: c_int,
+    type_val: c_int,
+    _data: *const c_uchar,
+    _datalen: c_int,
+    _newrr: *const c_uchar,
+    buf: *mut c_uchar,
+    buflen: c_int,
+) -> c_int {
+    // SAFETY: forwarded to the global-state form.
+    unsafe {
+        res_nmkquery(
+            core::ptr::null_mut(),
+            op,
+            dname,
+            class_val,
+            type_val,
+            _data,
+            _datalen,
+            _newrr,
+            buf,
+            buflen,
+        )
+    }
+}
+
 /// Sends a pre-formatted DNS query and receives the answer (`res_send(3)`).
 ///
 /// # Safety
@@ -588,6 +664,53 @@ pub unsafe extern "C" fn res_mkquery(
 /// `msg` must be readable for `msglen` bytes; `answer` must be writable for `anslen` bytes.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn res_send(
+    msg: *const c_uchar,
+    msglen: c_int,
+    answer: *mut c_uchar,
+    anslen: c_int,
+) -> c_int {
+    // SAFETY: forwarded to the global-state form.
+    unsafe { res_nsend(core::ptr::null_mut(), msg, msglen, answer, anslen) }
+}
+
+/// Snapshot nameserver list / retransmit from `state` (or global `_res`).
+///
+/// # Safety
+///
+/// `state` is null/`_res` or a live per-state object from [`res_ninit`].
+unsafe fn snapshot_ns(
+    state: res_state,
+    ns_copy: &mut [sockaddr_in; MAXNS],
+) -> (usize, i32) {
+    if is_global_res_state(state) {
+        let _guard = RES_LOCK.lock();
+        res_ensure_init_locked();
+        // SAFETY: reading `_res` under `RES_LOCK`.
+        let (nscount, retrans) =
+            unsafe { (_res.nscount as usize, _res.retrans.max(1) * 1000) };
+        let ns_len = nscount.min(MAXNS);
+        // SAFETY: reading `ns_len <= MAXNS` entries of `_res.nsaddr_list`.
+        unsafe {
+            let ptr = (&raw const _res.nsaddr_list).cast::<sockaddr_in>();
+            core::ptr::copy_nonoverlapping(ptr, ns_copy.as_mut_ptr(), ns_len);
+        }
+        return (ns_len, retrans);
+    }
+    // SAFETY: per-state object is live; caller owns synchronization.
+    let st = unsafe { &*state };
+    let ns_len = (st.nscount as usize).min(MAXNS);
+    let retrans = st.retrans.max(1) * 1000;
+    ns_copy[..ns_len].copy_from_slice(&st.nsaddr_list[..ns_len]);
+    (ns_len, retrans)
+}
+
+/// Internal send using an explicit resolver state.
+///
+/// # Safety
+///
+/// See [`res_send`]; `state` is null/`_res` or a live per-state object.
+unsafe fn res_send_with(
+    state: res_state,
     msg: *const c_uchar,
     msglen: c_int,
     answer: *mut c_uchar,
@@ -603,20 +726,8 @@ pub unsafe extern "C" fn res_send(
         sin_addr: in_addr { s_addr: 0 },
         sin_zero: [0; 8],
     }; MAXNS];
-    let (ns_len, retrans) = {
-        let _guard = RES_LOCK.lock();
-        res_ensure_init_locked();
-        // SAFETY: reading `_res` under `RES_LOCK`.
-        let (nscount, retrans) =
-            unsafe { (_res.nscount as usize, _res.retrans.max(1) * 1000) };
-        let ns_len = nscount.min(MAXNS);
-        // SAFETY: reading `ns_len <= MAXNS` entries of `_res.nsaddr_list`.
-        unsafe {
-            let ptr = (&raw const _res.nsaddr_list).cast::<sockaddr_in>();
-            core::ptr::copy_nonoverlapping(ptr, ns_copy.as_mut_ptr(), ns_len);
-        }
-        (ns_len, retrans)
-    };
+    // SAFETY: `state` contract as documented.
+    let (ns_len, retrans) = unsafe { snapshot_ns(state, &mut ns_copy) };
     // SAFETY: `msglen >= 12` checked above.
     let expected_id = u16::from_be_bytes(unsafe { [*msg, *msg.add(1)] });
     for &ns in &ns_copy[..ns_len] {
@@ -715,26 +826,8 @@ pub unsafe extern "C" fn res_query(
     answer: *mut c_uchar,
     anslen: c_int,
 ) -> c_int {
-    let mut qbuf = [0u8; 280];
-    // SAFETY: `dname` is NUL-terminated; `qbuf` is writable.
-    let qlen = unsafe {
-        res_mkquery(
-            QUERY,
-            dname,
-            class_val,
-            type_val,
-            core::ptr::null(),
-            0,
-            core::ptr::null(),
-            qbuf.as_mut_ptr(),
-            qbuf.len() as c_int,
-        )
-    };
-    if qlen < 0 {
-        return -1;
-    }
-    // SAFETY: `qbuf` has `qlen` bytes; `answer` is writable for `anslen` bytes.
-    unsafe { res_send(qbuf.as_ptr(), qlen, answer, anslen) }
+    // SAFETY: forwarded to the global-state form.
+    unsafe { res_nquery(core::ptr::null_mut(), dname, class_val, type_val, answer, anslen) }
 }
 
 /// Queries DNS with search-domain resolution (`res_search(3)`).
@@ -750,65 +843,8 @@ pub unsafe extern "C" fn res_search(
     answer: *mut c_uchar,
     anslen: c_int,
 ) -> c_int {
-    if dname.is_null() {
-        set_errno(EINVAL);
-        return -1;
-    }
-    // SAFETY: `dname` is NUL-terminated.
-    let name = unsafe { CStr::from_ptr(dname) }.to_bytes();
-    let dots = name.iter().filter(|&&b| b == b'.').count();
-    let trailing_dot = name.last() == Some(&b'.');
-    // Snapshot search domains under the lock so concurrent `res_init` cannot
-    // rewrite `SEARCH_BUFS` while we walk the list.
-    let mut search_bufs = [[0u8; 256]; MAXDNSRCH];
-    let mut search_count = 0usize;
-    let try_as_is = {
-        let _guard = RES_LOCK.lock();
-        res_ensure_init_locked();
-        // SAFETY: reading `_res` under `RES_LOCK`.
-        let ndots = unsafe { (_res.ndots_nsort & 0x0f) as usize };
-        let try_as_is = trailing_dot || dots >= ndots;
-        // SAFETY: `_res.dnsrch` entries are null or NUL-terminated from init.
-        let search = unsafe { _res.dnsrch };
-        for &dom in search.iter() {
-            if dom.is_null() || search_count >= MAXDNSRCH {
-                break;
-            }
-            // SAFETY: domain entry is NUL-terminated when set by `res_init`.
-            let bytes = unsafe { CStr::from_ptr(dom) }.to_bytes();
-            let n = bytes.len().min(255);
-            search_bufs[search_count][..n].copy_from_slice(&bytes[..n]);
-            search_bufs[search_count][n] = 0;
-            search_count += 1;
-        }
-        try_as_is
-    };
-    if try_as_is {
-        // SAFETY: same contract as `res_query`.
-        let rc = unsafe { res_query(dname, class_val, type_val, answer, anslen) };
-        if rc >= 0 {
-            return rc;
-        }
-        if trailing_dot {
-            return rc;
-        }
-    }
-    // Search list: append each snapshotted domain.
-    let mut last_err = -1;
-    for buf in search_bufs.iter().take(search_count) {
-        let dom = buf.as_ptr().cast::<c_char>();
-        // SAFETY: `dom` is a NUL-terminated local snapshot.
-        let rc = unsafe { res_querydomain(dname, dom, class_val, type_val, answer, anslen) };
-        if rc >= 0 {
-            return rc;
-        }
-        last_err = rc;
-    }
-    if !try_as_is {
-        // SAFETY: final absolute attempt.
-        return unsafe { res_query(dname, class_val, type_val, answer, anslen) };
-    }
-    last_err
+    // SAFETY: forwarded to the global-state form.
+    unsafe { res_nsearch(core::ptr::null_mut(), dname, class_val, type_val, answer, anslen) }
 }
 
 /// Queries DNS for `name` concatenated with optional `domain` (`res_querydomain(3)`).
@@ -965,7 +1001,13 @@ pub extern "C" fn res_randomid() -> c_uint {
 ///
 /// `state` must be null or a valid `__res_state`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn res_nclose(_state: res_state) {}
+pub unsafe extern "C" fn res_nclose(state: res_state) {
+    if is_global_res_state(state) {
+        return;
+    }
+    // SAFETY: non-global `state` owns any non-`SEARCH_BUFS` `dnsrch` pointers.
+    unsafe { free_owned_dnsrch(state) };
+}
 
 /// Internal `res_nclose` with an address-free flag (`__res_iclose`).
 ///
@@ -996,11 +1038,18 @@ pub unsafe extern "C" fn res_ninit(state: res_state) -> c_int {
     if rc != 0 {
         return rc;
     }
+    if is_global_res_state(state) {
+        return 0;
+    }
+    // Drop any previous owned search strings before overwriting the struct.
+    // SAFETY: `state` is a live non-global context.
+    unsafe { free_owned_dnsrch(state) };
     // SAFETY: both sides are live `__res_state` objects; `RES_LOCK` is held.
     unsafe {
         *state = _res;
     }
-    0
+    // SAFETY: replace aliases into `SEARCH_BUFS` with private copies.
+    unsafe { own_dnsrch_copies(state) }
 }
 
 /// Per-state `res_mkquery` (`res_nmkquery(3)`).
@@ -1010,23 +1059,48 @@ pub unsafe extern "C" fn res_ninit(state: res_state) -> c_int {
 /// See [`res_mkquery`]; `state` may be null (falls back to `_res`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn res_nmkquery(
-    _state: res_state,
+    state: res_state,
     op: c_int,
     dname: *const c_char,
     class_val: c_int,
     type_val: c_int,
-    data: *const c_uchar,
-    datalen: c_int,
-    newrr: *const c_uchar,
+    _data: *const c_uchar,
+    _datalen: c_int,
+    _newrr: *const c_uchar,
     buf: *mut c_uchar,
     buflen: c_int,
 ) -> c_int {
-    // SAFETY: forwarded to the global helper.
-    unsafe {
-        res_mkquery(
-            op, dname, class_val, type_val, data, datalen, newrr, buf, buflen,
-        )
+    if dname.is_null() || buf.is_null() || buflen < 17 {
+        set_errno(EINVAL);
+        return -1;
     }
+    let recurse = if is_global_res_state(state) {
+        let _guard = RES_LOCK.lock();
+        res_ensure_init_locked();
+        // SAFETY: `RES_LOCK` held while reading `_res.options`.
+        unsafe { (_res.options & 0x40) != 0 }
+    } else {
+        // SAFETY: per-state object is live.
+        unsafe { ((*state).options & 0x40) != 0 }
+    };
+    let Some(id) = random_txid() else {
+        set_errno(crate::errno::EAGAIN);
+        return -1;
+    };
+    if is_global_res_state(state) {
+        let _guard = RES_LOCK.lock();
+        // SAFETY: publish last id for ABI observers of `_res.id`.
+        unsafe {
+            _res.id = id;
+        }
+    } else {
+        // SAFETY: per-state object is live.
+        unsafe {
+            (*state).id = id;
+        }
+    }
+    // SAFETY: arguments validated above.
+    unsafe { res_mkquery_build(op, dname, class_val, type_val, buf, buflen, recurse, id) }
 }
 
 /// Per-state `res_send` (`res_nsend(3)`).
@@ -1036,14 +1110,14 @@ pub unsafe extern "C" fn res_nmkquery(
 /// See [`res_send`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn res_nsend(
-    _state: res_state,
+    state: res_state,
     msg: *const c_uchar,
     msglen: c_int,
     answer: *mut c_uchar,
     anslen: c_int,
 ) -> c_int {
-    // SAFETY: forwarded to the global helper.
-    unsafe { res_send(msg, msglen, answer, anslen) }
+    // SAFETY: forwarded with explicit state.
+    unsafe { res_send_with(state, msg, msglen, answer, anslen) }
 }
 
 /// Per-state `res_query` (`res_nquery(3)`).
@@ -1053,15 +1127,34 @@ pub unsafe extern "C" fn res_nsend(
 /// See [`res_query`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn res_nquery(
-    _state: res_state,
+    state: res_state,
     name: *const c_char,
     class_val: c_int,
     type_val: c_int,
     answer: *mut c_uchar,
     anslen: c_int,
 ) -> c_int {
-    // SAFETY: forwarded to the global helper.
-    unsafe { res_query(name, class_val, type_val, answer, anslen) }
+    let mut qbuf = [0u8; 280];
+    // SAFETY: `name` is NUL-terminated; `qbuf` is writable.
+    let qlen = unsafe {
+        res_nmkquery(
+            state,
+            QUERY,
+            name,
+            class_val,
+            type_val,
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            qbuf.as_mut_ptr(),
+            qbuf.len() as c_int,
+        )
+    };
+    if qlen < 0 {
+        return -1;
+    }
+    // SAFETY: `qbuf` has `qlen` bytes; `answer` is writable for `anslen` bytes.
+    unsafe { res_nsend(state, qbuf.as_ptr(), qlen, answer, anslen) }
 }
 
 /// Per-state `res_search` (`res_nsearch(3)`).
@@ -1071,15 +1164,89 @@ pub unsafe extern "C" fn res_nquery(
 /// See [`res_search`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn res_nsearch(
-    _state: res_state,
+    state: res_state,
     name: *const c_char,
     class_val: c_int,
     type_val: c_int,
     answer: *mut c_uchar,
     anslen: c_int,
 ) -> c_int {
-    // SAFETY: forwarded to the global helper.
-    unsafe { res_search(name, class_val, type_val, answer, anslen) }
+    if name.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: `name` is NUL-terminated.
+    let name_bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+    let dots = name_bytes.iter().filter(|&&b| b == b'.').count();
+    let trailing_dot = name_bytes.last() == Some(&b'.');
+    // Snapshot search domains so concurrent `res_init` cannot rewrite buffers
+    // while we walk the list (and so per-state uses its own owned strings).
+    let mut search_bufs = [[0u8; 256]; MAXDNSRCH];
+    let mut search_count = 0usize;
+    let try_as_is = if is_global_res_state(state) {
+        let _guard = RES_LOCK.lock();
+        res_ensure_init_locked();
+        // SAFETY: reading `_res` under `RES_LOCK`.
+        let ndots = unsafe { (_res.ndots_nsort & 0x0f) as usize };
+        let try_as_is = trailing_dot || dots >= ndots;
+        // SAFETY: `_res.dnsrch` entries are null or NUL-terminated from init.
+        let search = unsafe { _res.dnsrch };
+        for &dom in search.iter() {
+            if dom.is_null() || search_count >= MAXDNSRCH {
+                break;
+            }
+            // SAFETY: domain entry is NUL-terminated when set by `res_init`.
+            let bytes = unsafe { CStr::from_ptr(dom) }.to_bytes();
+            let n = bytes.len().min(255);
+            search_bufs[search_count][..n].copy_from_slice(&bytes[..n]);
+            search_bufs[search_count][n] = 0;
+            search_count += 1;
+        }
+        try_as_is
+    } else {
+        // SAFETY: per-state object is live with owned `dnsrch` strings.
+        let st = unsafe { &*state };
+        let ndots = (st.ndots_nsort & 0x0f) as usize;
+        let try_as_is = trailing_dot || dots >= ndots;
+        for &dom in st.dnsrch.iter() {
+            if dom.is_null() || search_count >= MAXDNSRCH {
+                break;
+            }
+            // SAFETY: owned NUL-terminated search string from `res_ninit`.
+            let bytes = unsafe { CStr::from_ptr(dom) }.to_bytes();
+            let n = bytes.len().min(255);
+            search_bufs[search_count][..n].copy_from_slice(&bytes[..n]);
+            search_bufs[search_count][n] = 0;
+            search_count += 1;
+        }
+        try_as_is
+    };
+    if try_as_is {
+        // SAFETY: same contract as `res_nquery`.
+        let rc = unsafe { res_nquery(state, name, class_val, type_val, answer, anslen) };
+        if rc >= 0 {
+            return rc;
+        }
+        if trailing_dot {
+            return rc;
+        }
+    }
+    let mut last_err = -1;
+    for buf in search_bufs.iter().take(search_count) {
+        let dom = buf.as_ptr().cast::<c_char>();
+        // SAFETY: `dom` is a NUL-terminated local snapshot.
+        let rc =
+            unsafe { res_nquerydomain(state, name, dom, class_val, type_val, answer, anslen) };
+        if rc >= 0 {
+            return rc;
+        }
+        last_err = rc;
+    }
+    if !try_as_is {
+        // SAFETY: final absolute attempt.
+        return unsafe { res_nquery(state, name, class_val, type_val, answer, anslen) };
+    }
+    last_err
 }
 
 /// Per-state `res_querydomain` (`res_nquerydomain(3)`).
@@ -1089,7 +1256,7 @@ pub unsafe extern "C" fn res_nsearch(
 /// See [`res_querydomain`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn res_nquerydomain(
-    _state: res_state,
+    state: res_state,
     name: *const c_char,
     domain: *const c_char,
     class_val: c_int,
@@ -1097,8 +1264,29 @@ pub unsafe extern "C" fn res_nquerydomain(
     answer: *mut c_uchar,
     anslen: c_int,
 ) -> c_int {
-    // SAFETY: forwarded to the global helper.
-    unsafe { res_querydomain(name, domain, class_val, type_val, answer, anslen) }
+    if name.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    if domain.is_null() {
+        // SAFETY: `name` and `answer` satisfy contract.
+        return unsafe { res_nquery(state, name, class_val, type_val, answer, anslen) };
+    }
+    // SAFETY: `name` and `domain` are NUL-terminated.
+    let nb = unsafe { CStr::from_ptr(name) }.to_bytes();
+    // SAFETY: see above.
+    let db = unsafe { CStr::from_ptr(domain) }.to_bytes();
+    let mut joined = [0u8; 512];
+    if nb.len() + db.len() + 2 > joined.len() {
+        set_errno(EMSGSIZE);
+        return -1;
+    }
+    joined[..nb.len()].copy_from_slice(nb);
+    joined[nb.len()] = b'.';
+    joined[nb.len() + 1..nb.len() + 1 + db.len()].copy_from_slice(db);
+    joined[nb.len() + 1 + db.len()] = 0;
+    // SAFETY: `joined` is NUL-terminated.
+    unsafe { res_nquery(state, joined.as_ptr().cast(), class_val, type_val, answer, anslen) }
 }
 
 /// Converts a compressed DNS name to presentation form (`ns_name_ntop`).
