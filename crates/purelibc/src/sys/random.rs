@@ -4,7 +4,7 @@ use core::ffi::{c_int, c_uint, c_void};
 
 use pure_syscall::{nr, syscall6};
 
-use crate::errno::{EFAULT, EIO, set_errno};
+use crate::errno::{EAGAIN, EFAULT, EINTR, EIO, get_errno, set_errno};
 use crate::types::{size_t, ssize_t};
 
 /// Fail with `EAGAIN` instead of blocking if the pool is not yet initialized.
@@ -24,6 +24,48 @@ pub unsafe extern "C" fn getrandom(buf: *mut c_void, buflen: size_t, flags: c_ui
     // documented above. The kernel writes at most `buflen` bytes.
     let raw = unsafe { syscall6(nr::GETRANDOM, buf as usize, buflen, flags as usize, 0, 0, 0) };
     crate::ret_ssize(raw)
+}
+
+/// Fills `out` with cryptographically strong random bytes or aborts.
+///
+/// Retries on `EINTR` / `EAGAIN`. Hard failure (other errno, or a zero-length
+/// read) fail-closes: never zero-fills a CSPRNG buffer for the caller.
+pub(crate) fn fill_exact_or_abort(out: &mut [u8]) {
+    if out.is_empty() {
+        return;
+    }
+    let mut done = 0usize;
+    while done < out.len() {
+        // SAFETY: remaining subslice of `out` is writable.
+        let n = unsafe {
+            getrandom(
+                out.as_mut_ptr().add(done).cast(),
+                out.len() - done,
+                0,
+            )
+        };
+        if n > 0 {
+            done += n as usize;
+            continue;
+        }
+        if n < 0 {
+            let err = get_errno();
+            if err == EINTR || err == EAGAIN {
+                continue;
+            }
+        }
+        let msg = b"*** purelibc: getrandom failed for CSPRNG buffer ***\n";
+        // SAFETY: write(2) to stderr with a static message buffer.
+        let _ = unsafe {
+            pure_syscall::syscall3(
+                pure_syscall::nr::WRITE,
+                2,
+                msg.as_ptr() as usize,
+                msg.len(),
+            )
+        };
+        crate::stdlib::abort();
+    }
 }
 
 /// Fills `buffer` with `length` cryptographically strong random bytes (`getentropy(3)`).

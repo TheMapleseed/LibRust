@@ -44,9 +44,14 @@ pub(crate) fn is_secure_execution() -> bool {
 }
 
 /// Names that must be removed from `environ` under secure execution (glibc/musl-aligned).
-#[cfg(feature = "crt")]
+///
+/// All `PURELIBC_*` names are untrusted: harness hooks must never survive
+/// `AT_SECURE` / setuid scrubbing (see `docs/security-policy.kdl`).
 fn env_name_is_untrusted(name: &[u8]) -> bool {
-    if name.starts_with(b"LD_") || name.starts_with(b"MALLOC_") {
+    if name.starts_with(b"LD_")
+        || name.starts_with(b"MALLOC_")
+        || name.starts_with(b"PURELIBC_")
+    {
         return true;
     }
     matches!(
@@ -72,6 +77,19 @@ fn env_name_is_untrusted(name: &[u8]) -> bool {
             | b"TESSDATA_PREFIX"
             | b"ARGP_HELP_FMT"
     )
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::env_name_is_untrusted;
+
+    #[test]
+    fn purelibc_env_names_are_untrusted() {
+        assert!(env_name_is_untrusted(b"PURELIBC_SELF_EXE"));
+        assert!(env_name_is_untrusted(b"PURELIBC_ANYTHING"));
+        assert!(!env_name_is_untrusted(b"PATH"));
+        assert!(!env_name_is_untrusted(b"HOME"));
+    }
 }
 
 /// Compacts `environ` in place, dropping untrusted names when secure.

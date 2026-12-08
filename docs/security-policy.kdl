@@ -1,0 +1,48 @@
+// purelibc entropy + PURELIBC_* environment trust policy (Phase 0 inventory).
+// Product code must follow these rules; harness/build tooling is separate.
+
+policy "PURELIBC_env" {
+    rule "under_AT_SECURE_scrub_all_PURELIBC_star"
+    rule "never_honor_PURELIBC_star_via_plain_getenv"
+    rule "runtime_hooks_use_secure_getenv_and_harness-hooks_feature"
+
+    runtime_hook "PURELIBC_SELF_EXE" {
+        where "realpath(/proc/self/exe) override"
+        trust "harness-only"
+        gated_by "feature harness-hooks + secure_getenv"
+    }
+
+    build_tooling_only {
+        // Not read by shipped libc paths:
+        name "PURELIBC_ABI_LAYOUT_OUT"
+        name "PURELIBC_CC_HOST"
+        name "PURELIBC_DOCKER_PROFILE"
+        name "PURELIBC_REBUILD"
+    }
+
+    unit_test_only {
+        // Unit tests must not use the PURELIBC_* prefix (scrubbed / gated).
+        name "LIBC_UNITTEST_ENV_PROBE"
+        name "LIBC_UNITTEST_LOCAL_KEY"
+    }
+}
+
+policy "entropy_fail_closed" {
+    rule "CSPRNG_retries_EINTR_EAGAIN_then_aborts"
+    rule "CSPRNG_never_zero_fills_on_failure"
+
+    site "arc4random_family" kind="CSPRNG" action="fill_exact_or_abort"
+    site "stack_canary_init" kind="CSPRNG" action="retry_then_abort"
+    site "getentropy" kind="CSPRNG" action="return_EIO_on_failure"
+    site "res_randomid" kind="CSPRNG" action="fill_exact_or_abort"
+    site "resolv_random_txid" kind="CSPRNG" action="return_None"
+    site "netdb_ephemeral_port" kind="CSPRNG" action="return_None"
+    site "mkstemp_fill_temp_suffix" kind="CSPRNG_adjacent" action="return_false_EAGAIN"
+    site "stdio_tmp_name_entropy" kind="CSPRNG_adjacent" action="return_None"
+    site "sem_open_tmp_name" kind="CSPRNG_adjacent" action="retry_or_fail_open"
+
+    known_debt "mtrace_muntrace_stubs" {
+        note "qsort-mem specials stay parent-coupled until real MALLOC_TRACE hooks exist"
+        track "phase4"
+    }
+}

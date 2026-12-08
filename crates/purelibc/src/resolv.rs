@@ -923,8 +923,8 @@ pub unsafe extern "C" fn res_ownok(dn: *const c_char) -> c_int {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn res_randomid() -> c_uint {
     let mut buf = [0u8; 2];
-    // SAFETY: `buf` is writable for 2 bytes.
-    let _ = unsafe { getrandom(buf.as_mut_ptr().cast(), 2, 0) };
+    // CSPRNG: never return a zeroed id after a failed `getrandom`.
+    crate::sys::random::fill_exact_or_abort(&mut buf);
     u16::from_ne_bytes(buf) as c_uint
 }
 

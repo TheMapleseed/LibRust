@@ -85,16 +85,19 @@ run_one() {
     case "$suite" in
         check)
             PLATFORM="$platform" PURELIBC_CC_HOST="$compiler" \
+            PURELIBC_DOCKER_PROFILE=default \
                 ./scripts/in-docker.sh sh scripts/check.sh >"$log" 2>&1
             rc=$?
             ;;
         glibc-tests)
             PLATFORM="$platform" PURELIBC_CC_HOST="$compiler" \
+            PURELIBC_DOCKER_PROFILE=glibc \
                 ./scripts/in-docker.sh sh scripts/run-glibc-tests.sh >"$log" 2>&1
             rc=$?
             ;;
         libc-test)
             PLATFORM="$platform" PURELIBC_CC_HOST="$compiler" \
+            PURELIBC_DOCKER_PROFILE=default \
                 ./scripts/in-docker.sh sh scripts/run-libc-test.sh >"$log" 2>&1
             rc=$?
             ;;

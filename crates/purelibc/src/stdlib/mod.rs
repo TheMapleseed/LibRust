@@ -1374,21 +1374,8 @@ impl Arc4State {
     }
 
     fn refill(&mut self) {
-        let mut filled = 0usize;
-        while filled < ARC4_BUF_LEN {
-            // SAFETY: `self.buf[filled..]` is this thread's private buffer.
-            let n = unsafe {
-                crate::sys::random::getrandom(
-                    self.buf.as_mut_ptr().add(filled).cast(),
-                    ARC4_BUF_LEN - filled,
-                    0,
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-            filled += n as usize;
-        }
+        // CSPRNG: never serve a partially filled / zero-padded buffer.
+        crate::sys::random::fill_exact_or_abort(&mut self.buf);
         self.off = 0;
         self.pid = crate::unistd::getpid();
     }
@@ -1398,10 +1385,6 @@ impl Arc4State {
         while done < out.len() {
             if self.off >= ARC4_BUF_LEN || self.pid != crate::unistd::getpid() {
                 self.refill();
-                if self.off >= ARC4_BUF_LEN {
-                    out[done..].fill(0);
-                    return;
-                }
             }
             let n = (out.len() - done).min(ARC4_BUF_LEN - self.off);
             out[done..done + n].copy_from_slice(&self.buf[self.off..self.off + n]);
@@ -1478,19 +1461,8 @@ fn arc4_draw(out: &mut [u8]) {
         st.draw(out);
         return;
     }
-    // Fallback without TLS: one getrandom into `out`.
-    let mut done = 0usize;
-    while done < out.len() {
-        // SAFETY: `out[done..]` is the caller-provided writable region.
-        let n = unsafe {
-            crate::sys::random::getrandom(out.as_mut_ptr().add(done).cast(), out.len() - done, 0)
-        };
-        if n <= 0 {
-            out[done..].fill(0);
-            return;
-        }
-        done += n as usize;
-    }
+    // Fallback without TLS: still fail-closed (never zero-fill).
+    crate::sys::random::fill_exact_or_abort(out);
 }
 
 /// Returns a cryptographically random 32-bit unsigned integer (`arc4random(3)`).
@@ -1970,13 +1942,14 @@ pub unsafe extern "C" fn realpath(path: *const c_char, resolved_path: *mut c_cha
         set_errno(ENOENT);
         return null_mut();
     }
-    // Static-pie children started via `ld.so` are re-exec'd by glibc's rtld, so
-    // `/proc/self/exe` is the program. The spawn-wrap harness sets
-    // `PURELIBC_SELF_EXE` to the canonical ld.so path so `running_via_ldso`
-    // still observes an ld.so identity.
+    // Harness-only: static-pie children started via `ld.so` are re-exec'd so
+    // `/proc/self/exe` is the program. Spawn-wrap sets `PURELIBC_SELF_EXE` to
+    // the ld.so path. Gated by `harness-hooks` and `secure_getenv` (ignored /
+    // scrubbed under AT_SECURE).
+    #[cfg(feature = "harness-hooks")]
     if raw_bytes == b"/proc/self/exe" {
-        // SAFETY: literal key; `getenv` returns a live environ pointer or null.
-        let override_ptr = unsafe { getenv(c"PURELIBC_SELF_EXE".as_ptr()) };
+        // SAFETY: literal key; `secure_getenv` returns null under secure exec.
+        let override_ptr = unsafe { crate::secure::secure_getenv(c"PURELIBC_SELF_EXE".as_ptr()) };
         if !override_ptr.is_null() {
             // SAFETY: environ values are NUL-terminated.
             let fake = unsafe { CStr::from_ptr(override_ptr) }.to_bytes();
@@ -2567,14 +2540,14 @@ mod tests {
             static HOST_ENVIRON: *mut *mut c_char;
         }
         // SAFETY: test runs in-process without concurrent env mutations on this key.
-        unsafe { std::env::set_var("PURELIBC_ENV_PROBE", "ok-42") };
+        unsafe { std::env::set_var("LIBC_UNITTEST_ENV_PROBE", "ok-42") };
         {
             let _lock = ENV_LOCK.lock();
             // SAFETY: in unit-test binaries, `_start` did not run; mirror host `environ`.
             unsafe { environ = HOST_ENVIRON };
         }
         // SAFETY: NUL-terminated byte literal.
-        let value = unsafe { getenv(c"PURELIBC_ENV_PROBE".as_ptr()) };
+        let value = unsafe { getenv(c"LIBC_UNITTEST_ENV_PROBE".as_ptr()) };
         assert!(!value.is_null());
         // SAFETY: `getenv` returns a pointer to a NUL-terminated entry in `environ`.
         let text = unsafe { CStr::from_ptr(value) };
@@ -2584,33 +2557,33 @@ mod tests {
         // SAFETY: NUL-terminated key and value literals.
         unsafe {
             assert_eq!(
-                setenv(c"PURELIBC_LOCAL_KEY".as_ptr(), c"val1".as_ptr(), 1),
+                setenv(c"LIBC_UNITTEST_LOCAL_KEY".as_ptr(), c"val1".as_ptr(), 1),
                 0
             );
-            let v1 = getenv(c"PURELIBC_LOCAL_KEY".as_ptr());
+            let v1 = getenv(c"LIBC_UNITTEST_LOCAL_KEY".as_ptr());
             assert_eq!(CStr::from_ptr(v1).to_str().expect("utf8"), "val1");
             assert_eq!(
-                setenv(c"PURELIBC_LOCAL_KEY".as_ptr(), c"val2".as_ptr(), 0),
+                setenv(c"LIBC_UNITTEST_LOCAL_KEY".as_ptr(), c"val2".as_ptr(), 0),
                 0
             );
             assert_eq!(
-                CStr::from_ptr(getenv(c"PURELIBC_LOCAL_KEY".as_ptr()))
+                CStr::from_ptr(getenv(c"LIBC_UNITTEST_LOCAL_KEY".as_ptr()))
                     .to_str()
                     .expect("utf8"),
                 "val1"
             );
             assert_eq!(
-                setenv(c"PURELIBC_LOCAL_KEY".as_ptr(), c"val2".as_ptr(), 1),
+                setenv(c"LIBC_UNITTEST_LOCAL_KEY".as_ptr(), c"val2".as_ptr(), 1),
                 0
             );
             assert_eq!(
-                CStr::from_ptr(getenv(c"PURELIBC_LOCAL_KEY".as_ptr()))
+                CStr::from_ptr(getenv(c"LIBC_UNITTEST_LOCAL_KEY".as_ptr()))
                     .to_str()
                     .expect("utf8"),
                 "val2"
             );
-            assert_eq!(unsetenv(c"PURELIBC_LOCAL_KEY".as_ptr()), 0);
-            assert!(getenv(c"PURELIBC_LOCAL_KEY".as_ptr()).is_null());
+            assert_eq!(unsetenv(c"LIBC_UNITTEST_LOCAL_KEY".as_ptr()), 0);
+            assert!(getenv(c"LIBC_UNITTEST_LOCAL_KEY".as_ptr()).is_null());
         }
     }
 

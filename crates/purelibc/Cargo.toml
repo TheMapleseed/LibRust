@@ -21,6 +21,11 @@ crt = ["purelibc-arch/crt"]
 # linker input of a Rust executable references every upstream export and would
 # raise the warning for interfaces the program never calls.
 link-warnings = ["export-symbols"]
+# Test-harness-only env hooks (e.g. `PURELIBC_SELF_EXE` for spawn-wrap). Enable
+# for `purelibc-archive` / glibc-test links; leave off for a production image
+# that must not honor any `PURELIBC_*` runtime override. Hooks still go through
+# `secure_getenv` and are scrubbed under `AT_SECURE`.
+harness-hooks = []
 
 [dependencies]
 pure-syscall = { path = "../pure-syscall" }

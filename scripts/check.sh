@@ -59,6 +59,21 @@ if [ -n "$FOREIGN_SRCS" ]; then
 fi
 echo "ok: zero product .c/.py files (glibc-test harness excluded)"
 
+step "PURELIBC_* runtime hooks must not use plain getenv"
+# Harness env overrides belong behind secure_getenv (+ harness-hooks). Plain
+# getenv(c"PURELIBC_…") would survive AT_SECURE for anything that reads env
+# before scrub, and bypasses the house rule in docs/security-policy.kdl.
+if grep -R --include='*.rs' -n 'getenv(c"PURELIBC_' crates \
+    | grep -v '/tests' \
+    | grep -v '#\[cfg(test)\]' \
+    | grep -v 'secure_getenv' \
+    | grep -q .; then
+    grep -R --include='*.rs' -n 'getenv(c"PURELIBC_' crates >&2 || true
+    echo "FAIL: product code must not call getenv(c\"PURELIBC_…\")" >&2
+    exit 1
+fi
+echo "ok: no plain getenv(PURELIBC_*) in product crates"
+
 step "rustfmt"
 cargo fmt --all -- --check
 

@@ -370,6 +370,22 @@ step_run() {
             esac
             ;;
     esac
+    # One KEY=VALUE per line — never interpolated into an `eval` string.
+    env_file="$(mktemp "$BUILD/$sub/$file.run-env.XXXXXX")"
+    : >"$env_file"
+    # shellcheck disable=SC2086
+    set -- $envtext
+    for tok; do
+        case "$tok" in
+            *=*)
+                key="${tok%%=*}"
+                case "$key" in
+                    ""|*[!A-Za-z0-9_]*) ;;
+                    *) printf '%s\n' "$tok" >>"$env_file" ;;
+                esac
+                ;;
+        esac
+    done
     # `tst-arc4random-thread` forks continuously while tens of worker threads
     # draw entropy; purelibc's getrandom-backed arc4random is correct but the
     # default 20s support timeout is tight on busy CI hosts (glibc's own
@@ -377,22 +393,20 @@ step_run() {
     case "$file" in
         tst-arc4random-thread)
             if [ -z "${TIMEOUTFACTOR:-}" ]; then
-                # Three full phases (arc4random / _buf / _uniform) plus a
-                # continuous fork storm; 10× still races the wall on busy hosts.
-                envtext="$envtext TIMEOUTFACTOR=40"
+                printf '%s\n' "TIMEOUTFACTOR=40" >>"$env_file"
             fi
             ;;
         tst-clock_settime|tst-settimeofday)
             # Upstream gates these behind an explicit opt-in (they mutate the
-            # kernel CLOCK_REALTIME). in-docker.sh already adds CAP_SYS_TIME.
-            envtext="$envtext GLIBC_TEST_ALLOW_TIME_SETTING=1"
+            # kernel CLOCK_REALTIME). glibc docker profile adds CAP_SYS_TIME.
+            printf '%s\n' "GLIBC_TEST_ALLOW_TIME_SETTING=1" >>"$env_file"
             ;;
         tst-support_fuse)
-            # OrbStack/Docker images often lack a pre-created /dev/fuse node
-            # even when the fuse filesystem is present; create the chardev.
+            # Prefer image/--device /dev/fuse from in-docker.sh. If still
+            # missing, create a root-only node (never world-writable).
             if [ ! -e /dev/fuse ]; then
                 mknod /dev/fuse c 10 229 2>/dev/null || true
-                chmod 666 /dev/fuse 2>/dev/null || true
+                chmod 600 /dev/fuse 2>/dev/null || true
             fi
             ;;
     esac
@@ -423,6 +437,15 @@ step_run() {
         # host `timeout` binary pick up a stub libc.so.6 and die before the
         # test starts.
         cd "$GLIBC_DIR/$sub" || exit 1
+        # Build `timeout … env KEY=VAL… prog args…` as an argv vector so probe
+        # env cannot inject shell metacharacters through `eval`.
+        set -- timeout -k 5s "${GLIBC_TEST_TIMEOUT:-600}s" env
+        while IFS= read -r line || [ -n "$line" ]; do
+            [ -n "$line" ] || continue
+            set -- "$@" "$line"
+        done <"$env_file"
+        set -- "$@" "$prog"
+        eval "set -- \"\$@\" $argtext"
         # tests-container: bind shell-container over `/bin/sh` in a private
         # mount namespace (matches glibc's test-container rootfs so chmod of
         # `_PATH_BSHELL` and the `execing` messages apply to the right binary).
@@ -432,8 +455,20 @@ step_run() {
                 echo '#!/bin/sh'
                 echo 'set -e'
                 echo "mount --bind \"$BUILD/support/shell-container\" /bin/sh"
-                # shellcheck disable=SC2086
-                echo "exec timeout -k 5s ${GLIBC_TEST_TIMEOUT:-600}s env $envtext \"$prog\" $argtext"
+                echo "env_file='$env_file'"
+                echo "prog='$prog'"
+                echo "timeout_s='${GLIBC_TEST_TIMEOUT:-600}'"
+                echo "argtext=$(printf '%s' "$argtext" | sed "s/'/'\\\\''/g; s/^/'/; s/$/'/")"
+                cat <<'EOS'
+set -- timeout -k 5s "${timeout_s}s" env
+while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    set -- "$@" "$line"
+done <"$env_file"
+set -- "$@" "$prog"
+eval "set -- \"\$@\" $argtext"
+exec "$@"
+EOS
             } >"$runner"
             chmod +x "$runner"
             if [ -n "$input_file" ]; then
@@ -446,14 +481,14 @@ step_run() {
             exit "$rc"
         fi
         if [ -n "$input_file" ]; then
-            eval "exec timeout -k 5s \"\${GLIBC_TEST_TIMEOUT:-600}s\" env $envtext \"\$prog\" $argtext" \
-                <"$input_file"
+            exec "$@" <"$input_file"
         else
-            eval "exec timeout -k 5s \"\${GLIBC_TEST_TIMEOUT:-600}s\" env $envtext \"\$prog\" $argtext"
+            exec "$@"
         fi
     ) >"$log" 2>&1
     rc=$?
     set -e
+    rm -f "$env_file"
     [ -n "$tmp_arg" ] && rm -f "$tmp_arg"
     case "$rc" in
         0) record PASS "$sub/$file" run ;;

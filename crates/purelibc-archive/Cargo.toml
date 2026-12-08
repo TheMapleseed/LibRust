@@ -12,7 +12,7 @@ name = "purelibc_c"
 crate-type = ["staticlib"]
 
 [dependencies]
-purelibc = { path = "../purelibc", features = ["export-symbols", "crt", "link-warnings"] }
+purelibc = { path = "../purelibc", features = ["export-symbols", "crt", "link-warnings", "harness-hooks"] }
 
 [lints]
 workspace = true

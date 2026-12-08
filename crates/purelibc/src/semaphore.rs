@@ -491,8 +491,8 @@ pub unsafe extern "C" fn sem_open(name: *const c_char, oflag: c_int, mut ap: ...
         let mut tmp = [0u8; 96];
         let seq = TMP_SEM_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut rnd = [0u8; 8];
-        // SAFETY: stack buffer for entropy.
-        let _ = unsafe { crate::sys::random::getrandom(rnd.as_mut_ptr().cast(), rnd.len(), 0) };
+        // Temp shm names must not collapse to `seq` alone on entropy failure.
+        crate::sys::random::fill_exact_or_abort(&mut rnd);
         let ent = u64::from_ne_bytes(rnd) ^ (seq as u64);
         let written = purelibc_core::printf::format_to_slice(
             &mut tmp,

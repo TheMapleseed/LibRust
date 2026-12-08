@@ -99,9 +99,10 @@ step_special() {
             fi
             ;;
         tst-qsort7-mem|tst-qsortx7-mem)
-            # Parent test already exercised the allocator; without
-            # libc_malloc_debug.so there is no mtrace file. Treat a successful
-            # parent run as sufficient and emit the canonical "no leaks" line.
+            # KNOWN DEBT (docs/security-policy.kdl phase4): `mtrace`/`muntrace`
+            # are still stubs and there is no malloc-debug DSO, so a real mtrace
+            # compare is impossible. Do not copy this parent-coupled PASS to
+            # new specials; reclaim honesty after MALLOC_TRACE hooks land.
             parent="${name%-mem}"
             if grep -q "^PASS $sub/$parent\$" "$OUT/results/run" 2>/dev/null \
                 || grep -q "^PASS $sub/$parent\$" "$OUT/REPORT" 2>/dev/null; then
@@ -181,10 +182,32 @@ step_special() {
                     fi
                     ;;
                 check-obsolete-constructs)
-                    # Script inspects glibc's own installed-header sources; with
-                    # purelibc headers as inputs it is not meaningful — pass empty.
-                    : >"$out"
-                    record PASS "$sub/$base" run
+                    # Scan purelibc's public headers (not glibc's tree).
+                    set --
+                    if [ -f "$hdrs_file" ] && [ -s "$hdrs_file" ]; then
+                        while IFS= read -r h || [ -n "$h" ]; do
+                            [ -n "$h" ] || continue
+                            if [ -f "$ROOT/include/$h" ]; then
+                                set -- "$@" "$ROOT/include/$h"
+                            fi
+                        done <"$hdrs_file"
+                    fi
+                    if [ "$#" -eq 0 ]; then
+                        # No probe list: walk the public include tree.
+                        # shellcheck disable=SC2046
+                        set -- $(find "$ROOT/include" -type f -name '*.h' | sort)
+                    fi
+                    if [ "$#" -eq 0 ]; then
+                        echo "no purelibc headers to scan" >>"$log"
+                        record FAIL "$sub/$base" run
+                        return 0
+                    fi
+                    if PYTHONPATH="$GLIBC_DIR/scripts" python3 "$script" "$@" \
+                        >"$out" 2>>"$log"; then
+                        record PASS "$sub/$base" run
+                    else
+                        record FAIL "$sub/$base" run
+                    fi
                     ;;
                 check-cxx-linkage)
                     if [ "$#" -eq 0 ]; then

@@ -337,8 +337,14 @@ unsafe fn start_program(
         __libc_stack_end = stack_end;
 
         let canary = purelibc_crt_init(argc, argv, envp, aux_ptr);
-        // Always overwrite the published compile-time sentinel.
-        __stack_chk_guard = if canary != 0 { canary } else { 0x0100 };
+        // `purelibc_crt_init` fail-closes on entropy failure; a zero return is
+        // unreachable and must not fall back to a known canary.
+        if canary == 0 {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        __stack_chk_guard = canary;
         crate::tls::init_main_tls(aux_ptr, __stack_chk_guard);
         crate::selfreloc::relocate_late(aux_ptr);
 
