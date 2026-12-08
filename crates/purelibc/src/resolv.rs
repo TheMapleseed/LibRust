@@ -1041,9 +1041,16 @@ pub unsafe extern "C" fn res_ninit(state: res_state) -> c_int {
     if is_global_res_state(state) {
         return 0;
     }
-    // Drop any previous owned search strings before overwriting the struct.
-    // SAFETY: `state` is a live non-global context.
-    unsafe { free_owned_dnsrch(state) };
+    // Only free prior owned `dnsrch` strings when this object was already
+    // initialized. A first-time caller often passes an uninitialized
+    // `__res_state`; freeing its garbage pointers would corrupt the heap.
+    // SAFETY: reading `options` is fine on any writable `state`; we only free
+    // when `RES_INIT` marks a previous successful `res_ninit`.
+    let previously_inited = unsafe { ((*state).options & RES_INIT) != 0 };
+    if previously_inited {
+        // SAFETY: prior `res_ninit` installed owned (or null) `dnsrch` entries.
+        unsafe { free_owned_dnsrch(state) };
+    }
     // SAFETY: both sides are live `__res_state` objects; `RES_LOCK` is held.
     unsafe {
         *state = _res;

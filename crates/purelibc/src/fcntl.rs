@@ -171,16 +171,33 @@ pub unsafe extern "C" fn fcntl64(fd: c_int, cmd: c_int, ap: ...) -> c_int {
     unsafe { vfcntl(fd, cmd, ap) }
 }
 
+/// Linux `fcntl` commands that take no third argument (values from
+/// `linux/fcntl.h`). Pulling a vararg for these is undefined behaviour.
+const F_GETSIG: c_int = 11;
+const F_GETLEASE: c_int = 1025;
+const F_GETPIPE_SZ: c_int = 1032;
+const F_GET_SEALS: c_int = 1034;
+/// Linux `fcntl` commands that take an `int` third argument.
+const F_SETSIG: c_int = 10;
+const F_SETLEASE: c_int = 1024;
+const F_NOTIFY: c_int = 1026;
+const F_SETPIPE_SZ: c_int = 1031;
+const F_ADD_SEALS: c_int = 1033;
+
 unsafe fn vfcntl(fd: c_int, cmd: c_int, mut ap: VaList<'_>) -> c_int {
+    // Cascade rule: never invent a vararg for no-arg commands. Unknown cmds
+    // still take a pointer/long (lock ops, `F_GETOWN_EX`, …) as before so
+    // existing callers keep working.
     let arg: usize = match cmd {
-        F_GETFD | F_GETFL | F_GETOWN => 0,
-        F_DUPFD | F_DUPFD_CLOEXEC | F_SETFD | F_SETFL | F_SETOWN => {
+        F_GETFD | F_GETFL | F_GETOWN | F_GETSIG | F_GETLEASE | F_GETPIPE_SZ | F_GET_SEALS => 0,
+        F_DUPFD | F_DUPFD_CLOEXEC | F_SETFD | F_SETFL | F_SETOWN | F_SETSIG | F_SETLEASE
+        | F_NOTIFY | F_SETPIPE_SZ | F_ADD_SEALS => {
             // SAFETY: caller supplies an `int` for integer-argument commands.
             unsafe { ap.next_arg::<c_int>() as isize as usize }
         }
         _ => {
-            // SAFETY: pointer-argument commands (`F_GETLK`, `F_SETLK`, `F_SETLKW`, etc.)
-            // pass a pointer or long-sized argument.
+            // SAFETY: pointer-argument commands (`F_GETLK`, `F_SETLK`, `F_SETLKW`,
+            // `F_GETOWN_EX`, …) pass a pointer or long-sized argument.
             unsafe { ap.next_arg::<*mut c_void>() as usize }
         }
     };

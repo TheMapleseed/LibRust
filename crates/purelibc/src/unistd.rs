@@ -1161,6 +1161,18 @@ unsafe fn faccessat_fallback(
             set_errno(EINVAL);
             return -1;
         }
+        // `AT_EACCESS` cannot be honoured by the flag-ignoring `faccessat`
+        // syscall: permission-check the inode with effective IDs in userspace.
+        // Without `AT_EACCESS`, keep the kernel `faccessat` path so ACL /
+        // capability decisions stay with the kernel (no behaviour change).
+        if flags & AT_EACCESS != 0 {
+            let mut st = crate::sys::stat::stat::default();
+            // SAFETY: `dirfd` is open; `st` is a local buffer.
+            if unsafe { crate::sys::stat::fstat(dirfd, &mut st) } != 0 {
+                return -1;
+            }
+            return access_mode_against_stat(&st, mode, geteuid(), getegid());
+        }
         let name = purelibc_core::fcntl::FdFilename::new(dirfd as u32);
         // SAFETY: `name` is a NUL-terminated `/proc/self/fd/<dirfd>` path.
         let raw = unsafe {

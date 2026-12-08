@@ -854,8 +854,11 @@ unsafe fn child_setup(
                     Ok(SIG_IGN | SIG_DFL) => continue,
                     Ok(_) => SIG_DFL,
                     Err(e) => {
+                        // Signal sanitization is part of spawn's security
+                        // contract; soft-continuing would exec with unknown
+                        // handlers still installed in the parent's address space.
                         errno.0 = e;
-                        continue;
+                        return Err(());
                     }
                 }
             }
@@ -864,6 +867,7 @@ unsafe fn child_setup(
         };
         if let Err(e) = set_kernel_handler(sig, handler) {
             errno.0 = e;
+            return Err(());
         }
     }
 

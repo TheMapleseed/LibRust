@@ -700,7 +700,10 @@ pub unsafe extern "C" fn purelibc_posix_memalign(
 /// Internal `aligned_alloc` implementation exposed as `purelibc_aligned_alloc`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn purelibc_aligned_alloc(alignment: size_t, size: size_t) -> *mut c_void {
-    if !alignment.is_power_of_two() {
+    // C11: `alignment` must be a supported power of two, and `size` must be a
+    // multiple of `alignment`. Rejecting non-multiples preserves the contract
+    // without changing valid (conforming) call sites.
+    if alignment == 0 || !alignment.is_power_of_two() || !size.is_multiple_of(alignment) {
         set_errno(EINVAL);
         return null_mut();
     }

@@ -702,40 +702,49 @@ unsafe extern "C" fn sigcancel_handler(sig: c_int, info: *mut siginfo_t, uctx: *
 }
 
 fn ensure_cancel_handler() {
-    match CANCEL_HANDLER_INIT.load(Ordering::Acquire) {
-        2 => (),
-        0 if CANCEL_HANDLER_INIT
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok() =>
-        {
-            let kact = CancelKernelSigAction {
-                handler: sigcancel_handler as *const () as usize,
-                flags: (SA_SIGINFO | SA_RESTORER) as c_uint as c_ulong,
-                restorer: purelibc_restore_rt,
-                mask: 0,
-            };
-            // SAFETY: `kact` is a valid 32-byte kernel `rt_sigaction` descriptor for internal `SIGCANCEL`.
-            let raw = unsafe {
-                syscall4(
-                    nr::RT_SIGACTION,
-                    SIGCANCEL as usize,
-                    (&raw const kact) as usize,
-                    0,
-                    core::mem::size_of::<u64>(),
-                )
-            };
-            if decode(raw).is_ok() {
-                CANCEL_HANDLER_INIT.store(2, Ordering::Release);
-            } else {
-                // Leave uninitialized so a later caller can retry; do not claim
-                // cancellation is armed when the handler install failed.
-                CANCEL_HANDLER_INIT.store(0, Ordering::Release);
+    // States: 0 = unset, 1 = install in progress, 2 = armed.
+    // Waiters must not spin forever on `!= 2`: an install failure returns to 0
+    // so another thread (or this one) can retry the CAS.
+    loop {
+        match CANCEL_HANDLER_INIT.load(Ordering::Acquire) {
+            2 => return,
+            0 if CANCEL_HANDLER_INIT
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok() =>
+            {
+                let kact = CancelKernelSigAction {
+                    handler: sigcancel_handler as *const () as usize,
+                    flags: (SA_SIGINFO | SA_RESTORER) as c_uint as c_ulong,
+                    restorer: purelibc_restore_rt,
+                    mask: 0,
+                };
+                // SAFETY: `kact` is a valid 32-byte kernel `rt_sigaction` descriptor for internal `SIGCANCEL`.
+                let raw = unsafe {
+                    syscall4(
+                        nr::RT_SIGACTION,
+                        SIGCANCEL as usize,
+                        (&raw const kact) as usize,
+                        0,
+                        core::mem::size_of::<u64>(),
+                    )
+                };
+                if decode(raw).is_ok() {
+                    CANCEL_HANDLER_INIT.store(2, Ordering::Release);
+                } else {
+                    // Leave unset so later callers can retry; do not claim
+                    // cancellation is armed when the handler install failed.
+                    CANCEL_HANDLER_INIT.store(0, Ordering::Release);
+                }
+                return;
             }
-        }
-        _ => {
-            while CANCEL_HANDLER_INIT.load(Ordering::Acquire) != 2 {
-                core::hint::spin_loop();
+            1 => {
+                // Another thread is installing; wait until it leaves "in progress".
+                while CANCEL_HANDLER_INIT.load(Ordering::Acquire) == 1 {
+                    core::hint::spin_loop();
+                }
+                // Loop: either 2 (done) or 0 (failed — retry CAS).
             }
+            _ => core::hint::spin_loop(),
         }
     }
 }
