@@ -37,23 +37,35 @@ global_asm!(
 );
 
 #[cfg(target_arch = "aarch64")]
+// glibc `__startcontext`: PC lands here; x20 = func, x19 = uc_link.
+// `cfi_undefined(x30)` marks the outermost frame so `_Unwind_Backtrace` stops
+// (BZ 18508 / tst-makecontext). Use a single raw asm string so the assembler
+// emits a real `.eh_frame` FDE (split `global_asm!` args dropped the CFI).
 global_asm!(
-    ".text",
-    ".globl __purelibc_makecontext_ret",
-    ".type  __purelibc_makecontext_ret,%function",
-    // x19 holds the uc_link pointer (set by makecontext).
-    "__purelibc_makecontext_ret:",
-    "cbz  x19, 1f",
-    "mov  x0, x19",
-    "bl   setcontext",
-    // If setcontext fails, fall through.
-    "1:",
-    "mov  x0, #0",
-    "bl   exit",
-    // Should not be reached.
-    "brk  #0",
+    r#"
+    .text
+    .globl __purelibc_startcontext
+    .type  __purelibc_startcontext,%function
+    .cfi_startproc
+__purelibc_startcontext:
+    .cfi_undefined x30
+    blr  x20
+    mov  x0, x19
+    cbnz x0, 1f
+    mov  x0, #0
+    b    exit
+1:
+    b    setcontext
+    .cfi_endproc
+"#
 );
 
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" {
+    fn __purelibc_startcontext();
+}
+
+#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn __purelibc_makecontext_ret();
 }
@@ -71,7 +83,8 @@ unsafe extern "C" {
 /// # Safety
 ///
 /// * `ucp` must be a valid pointer to an initialised `ucontext_t`.
-/// * The variadic arguments must all be `int`-width integers.
+/// * The variadic arguments must be integers or pointers. Each is taken as a full
+///   64-bit register value, as glibc does, so pointer arguments arrive intact.
 /// * The stack region pointed to by `uc_stack` must be large enough for the
 ///   function call and must remain valid until the context is no longer active.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
@@ -144,8 +157,8 @@ pub unsafe extern "C" fn makecontext(
         // Stream each argument into its register or its stack slot (1-based,
         // after the return address).
         for i in 0..nargs {
-            // SAFETY: caller guarantees `argc` `int`-width variadic arguments follow.
-            let v = unsafe { ap.next_arg::<c_int>() } as usize;
+            // SAFETY: caller guarantees `argc` register-sized variadic arguments follow.
+            let v = unsafe { ap.next_arg::<u64>() } as usize;
             if i < 6 {
                 gregs[ARG_REGS[i]] = v as Reg;
             } else {
@@ -164,6 +177,8 @@ pub unsafe extern "C" fn makecontext(
 
     #[cfg(target_arch = "aarch64")]
     {
+        // Layout matches glibc `sysdeps/unix/sysv/linux/aarch64/makecontext.c`:
+        // PC = `__startcontext`, x20 = func, x19 = uc_link, x29 = x30 = 0.
         let mctx = &mut uc.uc_mcontext;
 
         let nargs = argc.max(0) as usize;
@@ -171,29 +186,28 @@ pub unsafe extern "C" fn makecontext(
 
         // AArch64 integer ABI: first 8 args in x0..x7; additional args on stack.
         let stack_args = nargs.saturating_sub(8);
-        // 16-byte-aligned SP (AArch64 ABI requires 16-byte alignment).
-        let stack_bytes_aligned = (stack_args * 8).next_multiple_of(16);
-        let aligned_sp = (stack_top.wrapping_sub(stack_bytes_aligned)) & !15;
+        let aligned_sp = (stack_top.wrapping_sub(stack_args * 8)) & !15;
         let stack_ptr = aligned_sp as *mut usize;
 
-        // Stream the variadic arguments straight into x0..x7 or the stack slots
-        // computed above. No intermediate buffer, so any `argc` is honoured.
-        for i in 0..nargs {
-            // SAFETY: caller guarantees `argc` `int`-width variadic arguments follow.
-            let v = unsafe { ap.next_arg::<c_int>() } as usize;
-            if i < 8 {
-                mctx.regs[i] = v as u64;
-            } else {
-                // SAFETY: slot `i - 8` lies within `[aligned_sp, stack_top)`.
-                unsafe { *stack_ptr.add(i - 8) = v };
+        for (i, reg) in mctx.regs.iter_mut().take(8).enumerate() {
+            if i >= nargs {
+                break;
             }
+            // SAFETY: caller guarantees `argc` register-sized variadic arguments follow.
+            *reg = unsafe { ap.next_arg::<u64>() };
+        }
+        for i in 8..nargs {
+            // SAFETY: caller guarantees `argc` register-sized variadic arguments follow.
+            let v = unsafe { ap.next_arg::<u64>() } as usize;
+            // SAFETY: slot `i - 8` lies within `[aligned_sp, stack_top)`.
+            unsafe { *stack_ptr.add(i - 8) = v };
         }
 
-        // PC = func, SP = prepared stack, LR (x30/regs[30]) = trampoline,
-        // x19 (regs[19]) = uc_link.
-        mctx.pc = func as *const () as usize as u64;
+        mctx.pc = __purelibc_startcontext as *const () as usize as u64;
         mctx.sp = aligned_sp as u64;
-        mctx.regs[30] = __purelibc_makecontext_ret as *const () as usize as u64;
         mctx.regs[19] = uc.uc_link as *const () as usize as u64;
+        mctx.regs[20] = func as *const () as usize as u64;
+        mctx.regs[29] = 0;
+        mctx.regs[30] = 0;
     }
 }

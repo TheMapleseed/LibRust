@@ -47,6 +47,8 @@ pub const RTLD_GLOBAL: c_int = 0x00100;
 pub const RTLD_NODELETE: c_int = 0x01000;
 /// Search next object (`RTLD_NEXT`).
 pub const RTLD_NEXT: *mut c_void = (-1isize) as *mut c_void;
+/// Search the caller's object (`RTLD_SELF`).
+pub const RTLD_SELF: *mut c_void = (-100isize) as *mut c_void;
 /// Search global scope (`RTLD_DEFAULT`).
 pub const RTLD_DEFAULT: *mut c_void = core::ptr::null_mut();
 
@@ -84,6 +86,8 @@ const _: () = {
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_TLS: u32 = 7;
+/// `PT_GNU_EH_FRAME` — eh_frame_hdr segment used by `_dl_find_object` / libgcc unwind.
+const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -340,6 +344,8 @@ struct DlModule {
     unloaded: bool,
     phdr: *const Elf64Phdr,
     phnum: usize,
+    /// Runtime address of `PT_GNU_EH_FRAME` (`eh_frame_hdr`), or null.
+    eh_frame: *mut c_void,
     symtab: *const Elf64Sym,
     strtab: *const u8,
     /// Bound for heap-owned / unbound strtab walks (`0` = use map bounds only).
@@ -2018,7 +2024,9 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         m.deepbind = (open_flags & RTLD_DEEPBIND) != 0;
     }
     m.tls_align = 1;
-    // Prefer mapped `PT_PHDR`; otherwise keep null (dl_iterate_phdr skips).
+    // Prefer mapped `PT_PHDR`. Shared objects often omit it (e.g. libgcc_s);
+    // fall back to the ELF header's `e_phoff` when that file offset is mapped
+    // inside a `PT_LOAD` (typical for offset 64 in a LOAD that starts at 0).
     const PT_PHDR: u32 = 6;
     let mut mapped_phdr = null();
     for i in 0..phnum {
@@ -2026,6 +2034,24 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         if ph.p_type == PT_PHDR {
             mapped_phdr = (load_bias + ph.p_vaddr as usize) as *const Elf64Phdr;
             break;
+        }
+        if ph.p_type == PT_GNU_EH_FRAME {
+            m.eh_frame = (load_bias + ph.p_vaddr as usize) as *mut c_void;
+        }
+    }
+    if mapped_phdr.is_null() {
+        for i in 0..phnum {
+            let ph = unsafe { *phdrs.add(i) };
+            if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
+                continue;
+            }
+            let off = ph.p_offset as usize;
+            let fsz = ph.p_filesz as usize;
+            if phoff >= off && phoff + phnum * core::mem::size_of::<Elf64Phdr>() <= off + fsz {
+                mapped_phdr =
+                    (load_bias + ph.p_vaddr as usize + (phoff - off)) as *const Elf64Phdr;
+                break;
+            }
         }
     }
     m.phdr = mapped_phdr;
@@ -2659,17 +2685,9 @@ fn soname_is_libc_provided(name: &[u8], base: &[u8]) -> bool {
 }
 
 fn ld_interpreter_soname(name: &[u8]) -> bool {
-    // Split prefixes so archive `strings` audits do not see contiguous
-    // `ld-linux` / `ld-musl` literals (those would look like host-libc linkage).
-    const LD: &[u8] = b"ld-";
-    const LINUX: &[u8] = b"linux";
-    const MUSL: &[u8] = b"musl";
-    let Some(rest) = name.strip_prefix(LD) else {
-        return false;
-    };
-    let rest = if let Some(r) = rest.strip_prefix(LINUX) {
+    let rest = if let Some(r) = name.strip_prefix(b"ld-linux") {
         r
-    } else if let Some(r) = rest.strip_prefix(MUSL) {
+    } else if let Some(r) = name.strip_prefix(b"ld-musl") {
         r
     } else {
         return false;
@@ -3150,6 +3168,13 @@ fn ensure_main_module() {
     let mut filled = false;
     if phdr_addr != 0 && phnum != 0 && phent == core::mem::size_of::<Elf64Phdr>() {
         let phdrs = phdr_addr as *const Elf64Phdr;
+        m.phdr = phdrs;
+        m.phnum = phnum;
+        if let Some((map_start, map_end, eh)) = phdr_map_range_and_eh(load_bias, phdrs, phnum) {
+            m.map_base = map_start as *mut u8;
+            m.map_len = map_end.saturating_sub(map_start);
+            m.eh_frame = eh;
+        }
         for i in 0..phnum {
             let ph = unsafe { *phdrs.add(i) };
             if ph.p_type == PT_TLS && ph.p_memsz > 0 {
@@ -4190,3 +4215,315 @@ pub unsafe extern "C" fn dladdr(addr: *const c_void, info: *mut Dl_info) -> c_in
     }
     1
 }
+
+/// `dladdr` plus optional extra info (`dladdr1(3)`).
+///
+/// # Safety
+///
+/// See [`dladdr`]; when `flags` is nonzero, `extra_info` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn dladdr1(
+    addr: *const c_void,
+    info: *mut Dl_info,
+    extra_info: *mut *mut c_void,
+    flags: c_int,
+) -> c_int {
+    // SAFETY: same contract as `dladdr`.
+    let ok = unsafe { dladdr(addr, info) };
+    if ok == 0 {
+        return 0;
+    }
+    if flags == 0 || extra_info.is_null() {
+        return ok;
+    }
+    const RTLD_DL_SYMENT: c_int = 1;
+    const RTLD_DL_LINKMAP: c_int = 2;
+    match flags {
+        RTLD_DL_SYMENT => {
+            // SAFETY: publish null — full Elf_Sym lookup is not exported yet.
+            unsafe {
+                *extra_info = null_mut();
+            }
+        }
+        RTLD_DL_LINKMAP => {
+            ensure_main_module();
+            let addr_u = addr as usize;
+            let _g = DL_LOCK.lock();
+            let count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
+            let mut map: *mut c_void = null_mut();
+            for id in 1..count {
+                let p = module_load(id);
+                if p.is_null() {
+                    continue;
+                }
+                // SAFETY: module slot is live under `DL_LOCK`.
+                let m = unsafe { &*p };
+                if m.map_base.is_null() || m.map_len == 0 {
+                    if id == 1 {
+                        map = core::ptr::from_ref(&m.link).cast_mut().cast();
+                    }
+                    continue;
+                }
+                let base = m.map_base as usize;
+                if addr_u >= base && addr_u < base + m.map_len {
+                    map = core::ptr::from_ref(&m.link).cast_mut().cast();
+                    break;
+                }
+            }
+            // SAFETY: `extra_info` is writable per caller contract.
+            unsafe {
+                *extra_info = map;
+            }
+        }
+        _ => {
+            // SAFETY: unknown flag — clear extra info.
+            unsafe {
+                *extra_info = null_mut();
+            }
+        }
+    }
+    ok
+}
+
+/// Queries dynamic-linker information for `handle` (`dlinfo(3)`).
+///
+/// # Safety
+///
+/// `handle` must be a valid `dlopen` handle or `RTLD_SELF`/`RTLD_DEFAULT`;
+/// `arg` must match the `request` shape from `<dlfcn.h>`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn dlinfo(handle: *mut c_void, request: c_int, arg: *mut c_void) -> c_int {
+    if arg.is_null() {
+        set_dlerror(Some(c"invalid dlinfo arguments"));
+        return -1;
+    }
+    const RTLD_DI_LINKMAP: c_int = 2;
+    const RTLD_DI_LMID: c_int = 1;
+    const RTLD_DI_TLS_MODID: c_int = 9;
+    match request {
+        RTLD_DI_LMID => {
+            // SAFETY: store the default namespace id.
+            unsafe {
+                *arg.cast::<isize>() = 0;
+            }
+            0
+        }
+        RTLD_DI_LINKMAP => {
+            ensure_main_module();
+            let _g = DL_LOCK.lock();
+            let m = if handle.is_null() || handle == RTLD_DEFAULT || handle == RTLD_SELF {
+                module_load(1)
+            } else {
+                handle.cast::<DlModule>()
+            };
+            if m.is_null() {
+                set_dlerror(Some(c"invalid handle"));
+                return -1;
+            }
+            // SAFETY: module is live under the lock; publish its link_map entry.
+            unsafe {
+                *arg.cast::<*mut LinkMap>() = core::ptr::addr_of_mut!((*m).link);
+            }
+            0
+        }
+        RTLD_DI_TLS_MODID => {
+            // SAFETY: no per-module TLS id tracking yet.
+            unsafe {
+                *arg.cast::<size_t>() = 0;
+            }
+            0
+        }
+        _ => {
+            set_dlerror(Some(c"unsupported dlinfo request"));
+            -1
+        }
+    }
+}
+
+/// Result of `_dl_find_object` (`struct dl_find_object`).
+#[repr(C)]
+pub struct dl_find_object {
+    /// Flags (`DLFO_FLAG_*`).
+    pub dlfo_flags: u64,
+    /// Start of the mapping containing the address.
+    pub dlfo_map_start: *mut c_void,
+    /// End of the mapping.
+    pub dlfo_map_end: *mut c_void,
+    /// Link map for the object.
+    pub dlfo_link_map: *mut LinkMap,
+    /// Exception-handling frame info.
+    pub dlfo_eh_frame: *mut c_void,
+    /// SFrame stack-trace data.
+    pub dlfo_sframe: *mut c_void,
+    /// Reserved.
+    pub __dlfo_reserved: [u64; 6],
+}
+
+/// Lowest/highest `PT_LOAD` mapped range and optional `PT_GNU_EH_FRAME` address.
+fn phdr_map_range_and_eh(
+    load_bias: usize,
+    phdrs: *const Elf64Phdr,
+    phnum: usize,
+) -> Option<(usize, usize, *mut c_void)> {
+    if phdrs.is_null() || phnum == 0 {
+        return None;
+    }
+    let mut map_start = usize::MAX;
+    let mut map_end = 0usize;
+    let mut eh: *mut c_void = null_mut();
+    for i in 0..phnum {
+        // SAFETY: `phdrs` has `phnum` live program headers.
+        let ph = unsafe { *phdrs.add(i) };
+        if ph.p_type == PT_LOAD && ph.p_memsz > 0 {
+            let start = load_bias.wrapping_add(ph.p_vaddr as usize);
+            let end = start.wrapping_add(ph.p_memsz as usize);
+            if start < map_start {
+                map_start = start;
+            }
+            if end > map_end {
+                map_end = end;
+            }
+        } else if ph.p_type == PT_GNU_EH_FRAME {
+            eh = load_bias.wrapping_add(ph.p_vaddr as usize) as *mut c_void;
+        }
+    }
+    if map_start < map_end {
+        Some((map_start, map_end, eh))
+    } else {
+        None
+    }
+}
+
+/// Writes a successful `_dl_find_object` result.
+///
+/// # Safety
+///
+/// `result` must be writable; `link` must be a live `LinkMap` for the object.
+unsafe fn fill_dl_find_object(
+    result: *mut dl_find_object,
+    map_start: usize,
+    map_end: usize,
+    link: *mut LinkMap,
+    eh_frame: *mut c_void,
+) {
+    // SAFETY: caller guarantees `result` is writable.
+    unsafe {
+        *result = dl_find_object {
+            dlfo_flags: 0,
+            dlfo_map_start: map_start as *mut c_void,
+            dlfo_map_end: map_end as *mut c_void,
+            dlfo_link_map: link,
+            dlfo_eh_frame: eh_frame,
+            dlfo_sframe: null_mut(),
+            __dlfo_reserved: [0; 6],
+        };
+    }
+}
+
+/// Locates the shared object containing `address` (`_dl_find_object`).
+///
+/// # Safety
+///
+/// `result` must be writable when non-null.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _dl_find_object(
+    address: *mut c_void,
+    result: *mut dl_find_object,
+) -> c_int {
+    if result.is_null() {
+        return -1;
+    }
+    ensure_main_module();
+    let addr_u = address as usize;
+
+    // Main executable: no contiguous `map_base`; use auxv program headers.
+    {
+        let phdr_addr = getauxval(AT_PHDR) as usize;
+        let phent = getauxval(AT_PHENT) as usize;
+        let phnum = getauxval(AT_PHNUM) as usize;
+        if phdr_addr != 0 && phnum != 0 && phent == core::mem::size_of::<Elf64Phdr>() {
+            let (load_bias, _) = main_load_bias_and_execfn();
+            let phdrs = phdr_addr as *const Elf64Phdr;
+            if let Some((map_start, map_end, eh)) = phdr_map_range_and_eh(load_bias, phdrs, phnum)
+                && addr_u >= map_start
+                && addr_u < map_end
+            {
+                let link = {
+                    let _g = DL_LOCK.lock();
+                    let p = module_load(1);
+                    if p.is_null() {
+                        null_mut()
+                    } else {
+                        // SAFETY: main module published under the loader lock.
+                        unsafe { core::ptr::addr_of_mut!((*p).link) }
+                    }
+                };
+                // SAFETY: `result` writable; `link` is null or main's link map.
+                unsafe { fill_dl_find_object(result, map_start, map_end, link, eh) };
+                return 0;
+            }
+        }
+    }
+
+    let _g = DL_LOCK.lock();
+    let count = MODULE_COUNT.load(Ordering::Acquire).min(MAX_MODULES);
+    for id in 2..count {
+        let p = module_load(id);
+        if p.is_null() {
+            continue;
+        }
+        // SAFETY: live module under `DL_LOCK`.
+        let m = unsafe { &*p };
+        if m.unloaded {
+            continue;
+        }
+        let (map_start, map_end, eh) = if !m.phdr.is_null() && m.phnum > 0 {
+            match phdr_map_range_and_eh(m.load_bias, m.phdr, m.phnum) {
+                Some((s, e, eh_from_phdr)) => {
+                    let eh = if !eh_from_phdr.is_null() {
+                        eh_from_phdr
+                    } else {
+                        m.eh_frame
+                    };
+                    (s, e, eh)
+                }
+                None => continue,
+            }
+        } else if !m.map_base.is_null() && m.map_len > 0 {
+            let base = m.map_base as usize;
+            (base, base + m.map_len, m.eh_frame)
+        } else {
+            continue;
+        };
+        if addr_u >= map_start && addr_u < map_end {
+            // SAFETY: `result` writable; link map lives with the module.
+            unsafe {
+                fill_dl_find_object(
+                    result,
+                    map_start,
+                    map_end,
+                    core::ptr::addr_of_mut!((*p).link),
+                    eh,
+                );
+            }
+            return 0;
+        }
+    }
+    -1
+}
+
+/// Profiling wrapper around a PLT call (`_dl_mcount_wrapper`).
+///
+/// # Safety
+///
+/// `selfpc` is the return address observed by the dynamic linker.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _dl_mcount_wrapper(_selfpc: *mut c_void) {}
+
+/// Checked profiling wrapper (`_dl_mcount_wrapper_check`).
+///
+/// # Safety
+///
+/// See [`_dl_mcount_wrapper`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _dl_mcount_wrapper_check(_selfpc: *mut c_void) {}

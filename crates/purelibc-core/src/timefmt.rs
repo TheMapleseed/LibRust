@@ -1835,11 +1835,9 @@ impl Sp<'_> {
                             if let Some(adv) = self.match_string(Str::Narrow(b"AM"), rp) {
                                 rp = adv;
                                 s.is_pm = false;
-                            } else if let Some(adv) = self.match_string(Str::Narrow(b"PM"), rp) {
-                                rp = adv;
-                                s.is_pm = true;
                             } else {
-                                return None;
+                                rp = self.match_string(Str::Narrow(b"PM"), rp)?;
+                                s.is_pm = true;
                             }
                         }
                     }
@@ -2379,9 +2377,7 @@ pub fn format_uses_zone(fmt: Str<'_>) -> bool {
         }
         while i < len {
             let c = fmt.at(i);
-            let flag = [b'_', b'-', b'0', b'^', b'#', b'E', b'O']
-                .iter()
-                .any(|&f| c == u32::from(f))
+            let flag = b"_-0^#EO".iter().any(|&f| c == u32::from(f))
                 || (u32::from(b'1')..=u32::from(b'9')).contains(&c);
             if flag {
                 i += 1;

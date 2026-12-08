@@ -15,6 +15,12 @@ default = []
 export-symbols = ["purelibc-alloc/export-symbols", "purelibc-arch/export-symbols"]
 # Provide the `_start` process entry point. It calls the program's C `main`.
 crt = ["purelibc-arch/crt"]
+# Attach GNU ld link-time warnings (`.gnu.warning.<symbol>`) to the dangerous
+# interfaces (`gets`, `tmpnam`, `tempnam`), as glibc does, so a C program that
+# calls one is warned when it is linked. Enable only for the C archive: the
+# linker input of a Rust executable references every upstream export and would
+# raise the warning for interfaces the program never calls.
+link-warnings = ["export-symbols"]
 
 [dependencies]
 pure-syscall = { path = "../pure-syscall" }

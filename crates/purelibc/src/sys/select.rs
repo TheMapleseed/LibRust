@@ -173,6 +173,10 @@ pub unsafe extern "C" fn select(
     crate::ret_c_int(raw)
 }
 
+c_function_alias! {
+    "__select" => select,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

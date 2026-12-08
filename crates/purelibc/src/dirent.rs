@@ -13,7 +13,7 @@ use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_DIRECTORY, O_RDONLY, openat_raw};
 use crate::malloc::{free, malloc, realloc};
 use crate::stdlib::qsort::qsort;
 use crate::string::{strcmp, strverscmp};
-use crate::types::{ino_t, off_t};
+use crate::types::{ino_t, off_t, size_t, ssize_t};
 use crate::unistd::{SEEK_SET, close, lseek};
 
 /// Unknown file type (`DT_UNKNOWN`).
@@ -334,28 +334,18 @@ pub unsafe extern "C" fn versionsort(a: *mut *const dirent, b: *mut *const diren
     unsafe { strverscmp((**a).d_name.as_ptr(), (**b).d_name.as_ptr()) }
 }
 
-/// Scans directory `dirp`, filtering and sorting matching entries (`scandir(3)`).
+/// Scans an open directory stream, filtering and sorting matching entries.
 ///
 /// # Safety
 ///
-/// `dirp` must be NUL-terminated; `namelist` must be writable for `*mut *mut dirent`.
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn scandir(
-    dirp: *const c_char,
+/// `d` must be a live `DIR`; `namelist` must be writable for `*mut *mut dirent`.
+/// On return `d` is closed.
+unsafe fn scandir_stream(
+    d: *mut DIR,
     namelist: *mut *mut *mut dirent,
     filter: Option<unsafe extern "C" fn(*const dirent) -> c_int>,
     compar: Option<unsafe extern "C" fn(*mut *const dirent, *mut *const dirent) -> c_int>,
 ) -> c_int {
-    if dirp.is_null() || namelist.is_null() {
-        set_errno(EINVAL);
-        return -1;
-    }
-    // SAFETY: `dirp` is NUL-terminated.
-    let d = unsafe { opendir(dirp) };
-    if d.is_null() {
-        return -1;
-    }
-
     let mut list: *mut *mut dirent = null_mut();
     let mut cap = 0usize;
     let mut count = 0usize;
@@ -451,6 +441,63 @@ pub unsafe extern "C" fn scandir(
     count as c_int
 }
 
+/// Scans directory `dirp`, filtering and sorting matching entries (`scandir(3)`).
+///
+/// # Safety
+///
+/// `dirp` must be NUL-terminated; `namelist` must be writable for `*mut *mut dirent`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn scandir(
+    dirp: *const c_char,
+    namelist: *mut *mut *mut dirent,
+    filter: Option<unsafe extern "C" fn(*const dirent) -> c_int>,
+    compar: Option<unsafe extern "C" fn(*mut *const dirent, *mut *const dirent) -> c_int>,
+) -> c_int {
+    if dirp.is_null() || namelist.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: `dirp` is NUL-terminated.
+    let d = unsafe { opendir(dirp) };
+    if d.is_null() {
+        return -1;
+    }
+    // SAFETY: `d` is live; `namelist` is writable.
+    unsafe { scandir_stream(d, namelist, filter, compar) }
+}
+
+/// Scans directory `dir` relative to `dirfd` (`scandirat(3)`).
+///
+/// # Safety
+///
+/// `dir` must be NUL-terminated; `namelist` must be writable for `*mut *mut dirent`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn scandirat(
+    dirfd: c_int,
+    dir: *const c_char,
+    namelist: *mut *mut *mut dirent,
+    filter: Option<unsafe extern "C" fn(*const dirent) -> c_int>,
+    compar: Option<unsafe extern "C" fn(*mut *const dirent, *mut *const dirent) -> c_int>,
+) -> c_int {
+    if dir.is_null() || namelist.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: `dir` contract matches `openat_raw`.
+    let fd = unsafe { openat_raw(dirfd, dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0) };
+    if fd < 0 {
+        return -1;
+    }
+    let d = fdopendir(fd);
+    if d.is_null() {
+        // SAFETY: `fd` was opened above and `fdopendir` failed.
+        let _ = unsafe { close(fd) };
+        return -1;
+    }
+    // SAFETY: `d` owns `fd`; `namelist` is writable.
+    unsafe { scandir_stream(d, namelist, filter, compar) }
+}
+
 /// Returns the underlying file descriptor of `dirp`.
 ///
 /// # Safety
@@ -484,6 +531,54 @@ pub unsafe extern "C" fn closedir(dirp: *mut DIR) -> c_int {
     // SAFETY: `dirp` was allocated with `malloc`.
     unsafe { free(dirp.cast()) };
     rc
+}
+
+/// Reads directory entries from `fd` into `buf` as `struct dirent64` records
+/// (`getdents64(2)`); lengths above `INT_MAX` are clamped as glibc does.
+///
+/// # Safety
+///
+/// `buf` must be writable for `nbytes` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getdents64(
+    fd: c_int,
+    buf: *mut core::ffi::c_void,
+    nbytes: size_t,
+) -> ssize_t {
+    let nbytes = nbytes.min(c_int::MAX as size_t);
+    // SAFETY: the kernel writes at most `nbytes` bytes to `buf`.
+    crate::ret_ssize(unsafe { syscall3(nr::GETDENTS64, fd as usize, buf as usize, nbytes) })
+}
+
+/// BSD `getdirentries`: [`getdents64`] that also reports, in `basep`, the
+/// directory offset the read started from.
+///
+/// # Safety
+///
+/// `buf` must be writable for `nbytes` bytes; `basep` null or writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getdirentries(
+    fd: c_int,
+    buf: *mut c_char,
+    nbytes: size_t,
+    basep: *mut off_t,
+) -> ssize_t {
+    let base = lseek(fd, 0, crate::unistd::SEEK_CUR);
+    // SAFETY: forwarded under this function's contract.
+    let result = unsafe { getdents64(fd, buf.cast(), nbytes) };
+    if result != -1 && !basep.is_null() {
+        // SAFETY: `basep` is non-null and writable per the contract.
+        unsafe { basep.write(base) };
+    }
+    result
+}
+
+c_function_alias! {
+    "getdirentries64" => getdirentries,
+    "alphasort64" => alphasort,
+    "scandir64" => scandir,
+    "scandirat64" => scandirat,
+    "versionsort64" => versionsort,
 }
 
 #[cfg(test)]

@@ -1,23 +1,48 @@
-/* Purelibc declarative C ABI header: <pty.h> */
+/* Functions for pseudo TTY handling.
+   Copyright (C) 1996-2026 Free Software Foundation, Inc.
+   This file is part of the GNU C Library.
+
+   The GNU C Library is free software; you can redistribute it and/or
+   modify it under the terms of the GNU Lesser General Public
+   License as published by the Free Software Foundation; either
+   version 2.1 of the License, or (at your option) any later version.
+
+   The GNU C Library is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   Lesser General Public License for more details.
+
+   You should have received a copy of the GNU Lesser General Public
+   License along with the GNU C Library; if not, see
+   <https://www.gnu.org/licenses/>.  */
+
 #ifndef _PTY_H
-#define _PTY_H
+#define _PTY_H	1
+
+#include <features.h>
+
+struct termios;
+struct winsize;
 
 #include <termios.h>
 #include <sys/ioctl.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
 
-/* If non-null, `name` must provide at least TTY_NAME_MAX (32) bytes. */
-int openpty(int *amaster, int *aslave, char *name, const struct termios *termp,
-            const struct winsize *winp);
-pid_t forkpty(int *amaster, char *name, const struct termios *termp,
-              const struct winsize *winp);
-int login_tty(int fd);
+__BEGIN_DECLS
 
-#ifdef __cplusplus
-}
-#endif
+/* Create pseudo tty master slave pair with NAME and set terminal
+   attributes according to TERMP and WINP and return handles for both
+   ends in AMASTER and ASLAVE.  */
+extern int openpty (int *__amaster, int *__aslave, char *__name,
+		    const struct termios *__termp,
+		    const struct winsize *__winp) __THROW;
 
-#endif /* _PTY_H */
+/* Create child process and establish the slave pseudo terminal as the
+   child's controlling terminal.  */
+extern int forkpty (int *__amaster, char *__name,
+		    const struct termios *__termp,
+		    const struct winsize *__winp) __THROW;
+
+__END_DECLS
+
+#endif	/* pty.h */

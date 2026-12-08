@@ -26,7 +26,8 @@ pub const CLOCK_BOOTTIME: c_int = 7;
 /// Flag to `clock_nanosleep`: absolute timestamp.
 pub const TIMER_ABSTIME: c_int = 1;
 
-const fn is_leap(year: i64) -> bool {
+/// Whether `year` is a Gregorian leap year.
+pub const fn is_leap(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 

@@ -69,13 +69,17 @@ pub unsafe extern "C" fn __fpending(fp: *mut FILE) -> usize {
     if fp.is_null() {
         return 0;
     }
-    // SAFETY: `fp` is a valid stream per caller contract.
+    // SAFETY: `fp` is a valid stream; the lock takes back bytes written by
+    // inline `putc_unlocked` before `wpos` is read.
     unsafe {
-        if (*fp).last_op == LAST_OP_WRITE {
+        (*fp).lock();
+        let n = if (*fp).last_op == LAST_OP_WRITE {
             (*fp).wpos
         } else {
             0
-        }
+        };
+        (*fp).unlock();
+        n
     }
 }
 

@@ -392,6 +392,125 @@ pub unsafe extern "C" fn putspent(p: *const spwd, stream: *mut FILE) -> c_int {
     if n < 0 { -1 } else { 0 }
 }
 
+/// Reentrant next shadow entry (`getspent_r(3)`).
+///
+/// # Safety
+///
+/// `spbuf`, `buf`, and `result` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getspent_r(
+    spbuf: *mut spwd,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut spwd,
+) -> c_int {
+    if spbuf.is_null() || buf.is_null() || result.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `result` writable.
+    unsafe { *result = null_mut() };
+    let file = match read_shadow_db() {
+        Ok(f) => f,
+        Err(err) => return err,
+    };
+    let data = file.as_slice();
+    let _guard = SP_LOCK.lock();
+    // SAFETY: guarded by `SP_LOCK`.
+    let mut off = unsafe { *SP_ENT_OFFSET.as_ptr() };
+    while off < data.len() {
+        let rest = &data[off..];
+        let line_len = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        let next_off = off + line_len + usize::from(off + line_len < data.len());
+        let line = &rest[..line_len];
+        off = next_off;
+        let Some(entry) = parse_shadow_line(line) else {
+            continue;
+        };
+        // SAFETY: guarded by `SP_LOCK`.
+        unsafe { *SP_ENT_OFFSET.as_ptr() = off };
+        // SAFETY: caller buffer writable.
+        let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+        // SAFETY: `spbuf` writable.
+        let sp_ref = unsafe { &mut *spbuf };
+        return match fill_shadow_buf(&entry, sp_ref, slice) {
+            Ok(()) => {
+                // SAFETY: `result` writable.
+                unsafe { *result = spbuf };
+                0
+            }
+            Err(err) => err,
+        };
+    }
+    // SAFETY: guarded by `SP_LOCK`.
+    unsafe { *SP_ENT_OFFSET.as_ptr() = data.len() };
+    0
+}
+
+/// Parse a shadow line into caller buffers (`sgetspent_r(3)`).
+///
+/// # Safety
+///
+/// `string` NUL-terminated; buffers writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sgetspent_r(
+    string: *const c_char,
+    spbuf: *mut spwd,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut spwd,
+) -> c_int {
+    if spbuf.is_null() || buf.is_null() || result.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: writable.
+    unsafe { *result = null_mut() };
+    // SAFETY: null or NUL-terminated.
+    let Some(bytes) = (unsafe { cstr(string) }) else {
+        return EINVAL;
+    };
+    let Some(entry) = parse_shadow_line(bytes) else {
+        return 0;
+    };
+    // SAFETY: caller buffer writable.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+    // SAFETY: writable.
+    let sp_ref = unsafe { &mut *spbuf };
+    match fill_shadow_buf(&entry, sp_ref, slice) {
+        Ok(()) => {
+            // SAFETY: writable.
+            unsafe { *result = spbuf };
+            0
+        }
+        Err(err) => err,
+    }
+}
+
+/// Parse a shadow line into static storage (`sgetspent(3)`).
+///
+/// # Safety
+///
+/// `string` must be NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sgetspent(string: *const c_char) -> *mut spwd {
+    let _guard = SP_LOCK.lock();
+    let mut res: *mut spwd = null_mut();
+    // SAFETY: static buffers under lock; `string` per caller.
+    let rc = unsafe {
+        sgetspent_r(
+            string,
+            SP_STATIC.as_ptr(),
+            SP_STATIC_BUF.as_ptr().cast(),
+            2048,
+            &mut res,
+        )
+    };
+    if rc != 0 {
+        set_errno(rc);
+        return null_mut();
+    }
+    res
+}
+
 /// Locks the password database (`lckpwdf(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn lckpwdf() -> c_int {

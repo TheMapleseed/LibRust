@@ -25,8 +25,6 @@ const AT_PHNUM: usize = 5;
 const AT_RANDOM: usize = 25;
 
 #[cfg(feature = "crt")]
-const PT_PHDR: u32 = 6;
-#[cfg(feature = "crt")]
 const PT_TLS: u32 = 7;
 
 const PROT_READ: usize = 0x1;
@@ -109,6 +107,13 @@ static STACK_GUARD: AtomicUsize = AtomicUsize::new(0x0000_0aff_0a0d_5a00);
 /// Never derived from the stack canary. `no_mangle` so setjmp asm can load it.
 #[unsafe(no_mangle)]
 static POINTER_GUARD: AtomicUsize = AtomicUsize::new(0);
+
+/// The process `PTR_MANGLE` secret held in [`POINTER_GUARD`] (x86_64 reads
+/// the per-thread copy at `%fs:0x30` instead).
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn pointer_guard() -> usize {
+    POINTER_GUARD.load(Ordering::Acquire)
+}
 
 #[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
@@ -273,6 +278,49 @@ pub fn current_static_tls_data() -> *mut u8 {
     }
 }
 
+/// Load bias of the main executable recorded by `_start`, or `usize::MAX`
+/// when purelibc's startup code did not run.
+static MAIN_LOAD_BIAS: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// The main executable's load bias (run-time minus link-time address) as
+/// computed by purelibc's `_start`; `None` when another C runtime started the
+/// process.
+#[must_use]
+pub fn main_load_bias() -> Option<usize> {
+    match MAIN_LOAD_BIAS.load(Ordering::Acquire) {
+        usize::MAX => None,
+        bias => Some(bias),
+    }
+}
+
+/// Offset from the thread pointer to the main executable's static TLS block
+/// (the value `R_*_TPREL64`/`R_X86_64_TPOFF64` relocations add to a symbol's
+/// offset in `PT_TLS`), or `None` when the executable has no `PT_TLS`.
+#[must_use]
+pub fn main_tls_tp_offset() -> Option<isize> {
+    let memsz = TLS_MEMSZ.load(Ordering::Acquire);
+    if memsz == 0 {
+        return None;
+    }
+    let raw_align = TLS_ALIGN.load(Ordering::Acquire).max(1);
+    let misalign = TLS_MISALIGN.load(Ordering::Acquire);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = memsz;
+        isize::try_from(align_up(16, raw_align) + misalign).ok()
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let below = isize::try_from(align_up(memsz + misalign, raw_align)).ok()?;
+        Some(isize::try_from(misalign).ok()? - below)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = (raw_align, misalign);
+        None
+    }
+}
+
 #[inline]
 fn current_thread_pointer() -> usize {
     #[cfg(target_arch = "x86_64")]
@@ -387,15 +435,9 @@ pub(crate) unsafe fn init_main_tls(auxv: *const core::ffi::c_ulong, stack_guard:
 
     if phdr_addr != 0 && phnum != 0 && phent == core::mem::size_of::<Elf64Phdr>() {
         let phdrs = phdr_addr as *const Elf64Phdr;
-        let mut load_bias = 0usize;
-        for i in 0..phnum {
-            // SAFETY: `phdrs` holds `phnum` readable entries mapped by the kernel.
-            let ph = unsafe { *phdrs.add(i) };
-            if ph.p_type == PT_PHDR {
-                load_bias = phdr_addr.wrapping_sub(ph.p_vaddr as usize);
-                break;
-            }
-        }
+        // SAFETY: `auxv` is the kernel-supplied vector at process startup.
+        let load_bias = unsafe { crate::selfreloc::load_bias(auxv) };
+        MAIN_LOAD_BIAS.store(load_bias, Ordering::Release);
         for i in 0..phnum {
             // SAFETY: `phdrs` holds `phnum` readable entries mapped by the kernel.
             let ph = unsafe { *phdrs.add(i) };

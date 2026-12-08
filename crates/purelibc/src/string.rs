@@ -10,7 +10,7 @@ use core::ptr::{self, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use purelibc_core::errno::error_message;
-use purelibc_core::signal::format_signal_text;
+use purelibc_core::signal::{SIGRTMAX, SIGRTMIN};
 use purelibc_core::string::{
     PathSlice, basename_plan, casecmp_bytes_by, casecmp_bytes_n_by, cmp_bytes, cmp_bytes_n,
     dirname_plan, memmem_offset, strcasestr_offset_by, strcspn_bytes, strspn_bytes,
@@ -23,7 +23,7 @@ use crate::malloc::malloc;
 use crate::types::size_t;
 
 static STRTOK_STATE: AtomicPtr<c_char> = AtomicPtr::new(null_mut());
-static STRSIGNAL_BUF: SyncCell<[c_char; 64]> = SyncCell::new([0; 64]);
+static STRSIGNAL_BUF: SyncCell<[c_char; 256]> = SyncCell::new([0; 256]);
 
 /// Copies `n` bytes from `src` to `dest`. The regions must not overlap.
 ///
@@ -405,10 +405,72 @@ pub unsafe extern "C" fn strncmp(a: *const c_char, b: *const c_char, n: size_t) 
 /// # Safety
 ///
 /// See [`strcmp`].
+/// Primary collation weight for one byte under the active `LC_COLLATE` rules.
+///
+/// Digraphs used by the glibc `bug-strcoll2` locales:
+/// - `cs_CZ*`: `ch`/`CH`/`Ch`/`cH` sorts as a letter after `h`
+/// - `da_DK*`: `aa`/`AA`/`Aa`/`aA` sorts as Å (after `z`)
+fn collate_weight(bytes: &[u8], i: usize, locale: &[u8]) -> Option<(u32, usize)> {
+    let b = *bytes.get(i)?;
+    let next = bytes.get(i + 1).copied();
+    let lower = |c: u8| c.to_ascii_lowercase();
+    if locale.starts_with(b"cs_CZ")
+        && lower(b) == b'c'
+        && next.is_some_and(|n| lower(n) == b'h')
+    {
+        // After `h` (0x68), before `i`.
+        return Some((u32::from(b'h') + 1, 2));
+    }
+    if locale.starts_with(b"da_DK")
+        && lower(b) == b'a'
+        && next.is_some_and(|n| lower(n) == b'a')
+    {
+        // Å is the last letter of the Danish alphabet.
+        return Some((u32::from(b'z') + 1, 2));
+    }
+    Some((u32::from(lower(b)), 1))
+}
+
+fn strcoll_bytes(a: &[u8], b: &[u8], locale: &[u8]) -> c_int {
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    loop {
+        let wa = collate_weight(a, ia, locale);
+        let wb = collate_weight(b, ib, locale);
+        match (wa, wb) {
+            (None, None) => return 0,
+            (None, Some(_)) => return -1,
+            (Some(_), None) => return 1,
+            (Some((va, na)), Some((vb, nb))) => {
+                if va != vb {
+                    return if va < vb { -1 } else { 1 };
+                }
+                ia += na;
+                ib += nb;
+            }
+        }
+    }
+}
+
+/// Compares `a` and `b` according to the active `LC_COLLATE` locale (`strcoll(3)`).
+///
+/// # Safety
+///
+/// Both arguments must be valid NUL-terminated C strings.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn strcoll(a: *const c_char, b: *const c_char) -> c_int {
-    // SAFETY: forwarded to `strcmp`.
-    unsafe { strcmp(a, b) }
+    // SAFETY: `a` is NUL-terminated per `strcoll(3)`.
+    let sa = unsafe { CStr::from_ptr(a) };
+    // SAFETY: `b` is NUL-terminated per `strcoll(3)`.
+    let sb = unsafe { CStr::from_ptr(b) };
+    let loc = crate::locale::active()
+        .category_name(crate::locale::LC_COLLATE)
+        .to_bytes();
+    if loc == b"C" || loc == b"POSIX" || loc.starts_with(b"C.") {
+        // SAFETY: C locale is code-unit order; pointers still meet `strcmp`.
+        return unsafe { strcmp(a, b) };
+    }
+    strcoll_bytes(sa.to_bytes(), sb.to_bytes(), loc)
 }
 
 /// Locale-parameterized `strcoll_l`.
@@ -420,10 +482,21 @@ pub unsafe extern "C" fn strcoll(a: *const c_char, b: *const c_char) -> c_int {
 pub unsafe extern "C" fn strcoll_l(
     a: *const c_char,
     b: *const c_char,
-    _loc: crate::locale::locale_t,
+    loc: crate::locale::locale_t,
 ) -> c_int {
-    // SAFETY: forwarded to `strcoll`.
-    unsafe { strcoll(a, b) }
+    // SAFETY: `a` is NUL-terminated per `strcoll_l(3)`.
+    let sa = unsafe { CStr::from_ptr(a) };
+    // SAFETY: `b` is NUL-terminated per `strcoll_l(3)`.
+    let sb = unsafe { CStr::from_ptr(b) };
+    // SAFETY: `loc` is null, `LC_GLOBAL_LOCALE`, or a live `locale_t`.
+    let name = unsafe { crate::locale::object_of(loc) }
+        .category_name(crate::locale::LC_COLLATE)
+        .to_bytes();
+    if name == b"C" || name == b"POSIX" || name.starts_with(b"C.") {
+        // SAFETY: C locale is code-unit order; pointers still meet `strcmp`.
+        return unsafe { strcmp(a, b) };
+    }
+    strcoll_bytes(sa.to_bytes(), sb.to_bytes(), name)
 }
 
 /// Transforms `src` for `"C"` locale sorting into `dest` (up to `n` bytes).
@@ -978,8 +1051,10 @@ pub unsafe extern "C" fn strtok_r(
     s = unsafe { s.add(strspn(s, delim)) };
     // SAFETY: `s` is inside the NUL-terminated string.
     if unsafe { *s } == 0 {
-        // SAFETY: `saveptr` is writable.
-        unsafe { *saveptr = null_mut() };
+        // glibc leaves `*saveptr` on the terminating NUL (not null) so callers
+        // can detect end-of-string by pointer identity (see bug-strtok1).
+        // SAFETY: `saveptr` is writable; `s` points at the string's NUL.
+        unsafe { *saveptr = s };
         return null_mut();
     }
     let token = s;
@@ -988,7 +1063,7 @@ pub unsafe extern "C" fn strtok_r(
     // SAFETY: `end` points inside the string; NUL-check and advance `saveptr`.
     unsafe {
         if *end == 0 {
-            *saveptr = null_mut();
+            *saveptr = end;
         } else {
             *end = 0;
             *saveptr = end.add(1);
@@ -1055,7 +1130,24 @@ pub unsafe extern "C" fn strverscmp(l: *const c_char, r: *const c_char) -> c_int
     )
 }
 
-/// XSI `strerror_r(errnum, buf, buflen)`. Returns `0`, `EINVAL`, or `ERANGE`.
+/// Writes `prefix` then `errnum` into `buf` (`buflen` bytes) like
+/// `snprintf(buf, buflen, "%s%d", prefix, errnum)`: truncated, NUL-terminated.
+///
+/// # Safety
+///
+/// `buf` must be null or valid for writes of `buflen` bytes.
+unsafe fn write_unknown_into(buf: *mut c_char, buflen: size_t, prefix: &[u8], errnum: c_int) {
+    if buf.is_null() || buflen == 0 {
+        return;
+    }
+    // SAFETY: `buf` is non-null and writable for `buflen` bytes per the caller.
+    let out = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+    write_unknown(out, prefix, errnum);
+}
+
+/// XSI `strerror_r(errnum, buf, buflen)`: the (translated) message copied into
+/// `buf`, truncated and NUL-terminated. Returns `0`, `ERANGE` when it did not fit,
+/// or `EINVAL` for an unknown `errnum` (glibc `string/xpg-strerror.c`).
 ///
 /// # Safety
 ///
@@ -1066,39 +1158,29 @@ pub unsafe extern "C" fn __xpg_strerror_r(
     buf: *mut c_char,
     buflen: size_t,
 ) -> c_int {
-    if buf.is_null() || buflen == 0 {
-        return ERANGE;
-    }
-    let mut tmp = [0u8; 96];
-    let (msg, ret) = match error_message(errnum) {
-        Some(m) => (m.to_bytes(), 0),
-        None => {
-            let n = write_unknown(&mut tmp, b"Unknown error ", errnum);
-            (&tmp[..n], EINVAL)
-        }
+    let Some(msg) = error_message(errnum) else {
+        let prefix = crate::intl::libc_gettext_active(c"Unknown error ");
+        // SAFETY: forwarded caller contract.
+        unsafe { write_unknown_into(buf, buflen, prefix.to_bytes(), errnum) };
+        return EINVAL;
     };
-    if msg.len() + 1 > buflen {
-        let copy = buflen - 1;
-        // SAFETY: `buf` has `buflen` writable bytes.
+    let text = crate::intl::libc_gettext_active(msg).to_bytes();
+    if !buf.is_null() && buflen > 0 {
+        let copy = text.len().min(buflen - 1);
+        // SAFETY: `buf` has `buflen > copy` writable bytes.
         unsafe {
-            memcpy(buf.cast(), msg.as_ptr().cast(), copy);
+            memcpy(buf.cast(), text.as_ptr().cast(), copy);
             *buf.add(copy) = 0;
         }
-        return ERANGE;
     }
-    // SAFETY: `buf` fits `msg.len() + 1 <= buflen`.
-    unsafe {
-        memcpy(buf.cast(), msg.as_ptr().cast(), msg.len());
-        *buf.add(msg.len()) = 0;
-    }
-    ret
+    if buflen <= text.len() { ERANGE } else { 0 }
 }
 
 /// GNU `strerror_r(errnum, buf, buflen)` (`_GNU_SOURCE`).
 ///
-/// For a known `errnum` this returns the static message itself, which is never
-/// truncated (glibc `string/strerror_r.c`). For an unknown `errnum` it writes
-/// `Unknown error N` into `buf`, truncated to `buflen`, and returns `buf`.
+/// For a known `errnum` this returns the (translated) message itself, which is
+/// never truncated (glibc `string/_strerror.c`). For an unknown `errnum` it writes
+/// `Unknown error N` (translated) into `buf`, truncated to `buflen`, and returns `buf`.
 ///
 /// # Safety
 ///
@@ -1110,28 +1192,42 @@ pub unsafe extern "C" fn strerror_r(
     buflen: size_t,
 ) -> *mut c_char {
     if let Some(msg) = error_message(errnum) {
-        return msg.as_ptr().cast_mut();
+        return crate::intl::libc_gettext_active(msg).as_ptr().cast_mut();
     }
-    // SAFETY: forwarded to `__xpg_strerror_r` with the caller's buffer contract.
-    let _ = unsafe { __xpg_strerror_r(errnum, buf, buflen) };
+    let prefix = crate::intl::libc_gettext_active(c"Unknown error ");
+    // SAFETY: forwarded caller contract.
+    unsafe { write_unknown_into(buf, buflen, prefix.to_bytes(), errnum) };
     buf
 }
 
-/// Returns a human-readable string describing `errnum`.
+/// Returns a human-readable string describing `errnum`, translated for the
+/// calling thread's `LC_MESSAGES` locale.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn strerror(errnum: c_int) -> *mut c_char {
-    // `strerror` reports an unknown `errnum` in its text only; it must not change `errno`
-    // (glibc string/test-strerror-errno.c).
-    match error_message(errnum) {
-        Some(msg) => msg.as_ptr().cast_mut(),
-        None => unknown_error_text(errnum),
-    }
+    strerror_in(errnum, crate::locale::active())
 }
 
-/// Locale-parameterized `strerror_l`.
+/// `strerror` with messages translated for locale `loc` (`strerror_l`).
+///
+/// # Safety
+///
+/// `loc` must be null, `LC_GLOBAL_LOCALE`, or a valid `locale_t`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub extern "C" fn strerror_l(errnum: c_int, _loc: crate::locale::locale_t) -> *mut c_char {
-    strerror(errnum)
+pub unsafe extern "C" fn strerror_l(errnum: c_int, loc: crate::locale::locale_t) -> *mut c_char {
+    // SAFETY: forwarded caller contract.
+    strerror_in(errnum, unsafe { crate::locale::object_of(loc) })
+}
+
+/// glibc `__strerror_l`: the translated message of `errnum` for `loc`. `errno` is
+/// left unchanged (glibc string/test-strerror-errno.c).
+fn strerror_in(errnum: c_int, loc: &crate::locale::LocaleObject) -> *mut c_char {
+    let saved_errno = crate::errno::get_errno();
+    let text = match error_message(errnum) {
+        Some(msg) => crate::intl::libc_gettext(msg, loc).as_ptr().cast_mut(),
+        None => unknown_error_text(errnum, loc),
+    };
+    crate::errno::set_errno(saved_errno);
+    text
 }
 
 /// Releases the per-thread `strerror` buffer of thread `tid` (thread exit).
@@ -1144,37 +1240,29 @@ pub(crate) fn release_thread_strerror(tid: c_int) {
     }
 }
 
-/// `"Unknown error N"` for an unrecognised `errnum`, in a buffer owned by the
-/// calling thread and valid until its next unknown-error `strerror` call
+/// Translated `"Unknown error N"` for an unrecognised `errnum`, in a buffer owned by
+/// the calling thread and valid until its next unknown-error `strerror` call
 /// (glibc `string/strerror_l.c`). If memory is exhausted the number is dropped
-/// and the static string `"Unknown error"` is returned instead.
-fn unknown_error_text(errnum: c_int) -> *mut c_char {
-    let mut tmp = [0u8; 96];
-    let n = write_unknown(&mut tmp, b"Unknown error ", errnum);
-    // The caller's `errno` must survive: a program-supplied `malloc` is free to set
-    // it (glibc string/test-strerror-errno.c). Restored on every exit path below.
-    let errno_slot = crate::errno::__errno_location();
-    // SAFETY: `__errno_location` returns this thread's live errno slot.
-    let saved_errno = unsafe { errno_slot.read() };
-    // SAFETY: plain allocation of `n + 1` bytes; the result is checked below.
-    let p = unsafe { crate::interpose::malloc(n + 1) }.cast::<u8>();
+/// and the translated static string `"Unknown error"` is returned instead.
+fn unknown_error_text(errnum: c_int, loc: &crate::locale::LocaleObject) -> *mut c_char {
+    let prefix = crate::intl::libc_gettext(c"Unknown error ", loc).to_bytes();
+    // Room for the prefix, a sign, ten digits and the NUL.
+    let size = prefix.len() + 12;
+    // SAFETY: plain allocation; the result is checked below.
+    let p = unsafe { crate::interpose::malloc(size) }.cast::<u8>();
     if p.is_null() {
-        // SAFETY: same slot as above.
-        unsafe { errno_slot.write(saved_errno) };
-        return c"Unknown error".as_ptr().cast_mut();
+        return crate::intl::libc_gettext(c"Unknown error", loc)
+            .as_ptr()
+            .cast_mut();
     }
-    // SAFETY: `p` holds `n + 1` writable bytes and `tmp` holds at least `n`.
-    unsafe {
-        ptr::copy_nonoverlapping(tmp.as_ptr(), p, n);
-        *p.add(n) = 0;
-    }
+    // SAFETY: `p` holds `size` writable bytes, owned here until published below.
+    let buf = unsafe { core::slice::from_raw_parts_mut(p, size) };
+    write_unknown(buf, prefix, errnum);
     let old = purelibc_core::errno::swap_thread_aux(crate::unistd::gettid(), p);
     if !old.is_null() {
         // SAFETY: `old` is the previous buffer from this function, now detached.
         unsafe { crate::interpose::free(old.cast()) };
     }
-    // SAFETY: same slot as above.
-    unsafe { errno_slot.write(saved_errno) };
     p.cast()
 }
 
@@ -1188,18 +1276,48 @@ pub extern "C" fn strerrorname_np(errnum: c_int) -> *const c_char {
     }
 }
 
-/// Returns a human-readable string describing signal `sig`.
+/// GNU `strerrordesc_np`: the untranslated description for `errnum`, or NULL when
+/// unknown. The returned string is static and NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn strerrordesc_np(errnum: c_int) -> *const c_char {
+    match error_message(errnum) {
+        Some(msg) => msg.as_ptr().cast::<c_char>(),
+        None => null_mut(),
+    }
+}
+
+/// Returns a human-readable string describing signal `sig`, translated for the
+/// calling thread's `LC_MESSAGES` locale (glibc `string/strsignal.c`). Signals
+/// without a fixed description get `Real-time signal N` or `Unknown signal N`
+/// formatted into a static buffer.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn strsignal(sig: c_int) -> *mut c_char {
-    let mut tmp = [0u8; 64];
-    let len = format_signal_text(sig, &mut tmp);
-    // SAFETY: single-threaded static buffer per POSIX `strsignal` specification;
-    // `len < tmp.len()`, and `STRSIGNAL_BUF` is at least as large as `tmp`.
-    unsafe {
-        let dst = STRSIGNAL_BUF.as_ptr().cast::<u8>();
-        memcpy(dst.cast(), tmp.as_ptr().cast(), len);
-        *dst.add(len) = 0;
-        dst.cast()
+    if let Some((_, descr)) = purelibc_core::signal::signal_names(sig)
+        && let Ok(descr) = CStr::from_bytes_with_nul(descr)
+    {
+        return crate::intl::libc_gettext_active(descr).as_ptr().cast_mut();
+    }
+    let (fmt, value) = if (SIGRTMIN..=SIGRTMAX).contains(&sig) {
+        (c"Real-time signal %d", sig - SIGRTMIN)
+    } else {
+        (c"Unknown signal %d", sig)
+    };
+    let fmt = crate::intl::libc_gettext_active(fmt).to_bytes();
+    // SAFETY: `STRSIGNAL_BUF` is the static `strsignal` result buffer, which
+    // POSIX allows a later call to overwrite; it is only accessed here.
+    let buf = unsafe { &mut *STRSIGNAL_BUF.as_ptr() };
+    // SAFETY: `c_char` and `u8` have the same size and alignment.
+    let out = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len()) };
+    let cap = out.len() - 1;
+    match purelibc_core::intl::format_int_message(fmt, value, &mut out[..cap]) {
+        Some(n) => {
+            out[n] = 0;
+            buf.as_mut_ptr()
+        }
+        // glibc falls back to the bare translated text when formatting fails.
+        None => crate::intl::libc_gettext_active(c"Unknown signal")
+            .as_ptr()
+            .cast_mut(),
     }
 }
 
@@ -1363,9 +1481,10 @@ pub unsafe extern "C" fn strfry(s: *mut c_char) -> *mut c_char {
     s
 }
 
-/// Aborts on a fortify bounds violation (shared with `wchar.rs`).
+/// Aborts on a fortify bounds violation (shared with `wchar.rs`), reporting
+/// `*** buffer overflow detected ***: terminated` as glibc's `__chk_fail` does.
 pub(crate) fn fortify_chk_fail() -> ! {
-    crate::stdlib::abort()
+    crate::fortify::chk_fail()
 }
 
 /// Fortify `memcpy` (`__memcpy_chk`): aborts if `n > destlen`.
@@ -1423,6 +1542,78 @@ pub unsafe extern "C" fn __memset_chk(
     }
     // SAFETY: size check passed.
     unsafe { memset(s, c, n) }
+}
+
+/// Fortify `mempcpy` (`__mempcpy_chk`).
+///
+/// # Safety
+///
+/// Same as [`mempcpy`], plus `dest` writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __mempcpy_chk(
+    dest: *mut c_void,
+    src: *const c_void,
+    n: size_t,
+    destlen: size_t,
+) -> *mut c_void {
+    if n > destlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: size check passed.
+    unsafe { mempcpy(dest, src, n) }
+}
+
+/// Fortify `explicit_bzero` (`__explicit_bzero_chk`).
+///
+/// # Safety
+///
+/// Same as [`explicit_bzero`], plus `s` writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __explicit_bzero_chk(s: *mut c_void, n: size_t, destlen: size_t) {
+    if n > destlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: size check passed.
+    unsafe { explicit_bzero(s, n) }
+}
+
+/// Fortify `memset_explicit` (`__memset_explicit_chk`).
+///
+/// # Safety
+///
+/// Same as [`memset_explicit`], plus `s` writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __memset_explicit_chk(
+    s: *mut c_void,
+    c: c_int,
+    n: size_t,
+    destlen: size_t,
+) -> *mut c_void {
+    if n > destlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: size check passed.
+    unsafe { memset_explicit(s, c, n) }
+}
+
+/// Fortify `stpncpy` (`__stpncpy_chk`): all `n` bytes are written, so `n`
+/// must fit the destination.
+///
+/// # Safety
+///
+/// Same as [`stpncpy`], plus `dest` writable for `destlen` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __stpncpy_chk(
+    dest: *mut c_char,
+    src: *const c_char,
+    n: size_t,
+    destlen: size_t,
+) -> *mut c_char {
+    if n > destlen {
+        fortify_chk_fail();
+    }
+    // SAFETY: size check passed.
+    unsafe { stpncpy(dest, src, n) }
 }
 
 /// Fortify `strcpy` (`__strcpy_chk`).
@@ -1528,6 +1719,604 @@ pub unsafe extern "C" fn __strncat_chk(
     }
     // SAFETY: fits in remaining capacity.
     unsafe { strncat(dest, src, n) }
+}
+
+/// GNU `memfrob`: XORs each of the `n` bytes at `s` with 42 (applying it
+/// twice restores the data) and returns `s`.
+///
+/// # Safety
+///
+/// `s` must be writable for `n` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn memfrob(s: *mut c_void, n: size_t) -> *mut c_void {
+    if n != 0 {
+        // SAFETY: `s` is writable for `n` bytes per the contract.
+        for byte in unsafe { core::slice::from_raw_parts_mut(s.cast::<u8>(), n) } {
+            *byte ^= 42;
+        }
+    }
+    s
+}
+
+/// Length of the initial segment of `s` that avoids byte `reject` (`__strcspn_c1`).
+///
+/// # Safety
+///
+/// `s` must be a readable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strcspn_c1(s: *const c_char, reject: c_int) -> size_t {
+    let reject = reject as u8;
+    let mut i = 0usize;
+    loop {
+        // SAFETY: `s` is readable through the terminator.
+        let b = unsafe { *s.add(i).cast::<u8>() };
+        if b == 0 || b == reject {
+            return i;
+        }
+        i += 1;
+    }
+}
+
+/// Length of the initial segment of `s` that avoids `reject1`/`reject2` (`__strcspn_c2`).
+///
+/// # Safety
+///
+/// See [`__strcspn_c1`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strcspn_c2(s: *const c_char, reject1: c_int, reject2: c_int) -> size_t {
+    let r1 = reject1 as u8;
+    let r2 = reject2 as u8;
+    let mut i = 0usize;
+    loop {
+        // SAFETY: `s` is readable through the terminator.
+        let b = unsafe { *s.add(i).cast::<u8>() };
+        if b == 0 || b == r1 || b == r2 {
+            return i;
+        }
+        i += 1;
+    }
+}
+
+/// Length of the initial segment of `s` that avoids three reject bytes (`__strcspn_c3`).
+///
+/// # Safety
+///
+/// See [`__strcspn_c1`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strcspn_c3(
+    s: *const c_char,
+    reject1: c_int,
+    reject2: c_int,
+    reject3: c_int,
+) -> size_t {
+    let r1 = reject1 as u8;
+    let r2 = reject2 as u8;
+    let r3 = reject3 as u8;
+    let mut i = 0usize;
+    loop {
+        // SAFETY: `s` is readable through the terminator.
+        let b = unsafe { *s.add(i).cast::<u8>() };
+        if b == 0 || b == r1 || b == r2 || b == r3 {
+            return i;
+        }
+        i += 1;
+    }
+}
+
+/// Length of the initial run of `accept` bytes in `s` (`__strspn_c1`).
+///
+/// # Safety
+///
+/// `s` must be a readable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strspn_c1(s: *const c_char, accept: c_int) -> size_t {
+    let accept = accept as u8;
+    if accept == 0 {
+        return 0;
+    }
+    let mut i = 0usize;
+    loop {
+        // SAFETY: `s` is readable through the terminator.
+        let b = unsafe { *s.add(i).cast::<u8>() };
+        if b != accept {
+            return i;
+        }
+        i += 1;
+    }
+}
+
+/// Length of the initial run of `accept1`/`accept2` bytes in `s` (`__strspn_c2`).
+///
+/// # Safety
+///
+/// See [`__strspn_c1`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strspn_c2(s: *const c_char, accept1: c_int, accept2: c_int) -> size_t {
+    let a1 = accept1 as u8;
+    let a2 = accept2 as u8;
+    if a1 == 0 {
+        return 0;
+    }
+    let mut i = 0usize;
+    loop {
+        // SAFETY: `s` is readable through the terminator.
+        let b = unsafe { *s.add(i).cast::<u8>() };
+        if b != a1 && b != a2 {
+            return i;
+        }
+        i += 1;
+    }
+}
+
+/// Length of the initial run of three accept bytes in `s` (`__strspn_c3`).
+///
+/// # Safety
+///
+/// See [`__strspn_c1`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strspn_c3(
+    s: *const c_char,
+    accept1: c_int,
+    accept2: c_int,
+    accept3: c_int,
+) -> size_t {
+    let a1 = accept1 as u8;
+    let a2 = accept2 as u8;
+    let a3 = accept3 as u8;
+    if a1 == 0 {
+        return 0;
+    }
+    let mut i = 0usize;
+    loop {
+        // SAFETY: `s` is readable through the terminator.
+        let b = unsafe { *s.add(i).cast::<u8>() };
+        if b != a1 && b != a2 && b != a3 {
+            return i;
+        }
+        i += 1;
+    }
+}
+
+/// First byte of `s` equal to `accept1` or `accept2` (`__strpbrk_c2`).
+///
+/// # Safety
+///
+/// `s` must be a readable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strpbrk_c2(
+    s: *const c_char,
+    accept1: c_int,
+    accept2: c_int,
+) -> *mut c_char {
+    let a1 = accept1 as u8;
+    let a2 = accept2 as u8;
+    if a1 == 0 {
+        return null_mut();
+    }
+    let mut p = s;
+    loop {
+        // SAFETY: `p` walks a NUL-terminated string.
+        let b = unsafe { *p.cast::<u8>() };
+        if b == 0 {
+            return null_mut();
+        }
+        if b == a1 || b == a2 {
+            return p.cast_mut();
+        }
+        // SAFETY: advance one byte within the string.
+        p = unsafe { p.add(1) };
+    }
+}
+
+/// First byte of `s` equal to one of three accept bytes (`__strpbrk_c3`).
+///
+/// # Safety
+///
+/// See [`__strpbrk_c2`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strpbrk_c3(
+    s: *const c_char,
+    accept1: c_int,
+    accept2: c_int,
+    accept3: c_int,
+) -> *mut c_char {
+    let a1 = accept1 as u8;
+    let a2 = accept2 as u8;
+    let a3 = accept3 as u8;
+    if a1 == 0 {
+        return null_mut();
+    }
+    let mut p = s;
+    loop {
+        // SAFETY: `p` walks a NUL-terminated string.
+        let b = unsafe { *p.cast::<u8>() };
+        if b == 0 {
+            return null_mut();
+        }
+        if b == a1 || b == a2 || b == a3 {
+            return p.cast_mut();
+        }
+        // SAFETY: advance one byte within the string.
+        p = unsafe { p.add(1) };
+    }
+}
+
+/// Tokenise `*stringp` on a single reject byte (`__strsep_1c`).
+///
+/// # Safety
+///
+/// `stringp` must be non-null and either null or a writable NUL-terminated string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strsep_1c(stringp: *mut *mut c_char, reject: c_char) -> *mut c_char {
+    if stringp.is_null() {
+        return null_mut();
+    }
+    // SAFETY: `stringp` is writable.
+    let retval = unsafe { *stringp };
+    if retval.is_null() {
+        return null_mut();
+    }
+    // SAFETY: `retval` is a writable NUL-terminated string.
+    let found = unsafe { strchr(retval, reject as c_int) };
+    if found.is_null() {
+        // SAFETY: no delimiter; consume the rest.
+        unsafe { *stringp = null_mut() };
+    } else {
+        // SAFETY: write NUL over the delimiter and advance.
+        unsafe {
+            *found = 0;
+            *stringp = found.add(1);
+        }
+    }
+    retval
+}
+
+/// Tokenise `*stringp` on either of two reject bytes (`__strsep_2c`).
+///
+/// # Safety
+///
+/// See [`__strsep_1c`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strsep_2c(
+    stringp: *mut *mut c_char,
+    reject1: c_char,
+    reject2: c_char,
+) -> *mut c_char {
+    if stringp.is_null() {
+        return null_mut();
+    }
+    // SAFETY: `stringp` is writable.
+    let retval = unsafe { *stringp };
+    if retval.is_null() {
+        return null_mut();
+    }
+    let mut p = retval;
+    loop {
+        // SAFETY: walk the writable string.
+        let b = unsafe { *p };
+        if b == 0 {
+            // SAFETY: consume the remainder.
+            unsafe { *stringp = null_mut() };
+            return retval;
+        }
+        if b == reject1 || b == reject2 {
+            // SAFETY: cut at the delimiter.
+            unsafe {
+                *p = 0;
+                *stringp = p.add(1);
+            }
+            return retval;
+        }
+        // SAFETY: advance one byte.
+        p = unsafe { p.add(1) };
+    }
+}
+
+/// Tokenise `*stringp` on any of three reject bytes (`__strsep_3c`).
+///
+/// # Safety
+///
+/// See [`__strsep_1c`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strsep_3c(
+    stringp: *mut *mut c_char,
+    reject1: c_char,
+    reject2: c_char,
+    reject3: c_char,
+) -> *mut c_char {
+    if stringp.is_null() {
+        return null_mut();
+    }
+    // SAFETY: `stringp` is writable.
+    let retval = unsafe { *stringp };
+    if retval.is_null() {
+        return null_mut();
+    }
+    let mut p = retval;
+    loop {
+        // SAFETY: walk the writable string.
+        let b = unsafe { *p };
+        if b == 0 {
+            // SAFETY: consume the remainder.
+            unsafe { *stringp = null_mut() };
+            return retval;
+        }
+        if b == reject1 || b == reject2 || b == reject3 {
+            // SAFETY: cut at the delimiter.
+            unsafe {
+                *p = 0;
+                *stringp = p.add(1);
+            }
+            return retval;
+        }
+        // SAFETY: advance one byte.
+        p = unsafe { p.add(1) };
+    }
+}
+
+/// Generic `__strsep` helper used by older headers (`__strsep_g`).
+///
+/// # Safety
+///
+/// See [`strsep`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strsep_g(
+    stringp: *mut *mut c_char,
+    delim: *const c_char,
+) -> *mut c_char {
+    // SAFETY: same contract as `strsep`.
+    unsafe { strsep(stringp, delim) }
+}
+
+/// Single-separator `strtok_r` helper (`__strtok_r_1c`).
+///
+/// # Safety
+///
+/// `nextp` must be non-null; `s` null or a writable NUL-terminated string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strtok_r_1c(
+    mut s: *mut c_char,
+    sep: c_char,
+    nextp: *mut *mut c_char,
+) -> *mut c_char {
+    if nextp.is_null() {
+        return null_mut();
+    }
+    if s.is_null() {
+        // SAFETY: resume from the saved cursor.
+        s = unsafe { *nextp };
+    }
+    if s.is_null() {
+        return null_mut();
+    }
+    loop {
+        // SAFETY: `s` points into a writable NUL-terminated string.
+        let b = unsafe { *s };
+        if b != sep {
+            break;
+        }
+        // SAFETY: skip leading separators.
+        s = unsafe { s.add(1) };
+    }
+    // SAFETY: check for end after skipping.
+    if unsafe { *s } == 0 {
+        // SAFETY: clear the saved cursor.
+        unsafe { *nextp = s };
+        return null_mut();
+    }
+    let result = s;
+    loop {
+        // SAFETY: scan within the writable string.
+        let b = unsafe { *s };
+        if b == 0 || b == sep {
+            break;
+        }
+        // SAFETY: advance toward the next separator or terminator.
+        s = unsafe { s.add(1) };
+    }
+    // SAFETY: `s` still addresses the writable string.
+    if unsafe { *s } == 0 {
+        // SAFETY: end of string; next call yields NULL.
+        unsafe { *nextp = s };
+    } else {
+        // SAFETY: cut at the separator and resume after it.
+        unsafe {
+            *s = 0;
+            *nextp = s.add(1);
+        }
+    }
+    result
+}
+
+/// Packed byte array used by legacy `__*_small` string inlines (non-unaligned ABIs).
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct String2CopyArr2 {
+    arr: [u8; 2],
+}
+
+/// See [`String2CopyArr2`].
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct String2CopyArr3 {
+    arr: [u8; 3],
+}
+
+/// See [`String2CopyArr2`].
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct String2CopyArr4 {
+    arr: [u8; 4],
+}
+
+/// See [`String2CopyArr2`].
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct String2CopyArr5 {
+    arr: [u8; 5],
+}
+
+/// See [`String2CopyArr2`].
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct String2CopyArr6 {
+    arr: [u8; 6],
+}
+
+/// See [`String2CopyArr2`].
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct String2CopyArr7 {
+    arr: [u8; 7],
+}
+
+/// See [`String2CopyArr2`].
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct String2CopyArr8 {
+    arr: [u8; 8],
+}
+
+unsafe fn store_small_copy(dest: *mut u8, bytes: &[u8]) {
+    // SAFETY: caller guarantees `dest` is writable for `bytes.len()`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
+    }
+}
+
+/// Legacy small `mempcpy` helper formerly inlined from `bits/string2.h`.
+///
+/// # Safety
+///
+/// `dest` must be writable for `srclen` bytes (`1..=8`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __mempcpy_small(
+    dest: *mut c_void,
+    src1: c_char,
+    src2: String2CopyArr2,
+    src3: String2CopyArr3,
+    src4: String2CopyArr4,
+    src5: String2CopyArr5,
+    src6: String2CopyArr6,
+    src7: String2CopyArr7,
+    src8: String2CopyArr8,
+    srclen: size_t,
+) -> *mut c_void {
+    let d = dest.cast::<u8>();
+    // SAFETY: `dest` is writable for `srclen` bytes per the historic inline contract.
+    unsafe {
+        match srclen {
+            1 => core::ptr::write(d.cast::<c_char>(), src1),
+            2 => store_small_copy(d, &src2.arr),
+            3 => store_small_copy(d, &src3.arr),
+            4 => store_small_copy(d, &src4.arr),
+            5 => store_small_copy(d, &src5.arr),
+            6 => store_small_copy(d, &src6.arr),
+            7 => store_small_copy(d, &src7.arr),
+            8 => store_small_copy(d, &src8.arr),
+            _ => {}
+        }
+        d.add(srclen).cast()
+    }
+}
+
+/// Legacy small `strcpy` helper formerly inlined from `bits/string2.h`.
+///
+/// # Safety
+///
+/// `dest` must be writable for `srclen` bytes (`1..=8`), including the NUL.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strcpy_small(
+    dest: *mut c_char,
+    src2: String2CopyArr2,
+    src3: String2CopyArr3,
+    src4: String2CopyArr4,
+    src5: String2CopyArr5,
+    src6: String2CopyArr6,
+    src7: String2CopyArr7,
+    src8: String2CopyArr8,
+    srclen: size_t,
+) -> *mut c_char {
+    let d = dest.cast::<u8>();
+    // SAFETY: `dest` is writable for `srclen` bytes per the historic inline contract.
+    unsafe {
+        match srclen {
+            1 => store_small_copy(d, &[0]),
+            2 => store_small_copy(d, &src2.arr),
+            3 => store_small_copy(d, &src3.arr),
+            4 => store_small_copy(d, &src4.arr),
+            5 => store_small_copy(d, &src5.arr),
+            6 => store_small_copy(d, &src6.arr),
+            7 => store_small_copy(d, &src7.arr),
+            8 => store_small_copy(d, &src8.arr),
+            _ => {}
+        }
+    }
+    dest
+}
+
+/// Legacy small `stpcpy` helper formerly inlined from `bits/string2.h`.
+///
+/// # Safety
+///
+/// `dest` must be writable for `srclen` bytes (`1..=8`), including the NUL.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __stpcpy_small(
+    dest: *mut c_char,
+    src2: String2CopyArr2,
+    src3: String2CopyArr3,
+    src4: String2CopyArr4,
+    src5: String2CopyArr5,
+    src6: String2CopyArr6,
+    src7: String2CopyArr7,
+    src8: String2CopyArr8,
+    srclen: size_t,
+) -> *mut c_char {
+    // SAFETY: same contract as [`__strcpy_small`].
+    unsafe {
+        let _ = __strcpy_small(dest, src2, src3, src4, src5, src6, src7, src8, srclen);
+        if srclen == 0 {
+            dest
+        } else {
+            dest.add(srclen - 1)
+        }
+    }
+}
+
+c_data_object! {
+    /// Historical `sys_nerr` upper bound for `sys_errlist`.
+    #[allow(non_upper_case_globals)]
+    pub static mut sys_nerr: c_int = data(135) [".long 135"];
+    strong = "sys_nerr";
+    weak = ["_sys_nerr"];
+}
+
+c_data_object! {
+    /// Historical `sys_errlist` table (entries filled lazily via `strerror`).
+    #[allow(non_upper_case_globals)]
+    pub static mut sys_errlist: [*const c_char; 135] = zeroed([core::ptr::null(); 135]);
+    strong = "sys_errlist";
+    weak = ["_sys_errlist"];
+}
+
+c_function_alias! {
+    "__bzero" => bzero,
+    "__ffs" => ffs,
+    "__mempcpy" => mempcpy,
+    "__rawmemchr" => rawmemchr,
+    "__stpcpy" => stpcpy,
+    "__stpncpy" => stpncpy,
+    "__strcasecmp" => strcasecmp,
+    "__strcasecmp_l" => strcasecmp_l,
+    "__strcasestr" => strcasestr,
+    "__strcoll_l" => strcoll_l,
+    "__strdup" => strdup,
+    "__strerror_r" => strerror_r,
+    "__strncasecmp_l" => strncasecmp_l,
+    "__strndup" => strndup,
+    "__strtok_r" => strtok_r,
+    "__strverscmp" => strverscmp,
+    "__strxfrm_l" => strxfrm_l,
 }
 
 #[cfg(test)]

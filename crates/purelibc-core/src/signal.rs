@@ -72,14 +72,21 @@ pub const SIGSYS: c_int = 31;
 /// Highest standard+realtime signal number on Linux (`_NSIG`).
 pub const NSIG: c_int = 65;
 
-/// Minimum usable realtime signal (`SIGRTMIN`). Signals `32..35` are reserved internally.
-pub const SIGRTMIN: c_int = 35;
+/// Thread cancellation, also used for `SIGEV_THREAD` timers (glibc's
+/// `SIGCANCEL` and `SIGTIMER`, kernel `__SIGRTMIN`).
+pub const SIGCANCEL: c_int = 32;
+/// Broadcast of `set*id` credential changes to every thread (`SIGSETXID`).
+pub const SIGSETXID: c_int = 33;
+
+/// Minimum usable realtime signal (`SIGRTMIN`), above the two reserved
+/// internal signals, as returned by glibc's `__libc_current_sigrtmin`.
+pub const SIGRTMIN: c_int = 34;
 
 /// Maximum usable realtime signal (`SIGRTMAX`).
 pub const SIGRTMAX: c_int = 64;
 
-/// Bitmask of reserved internal runtime signals (32, 33, 34 -> bits 31, 32, 33).
-pub const INTERNAL_SIG_MASK: u64 = 0b111u64 << 31;
+/// Bitmask of reserved internal runtime signals (32, 33 -> bits 31, 32).
+pub const INTERNAL_SIG_MASK: u64 = 0b11u64 << 31;
 
 /// Default signal disposition (`SIG_DFL`).
 pub const SIG_DFL: usize = 0;
@@ -141,6 +148,8 @@ pub const SI_TIMER: c_int = -2;
 pub const SI_MESGQ: c_int = -3;
 /// `si_code`: AIO completion (`SI_ASYNCIO`).
 pub const SI_ASYNCIO: c_int = -4;
+/// `si_code`: sent by `tkill`/`tgkill` (`SI_TKILL`).
+pub const SI_TKILL: c_int = -6;
 
 /// `SIGILL`: illegal opcode.
 pub const ILL_ILLOPC: c_int = 1;
@@ -206,7 +215,7 @@ pub const CLD_STOPPED: c_int = 5;
 /// `SIGCHLD`: stopped child has continued.
 pub const CLD_CONTINUED: c_int = 6;
 
-/// Returns `true` if `signum` is a valid user-controllable signal (`1..NSIG`, excluding internal signals `32..35`).
+/// Returns `true` if `signum` is a valid user-controllable signal (`1..NSIG`, excluding internal signals `32..34`).
 #[inline]
 pub const fn valid_user_signal(signum: c_int) -> bool {
     signum >= 1 && signum < NSIG && !(signum >= 32 && signum < SIGRTMIN)
@@ -217,10 +226,54 @@ pub fn sigemptyset_safe(set: &mut sigset_t) {
     *set = sigset_t::default();
 }
 
-/// Fills `set` with all user-maskable signals.
+/// Fills `set` with all user-maskable signals: every bit of every word, as
+/// glibc does, less the implementation's internal signals.
 pub fn sigfillset_safe(set: &mut sigset_t) {
-    *set = sigset_t::default();
+    set.__val = [c_ulong::MAX; 16];
     set.__val[0] = !INTERNAL_SIG_MASK;
+}
+
+/// `sigisemptyset`: whether no bit of `set` is set.
+pub fn sigset_is_empty(set: &sigset_t) -> bool {
+    set.__val.iter().all(|word| *word == 0)
+}
+
+/// `sigandset`: the intersection of `left` and `right`.
+pub fn sigset_and(left: &sigset_t, right: &sigset_t) -> sigset_t {
+    let mut out = sigset_t::default();
+    for ((o, l), r) in out.__val.iter_mut().zip(left.__val).zip(right.__val) {
+        *o = l & r;
+    }
+    out
+}
+
+/// `sigorset`: the union of `left` and `right`.
+pub fn sigset_or(left: &sigset_t, right: &sigset_t) -> sigset_t {
+    let mut out = sigset_t::default();
+    for ((o, l), r) in out.__val.iter_mut().zip(left.__val).zip(right.__val) {
+        *o = l | r;
+    }
+    out
+}
+
+/// Word index and bit of signal `sig` anywhere in a `sigset_t` (1 to 1024),
+/// without the user-signal restrictions of `sigaddset`.
+pub fn sigset_raw_bit(sig: c_int) -> Option<(usize, c_ulong)> {
+    let index = usize::try_from(sig.checked_sub(1)?).ok()?;
+    let word = index / c_ulong::BITS as usize;
+    (word < 16).then(|| (word, 1 << (index % c_ulong::BITS as usize)))
+}
+
+/// The set named by a BSD `int` signal mask (bit `n - 1` for signal `n`).
+pub fn sigset_from_old_mask(mask: c_int) -> sigset_t {
+    let mut set = sigset_t::default();
+    set.__val[0] = c_ulong::from(mask as u32);
+    set
+}
+
+/// The BSD `int` signal mask covering signals 1 to 32 of `set`.
+pub fn sigset_old_mask(set: &sigset_t) -> c_int {
+    set.__val[0] as u32 as c_int
 }
 
 /// Adds `signum` to `set`, returning `Err(EINVAL)` for invalid or internal signals.
@@ -361,6 +414,73 @@ pub struct mcontext_t {
     pub __ext: Aarch64McontextExt,
 }
 
+/// One x87 register slot of the FXSAVE image (`struct _libc_fpxreg`).
+#[cfg(target_arch = "x86_64")]
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct _libc_fpxreg {
+    /// 64-bit significand.
+    pub significand: [u16; 4],
+    /// Sign and 15-bit exponent.
+    pub exponent: u16,
+    /// Reserved (`__glibc_reserved1`).
+    pub __glibc_reserved1: [u16; 3],
+}
+
+/// One SSE register slot of the FXSAVE image (`struct _libc_xmmreg`).
+#[cfg(target_arch = "x86_64")]
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct _libc_xmmreg {
+    /// The register as four 32-bit lanes.
+    pub element: [u32; 4],
+}
+
+/// 64-bit FXSAVE image of the x87/SSE state (`struct _libc_fpstate`).
+#[cfg(target_arch = "x86_64")]
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct _libc_fpstate {
+    /// x87 control word.
+    pub cwd: u16,
+    /// x87 status word.
+    pub swd: u16,
+    /// Abridged x87 tag word.
+    pub ftw: u16,
+    /// Last x87 opcode.
+    pub fop: u16,
+    /// Last x87 instruction pointer.
+    pub rip: u64,
+    /// Last x87 data pointer.
+    pub rdp: u64,
+    /// SSE control and status register.
+    pub mxcsr: u32,
+    /// Writable `mxcsr` bits.
+    pub mxcr_mask: u32,
+    /// x87 registers `st(0)`..`st(7)`.
+    pub _st: [_libc_fpxreg; 8],
+    /// SSE registers `xmm0`..`xmm15`.
+    pub _xmm: [_libc_xmmreg; 16],
+    /// Reserved (`__glibc_reserved1`).
+    pub __glibc_reserved1: [u32; 24],
+}
+
+/// Pointer to the floating-point state of an x86_64 `mcontext_t` (`fpregset_t`).
+#[cfg(target_arch = "x86_64")]
+#[allow(non_camel_case_types)]
+pub type fpregset_t = *mut _libc_fpstate;
+
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    assert!(core::mem::size_of::<_libc_fpstate>() == 512);
+    assert!(core::mem::offset_of!(_libc_fpstate, mxcsr) == 24);
+    assert!(core::mem::offset_of!(_libc_fpstate, _st) == 32);
+    assert!(core::mem::offset_of!(_libc_fpstate, _xmm) == 160);
+};
+
 /// Architecture machine context (`mcontext_t`) for x86_64.
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
@@ -368,8 +488,9 @@ pub struct mcontext_t {
 pub struct mcontext_t {
     /// General-purpose registers and segment/flag slots.
     pub gregs: [c_ulong; 23],
-    /// Pointer to floating-point state.
-    pub fpregs: *mut core::ffi::c_void,
+    /// Pointer to floating-point state: `ucontext_t::__fpregs_mem` for contexts
+    /// saved by `getcontext`, the kernel's XSAVE area for signal frames.
+    pub fpregs: fpregset_t,
     /// Reserved kernel slots.
     pub __reserved1: [c_ulong; 8],
 }
@@ -406,4 +527,54 @@ pub struct ucontext_t {
     pub uc_mcontext: mcontext_t,
     /// Blocked signal mask.
     pub uc_sigmask: sigset_t,
+    /// Floating-point state saved by `getcontext`/`swapcontext`.
+    pub __fpregs_mem: _libc_fpstate,
+    /// CET shadow-stack state: pointer, base and size of the shadow stack.
+    pub __ssp: [u64; 4],
+}
+
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<ucontext_t>() == 968);
+    assert!(offset_of!(ucontext_t, uc_mcontext) == 40);
+    assert!(offset_of!(ucontext_t, uc_sigmask) == 296);
+    assert!(offset_of!(ucontext_t, __fpregs_mem) == 424);
+    assert!(offset_of!(ucontext_t, __ssp) == 936);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_covers_every_word_except_internal_signals() {
+        let mut set = sigset_t::default();
+        sigfillset_safe(&mut set);
+        assert_eq!(set.__val[0], !INTERNAL_SIG_MASK);
+        assert!(set.__val[1..].iter().all(|w| *w == c_ulong::MAX));
+        assert!(!sigset_is_empty(&set));
+        assert!(sigset_is_empty(&sigset_t::default()));
+    }
+
+    #[test]
+    fn set_algebra_and_old_masks() {
+        let a = sigset_from_old_mask(0b0110);
+        let b = sigset_from_old_mask(0b0011);
+        assert_eq!(sigset_old_mask(&sigset_and(&a, &b)), 0b0010);
+        assert_eq!(sigset_old_mask(&sigset_or(&a, &b)), 0b0111);
+        assert_eq!(sigset_from_old_mask(-1).__val[0], 0xffff_ffff);
+        assert_eq!(sigset_old_mask(&sigset_from_old_mask(i32::MIN)), i32::MIN);
+    }
+
+    #[test]
+    fn raw_bits_span_the_whole_set() {
+        assert_eq!(sigset_raw_bit(0), None);
+        assert_eq!(sigset_raw_bit(-5), None);
+        assert_eq!(sigset_raw_bit(1), Some((0, 1)));
+        assert_eq!(sigset_raw_bit(64), Some((0, 1 << 63)));
+        assert_eq!(sigset_raw_bit(65), Some((1, 1)));
+        assert_eq!(sigset_raw_bit(1024), Some((15, 1 << 63)));
+        assert_eq!(sigset_raw_bit(1025), None);
+    }
 }

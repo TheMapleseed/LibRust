@@ -1,6 +1,6 @@
 //! Internet address manipulation (`<arpa/inet.h>`).
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr::null_mut;
 
 use purelibc_core::net::{
@@ -171,6 +171,170 @@ pub extern "C" fn inet_ntoa(addr: in_addr) -> *mut c_char {
         return null_mut();
     }
     buf.as_mut_ptr().cast()
+}
+
+/// Returns the host (local) part of a classful IPv4 address (`inet_lnaof(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn inet_lnaof(addr: in_addr) -> in_addr_t {
+    let host = ntohl(addr.s_addr);
+    let net = match host >> 24 {
+        0..=127 => host & 0x00ff_ffff,
+        128..=191 => host & 0x0000_ffff,
+        _ => host & 0x0000_00ff,
+    };
+    htonl(net)
+}
+
+/// Returns the network part of a classful IPv4 address (`inet_netof(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn inet_netof(addr: in_addr) -> in_addr_t {
+    let host = ntohl(addr.s_addr);
+    match host >> 24 {
+        0..=127 => host >> 24,
+        128..=191 => host >> 16,
+        _ => host >> 8,
+    }
+}
+
+/// Combines classful network and host parts (`inet_makeaddr(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn inet_makeaddr(net: in_addr_t, host: in_addr_t) -> in_addr {
+    let addr = if net < 256 {
+        (net << 24) | (host & 0x00ff_ffff)
+    } else if net < 65536 {
+        (net << 16) | (host & 0x0000_ffff)
+    } else if net < 16_777_216 {
+        (net << 8) | (host & 0x0000_00ff)
+    } else {
+        net | host
+    };
+    in_addr {
+        s_addr: htonl(addr),
+    }
+}
+
+/// Parses a classful IPv4 network number (`inet_network(3)`).
+///
+/// # Safety
+///
+/// `cp` must be null or NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn inet_network(cp: *const c_char) -> in_addr_t {
+    // SAFETY: same presentation-string contract as `inet_addr`.
+    let addr = unsafe { inet_addr(cp) };
+    if addr == INADDR_NONE {
+        INADDR_NONE
+    } else {
+        ntohl(addr)
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parses an NSAP address hex string (`inet_nsap_addr(3)`).
+///
+/// # Safety
+///
+/// `cp` NUL-terminated; `buf` writable for `len` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn inet_nsap_addr(cp: *const c_char, buf: *mut u8, len: c_int) -> c_uint {
+    if cp.is_null() || buf.is_null() || len <= 0 {
+        return 0;
+    }
+    // SAFETY: `cp` NUL-terminated.
+    let Some(bytes) = (unsafe { cstr(cp) }) else {
+        return 0;
+    };
+    let cap = len as usize;
+    // SAFETY: `buf` writable for `cap` bytes.
+    let out = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        if matches!(b, b'.' | b'+') {
+            continue;
+        }
+        let Some(hi) = hex_nibble(b) else {
+            break;
+        };
+        while i < bytes.len() && matches!(bytes[i], b'.' | b'+') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let Some(lo) = hex_nibble(bytes[i]) else {
+            break;
+        };
+        i += 1;
+        if n >= out.len() {
+            break;
+        }
+        out[n] = (hi << 4) | lo;
+        n += 1;
+    }
+    n as c_uint
+}
+
+/// Formats an NSAP address as hex (`inet_nsap_ntoa(3)`).
+///
+/// # Safety
+///
+/// `cp` readable for `len` bytes; `buf` writable (or null for static buffer).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn inet_nsap_ntoa(
+    len: c_int,
+    cp: *const u8,
+    buf: *mut c_char,
+) -> *mut c_char {
+    static OUT: SyncCell<[u8; 512]> = SyncCell::new([0; 512]);
+    if cp.is_null() || len < 0 {
+        return null_mut();
+    }
+    let nbytes = len as usize;
+    // SAFETY: `cp` readable for `nbytes`.
+    let bytes = unsafe { core::slice::from_raw_parts(cp, nbytes) };
+    let dest = if buf.is_null() {
+        // Process-wide static used like glibc's static buffer.
+        OUT.as_ptr().cast::<c_char>()
+    } else {
+        buf
+    };
+    let max = if buf.is_null() { 512 } else { nbytes * 3 + 1 };
+    // SAFETY: `dest` writable for `max` bytes (caller-sized when non-null).
+    let out = unsafe { core::slice::from_raw_parts_mut(dest.cast::<u8>(), max) };
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut o = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if o + 2 >= out.len() {
+            break;
+        }
+        if i > 0 {
+            if o + 1 >= out.len() {
+                break;
+            }
+            out[o] = b'.';
+            o += 1;
+        }
+        out[o] = HEX[(b >> 4) as usize];
+        out[o + 1] = HEX[(b & 0xf) as usize];
+        o += 2;
+    }
+    if o < out.len() {
+        out[o] = 0;
+    } else if !out.is_empty() {
+        out[out.len() - 1] = 0;
+    }
+    dest
 }
 
 #[cfg(test)]

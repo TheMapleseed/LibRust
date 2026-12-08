@@ -404,3 +404,9 @@ pub unsafe extern "C" fn hasmntopt(mnt: *const mntent, opt: *const c_char) -> *m
 const _: () = {
     let _ = null::<c_char>;
 };
+
+c_function_alias! {
+    "__endmntent" => endmntent,
+    "__getmntent_r" => getmntent_r,
+    "__setmntent" => setmntent,
+}

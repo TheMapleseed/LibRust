@@ -1,6 +1,6 @@
 //! Kernel clock adjustment (`<sys/timex.h>`).
 
-use core::ffi::c_int;
+use core::ffi::{c_int, c_long};
 
 use pure_syscall::{nr, syscall1, syscall2};
 
@@ -145,4 +145,105 @@ pub unsafe extern "C" fn adjtime(delta: *const timeval, olddelta: *mut timeval) 
         }
     }
     0
+}
+
+/// NTP time snapshot (`struct ntptimeval`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ntptimeval {
+    /// Current time.
+    pub time: timeval,
+    /// Maximum error (us).
+    pub maxerror: c_long,
+    /// Estimated error (us).
+    pub esterror: c_long,
+    /// TAI offset.
+    pub tai: c_long,
+    /// Reserved.
+    pub __glibc_reserved1: c_long,
+    /// Reserved.
+    pub __glibc_reserved2: c_long,
+    /// Reserved.
+    pub __glibc_reserved3: c_long,
+    /// Reserved.
+    pub __glibc_reserved4: c_long,
+}
+
+/// `CLOCK_REALTIME`.
+const CLOCK_REALTIME: clockid_t = 0;
+
+/// Reads the kernel clock state without modifying it; returns the clock
+/// state (`TIME_*`) or `-1`.
+fn read_clock_state() -> (c_int, timex) {
+    // SAFETY: `timex` is plain old data; all-zero (`modes == 0`) is a read-only query.
+    let mut tntx: timex = unsafe { core::mem::zeroed() };
+    // SAFETY: `tntx` is a valid writable `struct timex`.
+    let result = unsafe { clock_adjtime(CLOCK_REALTIME, &raw mut tntx) };
+    (result, tntx)
+}
+
+/// Reads the time, maximum and estimated error (`ntp_gettime(3)`, the
+/// pre-2.12 interface that fills only the first three fields).
+///
+/// # Safety
+///
+/// `ntv` must point to a writable `struct ntptimeval`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ntp_gettime(ntv: *mut ntptimeval) -> c_int {
+    let (result, tntx) = read_clock_state();
+    // SAFETY: the caller guarantees `ntv` is writable.
+    unsafe {
+        (*ntv).time = tntx.time;
+        (*ntv).maxerror = tntx.maxerror as c_long;
+        (*ntv).esterror = tntx.esterror as c_long;
+    }
+    result
+}
+
+/// Reads the time, errors and TAI offset (`ntp_gettimex(3)`, which
+/// `<sys/timex.h>` maps `ntp_gettime` to).
+///
+/// # Safety
+///
+/// `ntv` must point to a writable `struct ntptimeval`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ntp_gettimex(ntv: *mut ntptimeval) -> c_int {
+    let (result, tntx) = read_clock_state();
+    // SAFETY: the caller guarantees `ntv` is writable.
+    unsafe {
+        *ntv = ntptimeval {
+            time: tntx.time,
+            maxerror: tntx.maxerror as c_long,
+            esterror: tntx.esterror as c_long,
+            tai: c_long::from(tntx.tai),
+            __glibc_reserved1: 0,
+            __glibc_reserved2: 0,
+            __glibc_reserved3: 0,
+            __glibc_reserved4: 0,
+        };
+    }
+    result
+}
+
+c_function_alias! {
+    "ntp_adjtime" => adjtimex,
+    "__adjtimex" => adjtimex,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ntp_gettimex_reports_realtime() {
+        let mut ntv = ntptimeval::default();
+        // SAFETY: `ntv` is writable.
+        let state = unsafe { ntp_gettimex(&raw mut ntv) };
+        assert!(state >= 0);
+        assert!(ntv.time.tv_sec > 1_600_000_000);
+        let mut old = ntptimeval::default();
+        // SAFETY: `old` is writable.
+        assert!(unsafe { ntp_gettime(&raw mut old) } >= 0);
+        assert_eq!(old.tai, 0);
+    }
 }

@@ -37,6 +37,14 @@ pub const CLONE_PARENT_SETTID: usize = 0x0010_0000;
 pub const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 /// `clone(2)`: write child TID into child pointer.
 pub const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+/// `clone(2)`: return a pidfd for the child.
+pub const CLONE_PIDFD: usize = 0x0000_1000;
+/// `clone(2)`: suspend the parent until the child execs or exits.
+pub const CLONE_VFORK: usize = 0x0000_4000;
+/// `clone3(2)`: reset every handled signal to `SIG_DFL` in the child.
+pub const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
+/// `clone3(2)`: start the child in the cgroup `clone_args.cgroup` refers to.
+pub const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 
 /// Futex: wait if `*addr == val`.
 pub const FUTEX_WAIT: c_int = 0;
@@ -211,7 +219,7 @@ pub struct pthread_mutexattr_t {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct pthread_mutexattr_t {
     /// Opaque storage matching Linux aarch64 ABI (8 bytes).
-    pub __size: [u64; 1],
+    pub __size: [u32; 2],
 }
 
 /// POSIX condition variable (`pthread_cond_t`, 48 bytes).
@@ -237,7 +245,7 @@ pub struct pthread_condattr_t {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct pthread_condattr_t {
     /// Opaque storage matching Linux aarch64 ABI (8 bytes).
-    pub __size: [u64; 1],
+    pub __size: [u32; 2],
 }
 
 /// POSIX read-write lock (`pthread_rwlock_t`, 56 bytes).
@@ -279,7 +287,7 @@ pub struct pthread_barrierattr_t {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct pthread_barrierattr_t {
     /// Opaque storage matching Linux aarch64 ABI (8 bytes).
-    pub __size: [u64; 1],
+    pub __size: [u32; 2],
 }
 
 /// Constant static initializer for `pthread_mutex_t`.
@@ -320,6 +328,25 @@ pub struct ThreadAttr {
     pub cpuset: usize,
     /// Size in bytes of the mask at `cpuset`.
     pub cpusetsize: usize,
+    /// Heap [`AttrExtension`] pointer (`0` when unset). Owned by the attribute
+    /// and released by `pthread_attr_destroy`.
+    pub extension: usize,
+}
+
+/// Optional attribute payload for the signal mask (glibc's `pthread_attr` extension).
+///
+/// On the 56-byte x86_64 `pthread_attr_t` the affinity size word is borrowed for
+/// this pointer, so the true `cpusetsize` is mirrored here whenever the
+/// extension is live.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AttrExtension {
+    /// Affinity mask size mirrored out of word 6 when this extension is live.
+    pub cpusetsize: usize,
+    /// Full `sigset_t` (128 bytes).
+    pub sigmask: [u64; 16],
+    /// Whether [`Self::sigmask`] was set by `pthread_attr_setsigmask_np`.
+    pub sigmask_set: bool,
 }
 
 impl Default for ThreadAttr {
@@ -335,20 +362,25 @@ impl Default for ThreadAttr {
             scope: PTHREAD_SCOPE_SYSTEM,
             cpuset: 0,
             cpusetsize: 0,
+            extension: 0,
         }
     }
 }
 
 /// Magic stored in word 3 of an initialised `pthread_attr_t`.
 const ATTR_MAGIC: u64 = 0x5054_4154;
+/// Word-0 flag: word 6 holds an [`AttrExtension`] pointer (x86_64 only).
+#[cfg(not(target_arch = "aarch64"))]
+const ATTR_FLAG_EXTENSION: u64 = 1 << 40;
 
 /// Encodes `ThreadAttr` into `pthread_attr_t.__size`.
 ///
-/// Word layout: `0` = detach state, inherit-sched, scope and policy (one byte each,
-/// all small enumerations) followed by the 32-bit priority; `1` stack size; `2` guard
-/// size; `3` magic; `4` stack address; `5` affinity mask pointer; `6` affinity mask size.
+/// Word layout: `0` = detach/inherit/scope/policy bytes, 32-bit priority, and
+/// (on x86_64) the extension flag; `1` stack size; `2` guard size; `3` magic;
+/// `4` stack address; `5` affinity mask pointer; `6` affinity size, or the
+/// extension pointer when the flag is set; `7` (aarch64) extension pointer.
 pub fn pack_attr(attr: &mut pthread_attr_t, cfg: ThreadAttr) {
-    attr.__size[0] = u64::from(cfg.detachstate as u8)
+    let w0 = u64::from(cfg.detachstate as u8)
         | (u64::from(cfg.inheritsched as u8) << 8)
         | (u64::from(cfg.scope as u8) << 16)
         | (u64::from(cfg.schedpolicy as u8) << 24)
@@ -358,7 +390,23 @@ pub fn pack_attr(attr: &mut pthread_attr_t, cfg: ThreadAttr) {
     attr.__size[3] = ATTR_MAGIC;
     attr.__size[4] = cfg.stackaddr as u64;
     attr.__size[5] = cfg.cpuset as u64;
-    attr.__size[6] = cfg.cpusetsize as u64;
+    #[cfg(target_arch = "aarch64")]
+    {
+        attr.__size[6] = cfg.cpusetsize as u64;
+        attr.__size[7] = cfg.extension as u64;
+        attr.__size[0] = w0;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut w0 = w0;
+        if cfg.extension != 0 {
+            w0 |= ATTR_FLAG_EXTENSION;
+            attr.__size[6] = cfg.extension as u64;
+        } else {
+            attr.__size[6] = cfg.cpusetsize as u64;
+        }
+        attr.__size[0] = w0;
+    }
 }
 
 /// Decodes `ThreadAttr` from `pthread_attr_t.__size`, applying defaults if uninitialized.
@@ -366,6 +414,16 @@ pub fn unpack_attr(attr: &pthread_attr_t) -> ThreadAttr {
     if attr.__size[3] != ATTR_MAGIC {
         return ThreadAttr::default();
     }
+    #[cfg(target_arch = "aarch64")]
+    let (cpusetsize, extension) = (attr.__size[6] as usize, attr.__size[7] as usize);
+    #[cfg(not(target_arch = "aarch64"))]
+    let (cpusetsize, extension) = if (attr.__size[0] & ATTR_FLAG_EXTENSION) != 0 {
+        // The real size lives in the extension; callers that need it must read
+        // it from there. `cpusetsize` here is only a fallback of 0.
+        (0, attr.__size[6] as usize)
+    } else {
+        (attr.__size[6] as usize, 0)
+    };
     ThreadAttr {
         detachstate: c_int::from((attr.__size[0] & 0xff) as u8),
         stacksize: (attr.__size[1] as usize).max(PTHREAD_STACK_MIN),
@@ -378,7 +436,8 @@ pub fn unpack_attr(attr: &pthread_attr_t) -> ThreadAttr {
         inheritsched: c_int::from(((attr.__size[0] >> 8) & 0xff) as u8),
         scope: c_int::from(((attr.__size[0] >> 16) & 0xff) as u8),
         cpuset: attr.__size[5] as usize,
-        cpusetsize: attr.__size[6] as usize,
+        cpusetsize,
+        extension,
     }
 }
 
@@ -393,6 +452,8 @@ pub struct MutexAttr {
     pub robust: c_int,
     /// `PTHREAD_PRIO_NONE`, `INHERIT`, or `PROTECT`.
     pub protocol: c_int,
+    /// Priority ceiling for `PTHREAD_PRIO_PROTECT` (0..=99).
+    pub prioceiling: c_int,
 }
 
 impl Default for MutexAttr {
@@ -402,6 +463,7 @@ impl Default for MutexAttr {
             pshared: PTHREAD_PROCESS_PRIVATE,
             robust: PTHREAD_MUTEX_STALLED,
             protocol: PTHREAD_PRIO_NONE,
+            prioceiling: 0,
         }
     }
 }
@@ -413,6 +475,7 @@ pub const fn pack_mutex_attr(cfg: MutexAttr) -> u32 {
         | (((cfg.pshared as u32) & 0x1) << 4)
         | (((cfg.robust as u32) & 0x1) << 5)
         | (((cfg.protocol as u32) & 0x3) << 6)
+        | (((cfg.prioceiling as u32) & 0xff) << 8)
 }
 
 /// Decodes `MutexAttr` from a `u32` bitmask.
@@ -423,6 +486,7 @@ pub const fn unpack_mutex_attr(raw: u32) -> MutexAttr {
         pshared: ((raw >> 4) & 0x1) as c_int,
         robust: ((raw >> 5) & 0x1) as c_int,
         protocol: ((raw >> 6) & 0x3) as c_int,
+        prioceiling: ((raw >> 8) & 0xff) as c_int,
     }
 }
 
@@ -631,6 +695,7 @@ mod tests {
             scope: PTHREAD_SCOPE_PROCESS,
             cpuset: 0x2000_0000,
             cpusetsize: 128,
+            extension: 0,
         };
         pack_attr(&mut raw, custom);
         assert_eq!(unpack_attr(&raw), custom);

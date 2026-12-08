@@ -1,0 +1,19 @@
+# Standalone host package (excluded from the root purelibc workspace).
+[workspace]
+
+[package]
+name = "charmap-gen"
+description = "Generates purelibc-core charset tables from glibc localedata charmaps"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "charmap-gen"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"

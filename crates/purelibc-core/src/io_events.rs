@@ -887,6 +887,8 @@ pub const POSIX_SPAWN_SETSCHEDULER: c_short = 0x20;
 pub const POSIX_SPAWN_USEVFORK: c_short = 0x40;
 /// Create a new session (`POSIX_SPAWN_SETSID`).
 pub const POSIX_SPAWN_SETSID: c_short = 0x80;
+/// Start the child in the cgroup `__cgroup` refers to (`POSIX_SPAWN_SETCGROUP`).
+pub const POSIX_SPAWN_SETCGROUP: c_short = 0x100;
 
 /// Spawn attributes (`posix_spawnattr_t`, ABI size = 336 bytes).
 #[repr(C)]
@@ -904,8 +906,10 @@ pub struct posix_spawnattr_t {
     pub __sp: sched_param,
     /// Scheduler policy.
     pub __policy: c_int,
+    /// Target cgroup descriptor when `POSIX_SPAWN_SETCGROUP` is set.
+    pub __cgroup: c_int,
     /// Reserved padding matching glibc's 336-byte ABI layout.
-    pub __pad: [c_int; 16],
+    pub __pad: [c_int; 15],
 }
 
 /// File actions list (`posix_spawn_file_actions_t`, ABI size = 80 bytes).

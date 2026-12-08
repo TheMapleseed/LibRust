@@ -50,6 +50,50 @@ pub unsafe extern "C" fn prctl(option: c_int, mut ap: ...) -> c_int {
     crate::ret_c_int(raw)
 }
 
+/// Gets or sets architecture-specific thread state such as the `FS`/`GS`
+/// base (`arch_prctl(2)`, `x86_64` only).
+///
+/// # Safety
+///
+/// For the `ARCH_GET_*` codes `addr` must be a writable address; changing a
+/// segment base must not break the thread's TLS.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn arch_prctl(code: c_int, addr: core::ffi::c_ulong) -> c_int {
+    // SAFETY: kernel validates `code`; the caller upholds the `addr` contract.
+    crate::ret_c_int(unsafe {
+        pure_syscall::syscall2(nr::ARCH_PRCTL, code as usize, addr as usize)
+    })
+}
+
+/// Reads or writes the local descriptor table (`modify_ldt(2)`, `x86_64` only).
+///
+/// # Safety
+///
+/// `ptr` must be valid for `bytecount` bytes in the direction `func` implies.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn modify_ldt(
+    func: c_int,
+    ptr: *mut core::ffi::c_void,
+    bytecount: core::ffi::c_ulong,
+) -> c_int {
+    // SAFETY: kernel validates `ptr` against `bytecount`.
+    crate::ret_c_int(unsafe {
+        pure_syscall::syscall3(
+            nr::MODIFY_LDT,
+            func as usize,
+            ptr as usize,
+            bytecount as usize,
+        )
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+c_function_alias! {
+    "__arch_prctl" => arch_prctl,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

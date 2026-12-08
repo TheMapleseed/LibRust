@@ -15,18 +15,18 @@ use crate::unistd::close;
 const SIOCGIFNAME: c_ulong = 0x8910;
 const SIOCGIFINDEX: c_ulong = 0x8933;
 
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
-union Ifru {
-    ivalue: c_int,
-    raw: [u8; 24],
+pub(crate) union Ifru {
+    pub(crate) ivalue: c_int,
+    pub(crate) raw: [u8; 24],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Ifreq {
-    ifr_name: [u8; IF_NAMESIZE],
-    ifr_ifru: Ifru,
+pub(crate) struct Ifreq {
+    pub(crate) ifr_name: [u8; IF_NAMESIZE],
+    pub(crate) ifr_ifru: Ifru,
 }
 
 impl Default for Ifreq {

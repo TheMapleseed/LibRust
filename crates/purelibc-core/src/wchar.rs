@@ -287,6 +287,7 @@ pub fn mbrtowc_slice_codeset(
         }
         Codeset::EucJp => decode_euc_jp(state, bytes),
         Codeset::EucTw => decode_euc_tw(state, bytes),
+        Codeset::Big5Hkscs => crate::charset::big5hkscs::mbrtowc(state, bytes),
     }
 }
 
@@ -487,6 +488,55 @@ fn decode_euc_tw(state: &mut mbstate_t, bytes: &[u8]) -> MbDecode {
     MbDecode::Char(pos, cp)
 }
 
+/// The byte of a single-byte ISO-8859 charset (described by `lookup`) that
+/// decodes to `wc`.
+#[must_use]
+pub fn iso8859_reverse(wc: u32, lookup: fn(u8) -> u32) -> Option<u8> {
+    if wc < 0x80 {
+        return Some(wc as u8);
+    }
+    (0x80u8..=0xff).find(|&b| lookup(b) == wc)
+}
+
+/// One `wcrtomb` step in `codeset`, honoring and updating the conversion state.
+///
+/// A NUL `wc` first emits whatever returns the state to the initial shift
+/// state, then the NUL byte. Unicode tag characters (U+E0000-U+E007F) are
+/// dropped without output by every legacy charset, as glibc's converters do.
+/// Returns the number of bytes written to `out`, or `None` if `wc` is not
+/// representable (`EILSEQ`).
+#[must_use]
+pub fn wcrtomb_state(
+    state: &mut mbstate_t,
+    wc: u32,
+    codeset: crate::locale::Codeset,
+    out: &mut [u8; 8],
+) -> Option<usize> {
+    use crate::locale::Codeset;
+    if codeset == Codeset::Big5Hkscs {
+        return crate::charset::big5hkscs::wcrtomb(state, wc, out);
+    }
+    let mut buf = [0u8; 4];
+    match wcrtomb_slice_codeset(wc, codeset, &mut buf) {
+        Some(n) => {
+            out[..n].copy_from_slice(&buf[..n]);
+            Some(n)
+        }
+        None if codeset != Codeset::Utf8 && wc >> 7 == 0xe_0000 >> 7 => Some(0),
+        None => None,
+    }
+}
+
+/// How many leading bytes of [`wcrtomb_state`]`(state, wc)` only flush state
+/// left by earlier characters (a deferred character in stateful charsets).
+#[must_use]
+pub fn wcrtomb_flush_len(state: &mbstate_t, wc: u32, codeset: crate::locale::Codeset) -> usize {
+    match codeset {
+        crate::locale::Codeset::Big5Hkscs => crate::charset::big5hkscs::flush_len(state, wc),
+        _ => 0,
+    }
+}
+
 /// Encodes a Unicode code point using the given [`Codeset`] into `out`.
 /// Returns the number of bytes written, or `None` if the code point cannot be
 /// represented in the given encoding.
@@ -515,14 +565,22 @@ pub fn wcrtomb_slice_codeset(
                 None
             }
         }
-        // For other single-byte encodings, only ASCII range is reliably round-trippable.
-        Codeset::Iso8859_2 | Codeset::Iso8859_9 => {
-            if wc < 0x80 {
+        Codeset::Iso8859_2 => {
+            out[0] = iso8859_reverse(wc, crate::iconv::iso8859_2_lookup)?;
+            Some(1)
+        }
+        Codeset::Iso8859_9 => {
+            out[0] = iso8859_reverse(wc, crate::iconv::iso8859_9_lookup)?;
+            Some(1)
+        }
+        Codeset::Big5Hkscs => {
+            if wc <= 0x80 {
                 out[0] = wc as u8;
                 Some(1)
             } else {
-                // Reverse lookup would require a full reverse table; use sentinel.
-                None
+                let code = crate::charset::big5hkscs::encode(wc)?;
+                out[..2].copy_from_slice(&code);
+                Some(2)
             }
         }
         // EUC encodings: only ASCII output is handled here (round-trip not needed for tests).

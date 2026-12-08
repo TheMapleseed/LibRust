@@ -75,8 +75,8 @@ pub struct aiocb {
     pub __return_value: ssize_t,
     /// File offset for `aio_read`/`aio_write`.
     pub aio_offset: off_t,
-    /// ABI padding.
-    pub __pad: [u8; 24],
+    /// Reserved (`__glibc_reserved`).
+    pub __pad: [u8; 32],
 }
 
 #[derive(Clone, Copy)]
@@ -154,7 +154,8 @@ fn cancel_one(aiocbp: *mut aiocb) -> c_int {
     }
 }
 
-fn deliver_sigevent(sev: &sigevent) {
+/// Delivers completion notification for AIO / `getaddrinfo_a`.
+pub(crate) fn deliver_sigevent(sev: &sigevent) {
     if sev.sigev_notify == SIGEV_SIGNAL && sev.sigev_signo > 0 {
         let _ = kill(getpid(), sev.sigev_signo);
     } else if sev.sigev_notify == SIGEV_THREAD {
@@ -697,5 +698,65 @@ unsafe fn spawn_lio_notify(list: *const *mut aiocb, nent: c_int, sev: sigevent) 
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<aiocb>() == 160);
+    assert!(core::mem::size_of::<aiocb>() == 168);
 };
+
+/// AIO implementation hints (`struct aioinit`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct aioinit {
+    /// Maximum number of worker threads.
+    pub aio_threads: c_int,
+    /// Expected simultaneous requests.
+    pub aio_num: c_int,
+    /// Unused (glibc compatibility).
+    pub aio_locks: c_int,
+    /// Unused (glibc compatibility).
+    pub aio_usedba: c_int,
+    /// Unused (glibc compatibility).
+    pub aio_debug: c_int,
+    /// Unused (glibc compatibility).
+    pub aio_numusers: c_int,
+    /// Seconds before an idle worker exits.
+    pub aio_idle_time: c_int,
+    /// Reserved.
+    pub aio_reserved: c_int,
+}
+
+static AIO_HINTS: SpinLock<aioinit> = SpinLock::new(aioinit {
+    aio_threads: 20,
+    aio_num: 64,
+    aio_locks: 0,
+    aio_usedba: 0,
+    aio_debug: 0,
+    aio_numusers: 0,
+    aio_idle_time: 1,
+    aio_reserved: 0,
+});
+
+/// Stores AIO implementation hints (`aio_init(3)`). Like glibc, currently a soft
+/// preference only; request submission still works without calling it.
+///
+/// # Safety
+///
+/// `init` must be readable for one [`aioinit`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn aio_init(init: *const aioinit) {
+    if init.is_null() {
+        return;
+    }
+    // SAFETY: `init` is readable per the contract.
+    let hints = unsafe { *init };
+    *AIO_HINTS.lock() = hints;
+}
+
+c_function_alias! {
+    "aio_cancel64" => aio_cancel,
+    "aio_error64" => aio_error,
+    "aio_fsync64" => aio_fsync,
+    "aio_read64" => aio_read,
+    "aio_return64" => aio_return,
+    "aio_suspend64" => aio_suspend,
+    "aio_write64" => aio_write,
+    "lio_listio64" => lio_listio,
+}

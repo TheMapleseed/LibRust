@@ -244,6 +244,23 @@ pub fn eval_plural(expr: &[u8], n: u64) -> u64 {
     p.eval().unwrap_or(u64::MAX)
 }
 
+/// `true` if `expr` is a syntactically valid plural expression ending at `;` or at
+/// the end of `expr`. Nothing is evaluated, so no `n` can make it fail.
+#[must_use]
+pub fn is_valid_plural(expr: &[u8]) -> bool {
+    let mut p = Parser {
+        src: expr,
+        pos: 0,
+        n: 0,
+        depth: 0,
+    };
+    if p.eval_ternary(false).is_none() {
+        return false;
+    }
+    p.skip_ws();
+    p.pos >= p.src.len() || p.src[p.pos] == b';'
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +282,17 @@ mod tests {
         ok51[52] = b';';
         assert_eq!(eval_plural(&ok51, 3), 0);
         assert_eq!(eval_plural(&ok51, 0), 1);
+    }
+
+    #[test]
+    fn is_valid_plural_checks_syntax_only() {
+        assert!(is_valid_plural(b"(n != 1);\n"));
+        assert!(is_valid_plural(b"n/(n-1);"));
+        assert!(is_valid_plural(
+            b"n%10==1 && n%100!=11 ? 0 : n != 0 ? 1 : 2"
+        ));
+        assert!(!is_valid_plural(b"!n n;"));
+        assert!(!is_valid_plural(b"(n != 1"));
+        assert!(!is_valid_plural(b""));
     }
 }

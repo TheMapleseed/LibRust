@@ -193,7 +193,7 @@ mod tests {
         let mut ndl = vec![b'A'; m];
         ndl.push(b'B');
         assert_eq!(find(&hay, &ndl), Some(m));
-        assert_eq!(find(&hay, &[b'B', b'A']), None);
+        assert_eq!(find(&hay, b"BA"), None);
     }
 
     #[test]

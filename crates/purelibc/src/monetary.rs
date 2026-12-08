@@ -674,3 +674,7 @@ pub unsafe extern "C" fn strfmon_l(
 const _: () = {
     let _ = 0 as c_int;
 };
+
+c_function_alias! {
+    "__strfmon_l" => strfmon_l,
+}

@@ -1,0 +1,112 @@
+--- a/bits/signal_ext.h
++++ b/bits/signal_ext.h
+@@ -28,4 +28,8 @@
+    specified thread group.  */
+ extern int tgkill (__pid_t __tgid, __pid_t __tid, int __signal);
+ 
++/* Send SIGNAL to the thread TID of any thread group (Linux tkill).
++   purelibc extension.  */
++extern int tkill (__pid_t __tid, int __signal);
++
+ #endif /* __USE_GNU */
+--- a/features.h
++++ b/features.h
+@@ -531,6 +531,10 @@
+ #define	__GLIBC__	2
+ #define	__GLIBC_MINOR__	44
+ 
++/* The installed library is purelibc, which implements the GNU C Library
++   ABI and API described by these headers.  */
++#define __PURELIBC__	1
++
+ #define __GLIBC_PREREQ(maj, min) \
+ 	((__GLIBC__ << 16) + __GLIBC_MINOR__ >= ((maj) << 16) + (min))
+ 
+--- a/math.h
++++ b/math.h
+@@ -1606,6 +1606,14 @@
+ 
+ #endif
+ 
++#ifdef __USE_GNU
++/* Former GNU names of exp10, exp10f and exp10l, which glibc 2.27 removed
++   from the API.  purelibc still provides them.  */
++extern double pow10 (double __x) __THROW;
++extern float pow10f (float __x) __THROW;
++extern long double pow10l (long double __x) __THROW;
++#endif
++
+ __END_DECLS
+ 
+ 
+--- a/stdbit.h
++++ b/stdbit.h
+@@ -843,6 +843,37 @@
+ # define stdc_bit_ceil_ull(x) ((unsigned long long int) __bc64_inline (x))
+ #endif
+ 
++#if __GLIBC_USE (ISOC2Y)
++/* C2y bit rotation (purelibc extension).  The count is reduced modulo the
++   type width, so no shift ever equals the full width.  */
++# define __PURELIBC_ROTATE(name, type, width, l, r)			\
++static __inline type							\
++name (type __x, unsigned int __c)					\
++{									\
++  unsigned int __k = __c % (width);					\
++  return (type) (__k ? ((__x l __k) | (__x r ((width) - __k))) : __x);	\
++}
++__PURELIBC_ROTATE (stdc_rotate_left_uc, unsigned char, __CHAR_BIT__, <<, >>)
++__PURELIBC_ROTATE (stdc_rotate_left_us, unsigned short int,
++		   __CHAR_BIT__ * sizeof (unsigned short int), <<, >>)
++__PURELIBC_ROTATE (stdc_rotate_left_ui, unsigned int,
++		   __CHAR_BIT__ * sizeof (unsigned int), <<, >>)
++__PURELIBC_ROTATE (stdc_rotate_left_ul, unsigned long int,
++		   __CHAR_BIT__ * sizeof (unsigned long int), <<, >>)
++__PURELIBC_ROTATE (stdc_rotate_left_ull, unsigned long long int,
++		   __CHAR_BIT__ * sizeof (unsigned long long int), <<, >>)
++__PURELIBC_ROTATE (stdc_rotate_right_uc, unsigned char, __CHAR_BIT__, >>, <<)
++__PURELIBC_ROTATE (stdc_rotate_right_us, unsigned short int,
++		   __CHAR_BIT__ * sizeof (unsigned short int), >>, <<)
++__PURELIBC_ROTATE (stdc_rotate_right_ui, unsigned int,
++		   __CHAR_BIT__ * sizeof (unsigned int), >>, <<)
++__PURELIBC_ROTATE (stdc_rotate_right_ul, unsigned long int,
++		   __CHAR_BIT__ * sizeof (unsigned long int), >>, <<)
++__PURELIBC_ROTATE (stdc_rotate_right_ull, unsigned long long int,
++		   __CHAR_BIT__ * sizeof (unsigned long long int), >>, <<)
++# undef __PURELIBC_ROTATE
++#endif
++
+ __END_DECLS
+ 
+ #endif /* _STDBIT_H */
+--- a/sys/mount.h
++++ b/sys/mount.h
+@@ -292,6 +292,12 @@
+ /* Unmount a filesystem.  Force unmounting if FLAGS is set to MNT_FORCE.  */
+ extern int umount2 (const char *__special_file, int __flags) __THROW;
+ 
++#ifdef __USE_GNU
++/* Move the root mount to PUT_OLD and make NEW_ROOT the root mount
++   (Linux pivot_root).  purelibc extension.  */
++extern int pivot_root (const char *__new_root, const char *__put_old) __THROW;
++#endif
++
+ /* Open the filesystem referenced by FS_NAME so it can be configured for
+    mouting.  */
+ extern int fsopen (const char *__fs_name, unsigned int __flags) __THROW;
+--- a/unistd.h
++++ b/unistd.h
+@@ -705,6 +705,13 @@
+ /* Get the effective group ID of the calling process.  */
+ extern __gid_t getegid (void) __THROW;
+ 
++#ifdef __USE_MISC
++/* Return nonzero if the process is running with privileges it gained when
++   it was executed (setuid, setgid or file capabilities).  purelibc
++   extension, as in the BSDs.  */
++extern int issetugid (void) __THROW;
++#endif
++
+ /* If SIZE is zero, return the number of supplementary groups
+    the calling process is in.  Otherwise, fill in the group IDs
+    of its supplementary groups in LIST and return the number written.  */

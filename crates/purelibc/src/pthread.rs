@@ -14,13 +14,13 @@ use purelibc_arch::thread::{
     purelibc_syscall_cp_asm,
 };
 use purelibc_core::pthread::{
-    BarrierRepr, CLONE_CHILD_CLEARTID, CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SETTLS,
-    CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VM, CondRepr, FUTEX_BITSET_MATCH_ANY,
-    FUTEX_CLOCK_REALTIME, FUTEX_LOCK_PI, FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG, FUTEX_TRYLOCK_PI,
-    FUTEX_UNLOCK_PI, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAITERS, FUTEX_WAKE, KEY_REGISTRY,
-    MutexAttr, MutexRepr, RobustListHead, RwlockRepr, SCHED_BATCH, SCHED_FIFO, SCHED_IDLE,
-    SCHED_OTHER, SCHED_RR, ThreadAttr, alloc_key, free_key, key_active_gen, pack_attr,
-    pack_mutex_attr, unpack_attr, unpack_mutex_attr,
+    AttrExtension, BarrierRepr, CLONE_CHILD_CLEARTID, CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID,
+    CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VM, CondRepr,
+    FUTEX_BITSET_MATCH_ANY, FUTEX_CLOCK_REALTIME, FUTEX_LOCK_PI, FUTEX_OWNER_DIED,
+    FUTEX_PRIVATE_FLAG, FUTEX_TRYLOCK_PI, FUTEX_UNLOCK_PI, FUTEX_WAIT, FUTEX_WAIT_BITSET,
+    FUTEX_WAITERS, FUTEX_WAKE, KEY_REGISTRY, MutexAttr, MutexRepr, RobustListHead, RwlockRepr,
+    SCHED_BATCH, SCHED_FIFO, SCHED_IDLE, SCHED_OTHER, SCHED_RR, ThreadAttr, alloc_key, free_key,
+    key_active_gen, pack_attr, pack_mutex_attr, unpack_attr, unpack_mutex_attr,
 };
 pub use purelibc_core::pthread::{
     PTHREAD_BARRIER_SERIAL_THREAD, PTHREAD_CANCEL_ASYNCHRONOUS, PTHREAD_CANCEL_DEFERRED,
@@ -37,24 +37,39 @@ pub use purelibc_core::pthread::{
     pthread_spinlock_t, pthread_t, sched_param,
 };
 
+c_data_object! {
+    /// Nonzero while the process is known to be single-threaded (`__libc_single_threaded`).
+    #[allow(non_upper_case_globals)]
+    pub static mut __libc_single_threaded: c_char = data(1) [".byte 1"];
+    strong = "__libc_single_threaded";
+    weak = [];
+}
+
+/// Clears [`__libc_single_threaded`] when another thread is created.
+fn mark_multithreaded() {
+    // SAFETY: published C ABI object; stores are idempotent.
+    unsafe {
+        __libc_single_threaded = 0;
+    }
+}
+
 use crate::errno::{
     EAGAIN, EBUSY, ECANCELED, EDEADLK, EINTR, EINVAL, ENOMEM, ENOSYS, ENOTRECOVERABLE, ENOTSUP,
-    EOWNERDEAD, EPERM, ESRCH, ETIMEDOUT,
+    EOWNERDEAD, EPERM, ERANGE, ESRCH, ETIMEDOUT,
 };
 use crate::ffi::SyncCell;
 use crate::malloc::{free, malloc};
-use crate::signal::{SA_RESTORER, SA_SIGINFO, ucontext_t};
+use crate::signal::{SA_RESTART, SA_RESTORER, SA_SIGINFO, ucontext_t};
 use crate::sync::SpinLock;
 use crate::sys::mman::{MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE};
 use crate::time::{CLOCK_MONOTONIC, CLOCK_REALTIME};
-use crate::types::{clockid_t, siginfo_t, size_t, timespec};
+use crate::types::{clockid_t, pid_t, siginfo_t, size_t, timespec};
+use purelibc_core::signal::{SI_TKILL, SIGCANCEL, SIGSETXID};
 
 const JOINABLE: i32 = 0;
 const DETACHED: i32 = 1;
 const EXITED_JOINABLE: i32 = 2;
 const JOINED: i32 = 3;
-
-const SIGCANCEL: c_int = 33;
 
 const MF_ROBUST: u32 = 1 << 0;
 const MF_PSHARED: u32 = 1 << 1;
@@ -65,11 +80,15 @@ const MF_UNRECOVERABLE: u32 = 1 << 5;
 
 const MAX_TRACKED_THREADS: usize = 4096;
 
-/// Cleanup handler node pushed by `pthread_cleanup_push`.
+/// Cleanup handler node pushed by `pthread_cleanup_push` / `_pthread_cleanup_push`.
+///
+/// Layout matches glibc's `struct _pthread_cleanup_buffer`.
 #[repr(C)]
 pub struct CleanupNode {
     routine: Option<unsafe extern "C" fn(*mut c_void)>,
     arg: *mut c_void,
+    /// Saved cancellation type for the defer/restore variants.
+    canceltype: c_int,
     prev: *mut CleanupNode,
 }
 
@@ -78,9 +97,23 @@ impl CleanupNode {
         Self {
             routine: None,
             arg: core::ptr::null_mut(),
+            canceltype: 0,
             prev: core::ptr::null_mut(),
         }
     }
+}
+
+/// glibc `struct __pthread_cleanup_frame` used by the GCC `__cleanup__` macros.
+#[repr(C)]
+pub struct pthread_cleanup_frame {
+    /// Handler to run when the frame leaves scope with `__do_it != 0`.
+    pub cancel_routine: Option<unsafe extern "C" fn(*mut c_void)>,
+    /// Argument for [`Self::cancel_routine`].
+    pub cancel_arg: *mut c_void,
+    /// Non-zero when the handler should run.
+    pub do_it: c_int,
+    /// Saved cancellation type for defer/restore.
+    pub cancel_type: c_int,
 }
 
 /// Marks a live `ThreadRecord` so TCB-cached pointers can be validated without
@@ -104,16 +137,25 @@ struct ThreadRecord {
     has_exited: AtomicBool,
     start_gate: AtomicI32,
     active_locale: AtomicUsize,
+    /// Targets of `__ctype_b_loc`, `__ctype_toupper_loc` and `__ctype_tolower_loc`.
+    ctype: crate::ctype::CtypeSlots,
     cancel_req: AtomicI32,
     cancel_disable: AtomicI32,
     cancel_async: AtomicI32,
     cancel_active: AtomicI32,
     cleanup_head: AtomicUsize,
+    /// [`XID_MARKED`] while a `set*id` broadcast owes this thread a `SIGSETXID`,
+    /// [`XID_EXITING`] once the thread is past the point of taking one.
+    xid_state: AtomicI32,
     /// Head of this thread's `__cxa_thread_atexit_impl` list (`*mut TlsDtorNode`,
     /// most recently registered first). Only the owning thread touches it.
     tls_dtors: AtomicUsize,
     robust_registered: AtomicBool,
     robust_head: RobustListHead,
+    /// Signal mask to install once the start gate opens (`pthread_attr_setsigmask_np`).
+    start_sigmask: [u64; 16],
+    /// Whether [`Self::start_sigmask`] should be installed.
+    start_sigmask_set: bool,
     specific: [AtomicUsize; PTHREAD_KEYS_MAX],
     specific_gen: [AtomicU32; PTHREAD_KEYS_MAX],
 }
@@ -145,13 +187,17 @@ impl ThreadRecord {
             has_exited: AtomicBool::new(false),
             start_gate: AtomicI32::new(0),
             active_locale: AtomicUsize::new(0),
+            ctype: crate::ctype::CtypeSlots::new(),
             cancel_req: AtomicI32::new(0),
             cancel_disable: AtomicI32::new(PTHREAD_CANCEL_ENABLE),
             cancel_async: AtomicI32::new(PTHREAD_CANCEL_DEFERRED),
             cancel_active: AtomicI32::new(0),
             cleanup_head: AtomicUsize::new(0),
+            xid_state: AtomicI32::new(0),
             tls_dtors: AtomicUsize::new(0),
             robust_registered: AtomicBool::new(false),
+            start_sigmask: [0; 16],
+            start_sigmask_set: false,
             robust_head: RobustListHead {
                 list: purelibc_core::pthread::RobustListNode {
                     next: AtomicUsize::new(0),
@@ -278,6 +324,17 @@ pub(crate) struct AtforkEntry {
     pub(crate) prepare: Option<unsafe extern "C" fn()>,
     pub(crate) parent: Option<unsafe extern "C" fn()>,
     pub(crate) child: Option<unsafe extern "C" fn()>,
+    /// The registering object's `__dso_handle` (0 for the main program).
+    dso: usize,
+}
+
+impl AtforkEntry {
+    pub(crate) const EMPTY: Self = Self {
+        prepare: None,
+        parent: None,
+        child: None,
+        dso: 0,
+    };
 }
 
 struct AtforkTable {
@@ -288,11 +345,7 @@ struct AtforkTable {
 impl AtforkTable {
     const fn new() -> Self {
         Self {
-            entries: [AtforkEntry {
-                prepare: None,
-                parent: None,
-                child: None,
-            }; MAX_ATFORK_HANDLERS],
+            entries: [AtforkEntry::EMPTY; MAX_ATFORK_HANDLERS],
             len: 0,
         }
     }
@@ -300,12 +353,15 @@ impl AtforkTable {
 
 static ATFORK_HANDLERS: SpinLock<AtforkTable> = SpinLock::new(AtforkTable::new());
 
-/// Registers `prepare`, `parent`, and `child` callbacks invoked around `fork(2)` (`pthread_atfork`).
+/// Registers `prepare`, `parent`, and `child` callbacks invoked around `fork(2)`
+/// on behalf of the object `dso_handle` (`__register_atfork`); `__cxa_finalize`
+/// of that object drops them again. Returns 0 or `ENOMEM`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub extern "C" fn pthread_atfork(
+pub extern "C" fn __register_atfork(
     prepare: Option<unsafe extern "C" fn()>,
     parent: Option<unsafe extern "C" fn()>,
     child: Option<unsafe extern "C" fn()>,
+    dso_handle: *mut c_void,
 ) -> c_int {
     let mut guard = ATFORK_HANDLERS.lock();
     if guard.len >= MAX_ATFORK_HANDLERS {
@@ -316,9 +372,36 @@ pub extern "C" fn pthread_atfork(
         prepare,
         parent,
         child,
+        dso: dso_handle.expose_provenance(),
     };
     guard.len += 1;
     0
+}
+
+/// Registers `prepare`, `parent`, and `child` callbacks invoked around `fork(2)` (`pthread_atfork`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn pthread_atfork(
+    prepare: Option<unsafe extern "C" fn()>,
+    parent: Option<unsafe extern "C" fn()>,
+    child: Option<unsafe extern "C" fn()>,
+) -> c_int {
+    __register_atfork(prepare, parent, child, null_mut())
+}
+
+/// Drops every atfork handler registered for `dso` (glibc `__unregister_atfork`),
+/// keeping the others in registration order.
+pub(crate) fn unregister_atfork(dso: usize) {
+    let mut guard = ATFORK_HANDLERS.lock();
+    let table = &mut *guard;
+    let mut kept = 0;
+    for i in 0..table.len {
+        if table.entries[i].dso != dso {
+            table.entries[kept] = table.entries[i];
+            kept += 1;
+        }
+    }
+    table.entries[kept..table.len].fill(AtforkEntry::EMPTY);
+    table.len = kept;
 }
 
 /// Copies registered atfork handlers under `ATFORK_HANDLERS` (released before return).
@@ -368,6 +451,7 @@ impl ForkRegistryGuard {
                 }
                 dst.active_locale
                     .store(src.active_locale.load(Ordering::Relaxed), Ordering::Relaxed);
+                dst.ctype.copy_from(&src.ctype);
                 // Carry cancel enable/type; clear any pending cancel in the child.
                 dst.cancel_disable.store(
                     src.cancel_disable.load(Ordering::Relaxed),
@@ -384,12 +468,16 @@ impl ForkRegistryGuard {
             }
         }
         ACTIVE_THREAD_COUNT.store(1, Ordering::Release);
+        // A `pthread_create` or `set*id` of a vanished parent thread may have
+        // held the gate across `clone`.
+        CREATE_GATE.store(0, Ordering::Release);
         self.0.reset();
         let tid = crate::unistd::gettid();
         self.0.register_tid(tid, main as usize);
         // SAFETY: after `fork` only this single thread runs on `MAIN_RECORD`.
         unsafe {
             let main_rec = &*main;
+            main_rec.xid_state.store(0, Ordering::Release);
             main_rec.robust_registered.store(false, Ordering::Release);
             main_rec.robust_head.list.next.store(0, Ordering::Release);
             main_rec
@@ -399,6 +487,22 @@ impl ForkRegistryGuard {
         }
         bind_self_record(main);
     }
+}
+
+/// Forgets the calling thread's robust mutexes in a `_Fork` child: the kernel
+/// dropped the registration and the child owns none of the parent's mutexes.
+/// Async-signal-safe; the list is registered again on the next robust lock.
+pub(crate) fn reset_robust_list_after_fork() {
+    let rec = current_thread_record_signal_safe();
+    if rec.is_null() {
+        return;
+    }
+    // SAFETY: `rec` is the calling thread's live record, and this thread is
+    // the only one in the child.
+    let rec = unsafe { &*rec };
+    rec.robust_registered.store(false, Ordering::Release);
+    rec.robust_head.list.next.store(0, Ordering::Release);
+    rec.robust_head.list_op_pending.store(0, Ordering::Release);
 }
 
 #[inline(never)]
@@ -413,6 +517,14 @@ pub(crate) fn get_thread_locale_raw() -> usize {
             .active_locale
             .load(Ordering::Acquire)
     }
+}
+
+/// Runs `f` on the calling thread's `<ctype.h>` table slots. The slots live as
+/// long as the thread, so their addresses may be handed to C code of that thread.
+pub(crate) fn with_ctype_slots<R>(f: impl FnOnce(&crate::ctype::CtypeSlots) -> R) -> R {
+    // SAFETY: `current_thread_record` returns the calling thread's live record,
+    // which outlives this call.
+    f(unsafe { &(*current_thread_record()).ctype })
 }
 
 pub(crate) fn set_thread_locale_raw(new_val: usize) -> usize {
@@ -522,7 +634,22 @@ unsafe extern "C" fn async_cancel_trampoline() -> ! {
     pthread_exit(core::ptr::without_provenance_mut(PTHREAD_CANCELED));
 }
 
-unsafe extern "C" fn sigcancel_handler(_sig: c_int, _info: *mut siginfo_t, uctx: *mut c_void) {
+/// Whether `info` describes `sig` sent by this process with `tgkill`, the only
+/// way libc raises its internal signals; anything else (another process, or a
+/// timer expiry sharing `SIGCANCEL`) is ignored, as in glibc.
+fn internal_signal_from_self(sig: c_int, info: *const siginfo_t, expected: c_int) -> bool {
+    if sig != expected || info.is_null() {
+        return false;
+    }
+    // SAFETY: the kernel passes a valid `siginfo_t` to an `SA_SIGINFO` handler.
+    let info = unsafe { &*info };
+    info.si_code == SI_TKILL && info.si_pid() == crate::unistd::getpid()
+}
+
+unsafe extern "C" fn sigcancel_handler(sig: c_int, info: *mut siginfo_t, uctx: *mut c_void) {
+    if !internal_signal_from_self(sig, info, SIGCANCEL) {
+        return;
+    }
     // Never take `REGISTRY` in signal context (would livelock if it is already held).
     let rec_ptr = current_thread_record_signal_safe();
     if rec_ptr.is_null() {
@@ -536,17 +663,20 @@ unsafe extern "C" fn sigcancel_handler(_sig: c_int, _info: *mut siginfo_t, uctx:
     if uctx.is_null() {
         return;
     }
-    // SAFETY: kernel passes valid `ucontext_t *` to `SA_SIGINFO` handler.
-    let uc = unsafe { &mut *uctx.cast::<ucontext_t>() };
+    // The kernel's signal frame is shorter than glibc's `ucontext_t` (no `__fpregs_mem`
+    // or `__ssp`), so only `uc_mcontext`, which both lay out identically, is borrowed.
+    // SAFETY: the kernel passes a valid signal-frame `ucontext *` to an `SA_SIGINFO`
+    // handler, and its `uc_mcontext` has the `mcontext_t` layout.
+    let mc = unsafe { &mut (*uctx.cast::<ucontext_t>()).uc_mcontext };
     if rec.cancel_async.load(Ordering::Acquire) == PTHREAD_CANCEL_ASYNCHRONOUS {
         let entry = (async_cancel_trampoline as *const ()).addr();
         #[cfg(target_arch = "x86_64")]
         {
-            uc.uc_mcontext.gregs[16] = entry as c_ulong;
+            mc.gregs[16] = entry as c_ulong;
         }
         #[cfg(target_arch = "aarch64")]
         {
-            uc.uc_mcontext.pc = entry as u64;
+            mc.pc = entry as u64;
         }
         return;
     }
@@ -555,18 +685,18 @@ unsafe extern "C" fn sigcancel_handler(_sig: c_int, _info: *mut siginfo_t, uctx:
     let cp_cancel = (__purelibc_cp_cancel as *const ()).addr();
     #[cfg(target_arch = "x86_64")]
     {
-        let pc = uc.uc_mcontext.gregs[16] as usize;
-        let ret = uc.uc_mcontext.gregs[13] as isize;
+        let pc = mc.gregs[16] as usize;
+        let ret = mc.gregs[13] as isize;
         if (pc >= cp_begin && pc < cp_after) || (pc == cp_after && ret < 0) {
-            uc.uc_mcontext.gregs[16] = cp_cancel as c_ulong;
+            mc.gregs[16] = cp_cancel as c_ulong;
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let pc = uc.uc_mcontext.pc as usize;
-        let ret = uc.uc_mcontext.regs[0] as isize;
+        let pc = mc.pc as usize;
+        let ret = mc.regs[0] as isize;
         if (pc >= cp_begin && pc < cp_after) || (pc == cp_after && ret < 0) {
-            uc.uc_mcontext.pc = cp_cancel as u64;
+            mc.pc = cp_cancel as u64;
         }
     }
 }
@@ -602,6 +732,346 @@ fn ensure_cancel_handler() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// `set*id` broadcast (glibc `__nptl_setxid`)
+// ---------------------------------------------------------------------------
+//
+// Linux credentials are per thread, while POSIX makes them per process. A
+// credential change therefore runs the same system call on every other thread
+// (from a `SIGSETXID` handler) before the caller runs it itself.
+
+/// A broadcast owes the thread a `SIGSETXID`.
+const XID_MARKED: i32 = 1;
+/// The thread is exiting and must not be chosen by a broadcast.
+const XID_EXITING: i32 = 2;
+/// The broadcast already delivered this thread its `SIGSETXID`.
+const XID_SIGNALLED: i32 = 4;
+
+/// `pthread_create` calls in flight (`>= 0`), or `-1` while a broadcast runs,
+/// so that every thread a broadcast sees is fully registered and cloned.
+static CREATE_GATE: AtomicI32 = AtomicI32::new(0);
+
+static SETXID_HANDLER_INIT: AtomicI32 = AtomicI32::new(0);
+
+/// The command every thread runs from its `SIGSETXID` handler.
+struct XidCommand {
+    nr: AtomicUsize,
+    ids: [AtomicUsize; 3],
+    /// Handlers still running; the broadcaster waits for zero.
+    pending: AtomicI32,
+    /// First outcome (`0` or an errno), `-1` before any thread reported.
+    error: AtomicI32,
+}
+
+static XID_COMMAND: XidCommand = XidCommand {
+    nr: AtomicUsize::new(0),
+    ids: [const { AtomicUsize::new(0) }; 3],
+    pending: AtomicI32::new(0),
+    error: AtomicI32::new(-1),
+};
+
+/// Shares [`CREATE_GATE`] for the lifetime of one `pthread_create`.
+struct CreateGateShared;
+
+impl CreateGateShared {
+    fn enter() -> Self {
+        loop {
+            let n = CREATE_GATE.load(Ordering::Acquire);
+            if n >= 0
+                && CREATE_GATE
+                    .compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return Self;
+            }
+            let _ = crate::sched::sched_yield();
+        }
+    }
+}
+
+impl Drop for CreateGateShared {
+    fn drop(&mut self) {
+        CREATE_GATE.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Holds [`CREATE_GATE`] exclusively for one broadcast.
+struct CreateGateExclusive;
+
+impl CreateGateExclusive {
+    fn enter() -> Self {
+        while CREATE_GATE
+            .compare_exchange_weak(0, -1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let _ = crate::sched::sched_yield();
+        }
+        Self
+    }
+}
+
+impl Drop for CreateGateExclusive {
+    fn drop(&mut self) {
+        CREATE_GATE.store(0, Ordering::Release);
+    }
+}
+
+/// Records the outcome of one thread's credential change; all threads must
+/// agree, since a process with mixed credentials is a security hole.
+fn setxid_record_error(err: i32) {
+    match XID_COMMAND
+        .error
+        .compare_exchange(-1, err, Ordering::AcqRel, Ordering::Acquire)
+    {
+        Ok(_) => (),
+        Err(prev) if prev == err => (),
+        Err(_) => crate::stdlib::abort(),
+    }
+}
+
+fn run_xid_command() -> i32 {
+    let ids = &XID_COMMAND.ids;
+    // SAFETY: the broadcaster stored a credential syscall number and its
+    // integer arguments; none of them is a pointer except for `setgroups`,
+    // whose list the broadcaster keeps alive until every handler finished.
+    let raw = unsafe {
+        syscall3(
+            XID_COMMAND.nr.load(Ordering::Acquire),
+            ids[0].load(Ordering::Acquire),
+            ids[1].load(Ordering::Acquire),
+            ids[2].load(Ordering::Acquire),
+        )
+    };
+    match decode(raw) {
+        Ok(_) => 0,
+        Err(e) => e.0,
+    }
+}
+
+unsafe extern "C" fn sigsetxid_handler(sig: c_int, info: *mut siginfo_t, _uctx: *mut c_void) {
+    if !internal_signal_from_self(sig, info, SIGSETXID) {
+        return;
+    }
+    setxid_record_error(run_xid_command());
+    let rec_ptr = current_thread_record_signal_safe();
+    if !rec_ptr.is_null() {
+        // SAFETY: the calling thread's record outlives its own handler.
+        let rec = unsafe { &*rec_ptr };
+        rec.xid_state.fetch_and(!XID_MARKED, Ordering::AcqRel);
+        futex_wake(&rec.xid_state, 1);
+    }
+    if XID_COMMAND.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+        futex_wake(&XID_COMMAND.pending, 1);
+    }
+}
+
+fn ensure_setxid_handler() {
+    match SETXID_HANDLER_INIT.load(Ordering::Acquire) {
+        2 => (),
+        0 if SETXID_HANDLER_INIT
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok() =>
+        {
+            let kact = CancelKernelSigAction {
+                handler: sigsetxid_handler as *const () as usize,
+                flags: (SA_SIGINFO | SA_RESTORER | SA_RESTART) as c_uint as c_ulong,
+                restorer: purelibc_restore_rt,
+                mask: 0,
+            };
+            // SAFETY: `kact` is a valid kernel `rt_sigaction` descriptor for internal `SIGSETXID`.
+            let _ = unsafe {
+                syscall4(
+                    nr::RT_SIGACTION,
+                    SIGSETXID as usize,
+                    (&raw const kact) as usize,
+                    0,
+                    core::mem::size_of::<u64>(),
+                )
+            };
+            SETXID_HANDLER_INIT.store(2, Ordering::Release);
+        }
+        _ => {
+            while SETXID_HANDLER_INIT.load(Ordering::Acquire) != 2 {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Keeps an exiting thread out of later broadcasts, first serving one that
+/// already chose it so the broadcaster never waits on a dead thread.
+fn setxid_exit_barrier(rec: &ThreadRecord) {
+    loop {
+        let state = rec.xid_state.load(Ordering::Acquire);
+        if state & XID_MARKED != 0 {
+            let _ = futex_wait(&rec.xid_state, state, None);
+            continue;
+        }
+        if rec
+            .xid_state
+            .compare_exchange(
+                state,
+                state | XID_EXITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Thread id of a registered record that can still run a handler, or `None`.
+fn setxid_target_tid(rec: &ThreadRecord) -> Option<c_int> {
+    let tid = if rec.is_main {
+        crate::unistd::getpid()
+    } else {
+        rec.tid_futex.load(Ordering::Acquire)
+    };
+    (tid > 1).then_some(tid)
+}
+
+/// Calls `f` for every record of a live thread other than the caller.
+fn for_each_other_thread(reg: &Registry, me: *mut ThreadRecord, mut f: impl FnMut(&ThreadRecord)) {
+    let main = MAIN_RECORD.as_ptr();
+    if !core::ptr::eq(me, main) {
+        // SAFETY: the static main record is always valid.
+        f(unsafe { &*main });
+    }
+    for &slot in &reg.active {
+        let ptr = slot as *mut ThreadRecord;
+        if slot != 0 && !core::ptr::eq(ptr, me) && !core::ptr::eq(ptr, main) {
+            // SAFETY: records in `active` stay allocated while `REGISTRY` is held.
+            f(unsafe { &*ptr });
+        }
+    }
+}
+
+/// Sends `SIGSETXID` to `rec` if it is still owed one; `Err(())` asks the
+/// caller to retry later because the kernel's signal queue was full.
+fn setxid_signal_thread(rec: &ThreadRecord, pid: c_int) -> Result<bool, ()> {
+    if rec.xid_state.load(Ordering::Acquire) & (XID_MARKED | XID_SIGNALLED) != XID_MARKED {
+        return Ok(false);
+    }
+    let Some(tid) = setxid_target_tid(rec) else {
+        return Ok(false);
+    };
+    XID_COMMAND.pending.fetch_add(1, Ordering::AcqRel);
+    // SAFETY: `tgkill` takes no pointer arguments.
+    let raw = unsafe { syscall3(nr::TGKILL, pid as usize, tid as usize, SIGSETXID as usize) };
+    match decode(raw) {
+        Ok(_) => {
+            rec.xid_state.fetch_or(XID_SIGNALLED, Ordering::AcqRel);
+            Ok(true)
+        }
+        Err(e) => {
+            if XID_COMMAND.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                futex_wake(&XID_COMMAND.pending, 1);
+            }
+            if e.0 == EAGAIN { Err(()) } else { Ok(false) }
+        }
+    }
+}
+
+/// Runs credential system call `nr` with `ids` on every thread of the process
+/// (`set*id(2)` with POSIX per-process semantics). Returns the C result and
+/// sets `errno` on failure.
+pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
+    // SAFETY: credential system calls take integer ids (or, for `setgroups`,
+    // a list the caller keeps alive across this call).
+    let direct = || unsafe { syscall3(nr, ids[0], ids[1], ids[2]) };
+    if ACTIVE_THREAD_COUNT.load(Ordering::Acquire) <= 1 {
+        return crate::ret_c_int(direct());
+    }
+    ensure_setxid_handler();
+    // Resolved before `REGISTRY` is held: an uncached lookup takes that lock.
+    let me = current_thread_record();
+    let _gate = CreateGateExclusive::enter();
+    let reg = REGISTRY.lock();
+    let pid = crate::unistd::getpid();
+
+    XID_COMMAND.nr.store(nr, Ordering::Release);
+    for (slot, id) in XID_COMMAND.ids.iter().zip(ids) {
+        slot.store(id, Ordering::Release);
+    }
+    XID_COMMAND.error.store(-1, Ordering::Release);
+    XID_COMMAND.pending.store(0, Ordering::Release);
+
+    for_each_other_thread(&reg, me, |rec| {
+        let mut state = rec.xid_state.load(Ordering::Acquire);
+        while state & XID_EXITING == 0 {
+            match rec.xid_state.compare_exchange_weak(
+                state,
+                state | XID_MARKED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(now) => state = now,
+            }
+        }
+    });
+
+    let mut backoff_ns: core::ffi::c_long = 1_000;
+    loop {
+        let mut signalled = false;
+        let mut retry = false;
+        for_each_other_thread(&reg, me, |rec| match setxid_signal_thread(rec, pid) {
+            Ok(sent) => signalled |= sent,
+            Err(()) => retry = true,
+        });
+        loop {
+            let left = XID_COMMAND.pending.load(Ordering::Acquire);
+            if left == 0 {
+                break;
+            }
+            let _ = futex_wait(&XID_COMMAND.pending, left, None);
+        }
+        if retry {
+            let delay = timespec {
+                tv_sec: 0,
+                tv_nsec: backoff_ns,
+            };
+            // SAFETY: `delay` is a valid relative `timespec`; no remainder is requested.
+            let _ = unsafe {
+                syscall4(
+                    nr::CLOCK_NANOSLEEP,
+                    CLOCK_MONOTONIC as usize,
+                    0,
+                    (&raw const delay) as usize,
+                    0,
+                )
+            };
+            if backoff_ns < 65_536_000 {
+                backoff_ns *= 2;
+            }
+            signalled = true;
+        }
+        if !signalled {
+            break;
+        }
+    }
+
+    for_each_other_thread(&reg, me, |rec| {
+        let before = rec
+            .xid_state
+            .fetch_and(!(XID_MARKED | XID_SIGNALLED), Ordering::AcqRel);
+        if before & XID_MARKED != 0 {
+            futex_wake(&rec.xid_state, 1);
+        }
+    });
+
+    let raw = direct();
+    let err = match decode(raw) {
+        Ok(_) => 0,
+        Err(e) => e.0,
+    };
+    setxid_record_error(err);
+    drop(reg);
+    crate::ret_c_int(raw)
 }
 
 fn ensure_robust_list(rec: &ThreadRecord) {
@@ -844,6 +1314,22 @@ fn current_thread_record_signal_safe() -> *mut ThreadRecord {
     }
 }
 
+/// Itanium C++ ABI spelling of [`__cxa_thread_atexit_impl`] (used by
+/// `thread_local` destructors in C++ translation units).
+///
+/// # Safety
+///
+/// Same contract as [`__cxa_thread_atexit_impl`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __cxa_thread_atexit(
+    func: Option<unsafe extern "C" fn(*mut c_void)>,
+    obj: *mut c_void,
+    dso_handle: *mut c_void,
+) -> c_int {
+    // SAFETY: forwarded unchanged.
+    unsafe { __cxa_thread_atexit_impl(func, obj, dso_handle) }
+}
+
 /// Registers `func(obj)` to run when the calling thread exits (or, for the main
 /// thread, when the process calls `exit`), in reverse registration order.
 ///
@@ -980,6 +1466,18 @@ unsafe extern "C" fn thread_trampoline(arg: *mut c_void) -> ! {
         }
         let _ = futex_wait(&rec.start_gate, 1, None);
     }
+    if rec.start_sigmask_set {
+        // SAFETY: the kernel reads an 8-byte (or 16-word) mask; we pass the full set.
+        let _ = unsafe {
+            syscall4(
+                nr::RT_SIGPROCMASK,
+                crate::signal::SIG_SETMASK as usize,
+                (&raw const rec.start_sigmask) as usize,
+                0,
+                core::mem::size_of_val(&rec.start_sigmask),
+            )
+        };
+    }
     let (func, user_arg) = (rec.start_routine, rec.arg);
     let ret = match func {
         Some(f) => {
@@ -1058,7 +1556,7 @@ fn futex_wake_shared(addr: &AtomicI32, count: i32) {
 }
 
 #[inline]
-fn futex_wait(addr: &AtomicI32, expected: i32, timeout: Option<&timespec>) -> c_int {
+pub(crate) fn futex_wait(addr: &AtomicI32, expected: i32, timeout: Option<&timespec>) -> c_int {
     let tptr = timeout.map_or(0, |t| core::ptr::from_ref(t) as usize);
     // SAFETY: `addr` is a valid 4-byte aligned `AtomicI32`; `tptr` is null or readable `timespec`.
     let raw = unsafe {
@@ -1150,6 +1648,188 @@ pub unsafe extern "C" fn __purelibc_cleanup_pop(node: *mut CleanupNode, execute:
     }
 }
 
+/// Runs the GCC `__cleanup__` frame handler (`__pthread_cleanup_routine`).
+///
+/// # Safety
+///
+/// `frame` must be null or point to a live [`pthread_cleanup_frame`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __pthread_cleanup_routine(frame: *mut pthread_cleanup_frame) {
+    if frame.is_null() {
+        return;
+    }
+    // SAFETY: `frame` is readable per the cleanup-attribute contract.
+    let (do_it, routine, arg) =
+        unsafe { ((*frame).do_it, (*frame).cancel_routine, (*frame).cancel_arg) };
+    if do_it != 0
+        && let Some(f) = routine
+    {
+        // SAFETY: the matching `pthread_cleanup_push` installed a valid handler.
+        unsafe { f(arg) };
+    }
+}
+
+/// Installs a cleanup buffer (`_pthread_cleanup_push`).
+///
+/// # Safety
+///
+/// `buffer` must remain valid until the matching `_pthread_cleanup_pop`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _pthread_cleanup_push(
+    buffer: *mut CleanupNode,
+    routine: Option<unsafe extern "C" fn(*mut c_void)>,
+    arg: *mut c_void,
+) {
+    // SAFETY: same contract as `__purelibc_cleanup_push`.
+    unsafe { __purelibc_cleanup_push(buffer, routine, arg) };
+}
+
+/// Removes a cleanup buffer (`_pthread_cleanup_pop`).
+///
+/// # Safety
+///
+/// See [`_pthread_cleanup_push`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _pthread_cleanup_pop(buffer: *mut CleanupNode, execute: c_int) {
+    // SAFETY: same contract as `__purelibc_cleanup_pop`.
+    unsafe { __purelibc_cleanup_pop(buffer, execute) };
+}
+
+/// Like [`_pthread_cleanup_push`] but forces deferred cancellation
+/// (`_pthread_cleanup_push_defer`).
+///
+/// # Safety
+///
+/// See [`_pthread_cleanup_push`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _pthread_cleanup_push_defer(
+    buffer: *mut CleanupNode,
+    routine: Option<unsafe extern "C" fn(*mut c_void)>,
+    arg: *mut c_void,
+) {
+    let mut old_type = 0;
+    // SAFETY: `old_type` is a writable stack `c_int`.
+    let _ = unsafe { pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, &raw mut old_type) };
+    if !buffer.is_null() {
+        // SAFETY: `buffer` is writable for one cleanup node.
+        unsafe { (*buffer).canceltype = old_type };
+    }
+    // SAFETY: same contract as `__purelibc_cleanup_push`.
+    unsafe { __purelibc_cleanup_push(buffer, routine, arg) };
+}
+
+/// Like [`_pthread_cleanup_pop`] but restores the prior cancellation type
+/// (`_pthread_cleanup_pop_restore`).
+///
+/// # Safety
+///
+/// See [`_pthread_cleanup_push_defer`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _pthread_cleanup_pop_restore(buffer: *mut CleanupNode, execute: c_int) {
+    let saved = if buffer.is_null() {
+        PTHREAD_CANCEL_DEFERRED
+    } else {
+        // SAFETY: `buffer` was filled by `_pthread_cleanup_push_defer`.
+        unsafe { (*buffer).canceltype }
+    };
+    // SAFETY: same contract as `__purelibc_cleanup_pop`.
+    unsafe { __purelibc_cleanup_pop(buffer, execute) };
+    // SAFETY: restoring the prior cancellation type; null `oldtype` is allowed.
+    let _ = unsafe { pthread_setcanceltype(saved, core::ptr::null_mut()) };
+}
+
+/// Cancellation unwind buffer (`__pthread_unwind_buf_t` / jmp_buf wrapper).
+#[repr(C)]
+pub struct pthread_unwind_buf {
+    /// Saved cleanup chain head at registration time.
+    pub priv_cleanup: usize,
+    /// Padding to match glibc's larger unwind buffer object.
+    pub pad: [usize; 7],
+}
+
+/// Registers a cancellation unwind buffer (`__pthread_register_cancel`).
+///
+/// # Safety
+///
+/// `buf` must remain valid until [`__pthread_unregister_cancel`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __pthread_register_cancel(buf: *mut pthread_unwind_buf) {
+    if buf.is_null() {
+        return;
+    }
+    // SAFETY: `current_thread_record` returns this thread's live record.
+    let rec = unsafe { &*current_thread_record() };
+    let head = rec.cleanup_head.load(Ordering::Acquire);
+    // SAFETY: `buf` is writable per the cleanup-macro contract.
+    unsafe { (*buf).priv_cleanup = head };
+}
+
+/// Like [`__pthread_register_cancel`] with deferred cancellation
+/// (`__pthread_register_cancel_defer`).
+///
+/// # Safety
+///
+/// See [`__pthread_register_cancel`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __pthread_register_cancel_defer(buf: *mut pthread_unwind_buf) {
+    let mut old_type = 0;
+    // SAFETY: `old_type` is a writable stack `c_int`.
+    let _ = unsafe { pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, &raw mut old_type) };
+    if !buf.is_null() {
+        // SAFETY: stash the prior type in unused pad space.
+        unsafe { (*buf).pad[0] = old_type as usize };
+    }
+    // SAFETY: forwarded under this function's contract.
+    unsafe { __pthread_register_cancel(buf) };
+}
+
+/// Unregisters a cancellation unwind buffer (`__pthread_unregister_cancel`).
+///
+/// # Safety
+///
+/// `buf` must have been registered by [`__pthread_register_cancel`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __pthread_unregister_cancel(buf: *mut pthread_unwind_buf) {
+    if buf.is_null() {
+        return;
+    }
+    // SAFETY: `current_thread_record` returns this thread's live record.
+    let rec = unsafe { &*current_thread_record() };
+    // SAFETY: restore the cleanup head saved at registration.
+    let head = unsafe { (*buf).priv_cleanup };
+    rec.cleanup_head.store(head, Ordering::Release);
+}
+
+/// Unregisters and restores cancellation type (`__pthread_unregister_cancel_restore`).
+///
+/// # Safety
+///
+/// See [`__pthread_register_cancel_defer`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __pthread_unregister_cancel_restore(buf: *mut pthread_unwind_buf) {
+    let saved = if buf.is_null() {
+        PTHREAD_CANCEL_DEFERRED
+    } else {
+        // SAFETY: pad[0] was filled by `__pthread_register_cancel_defer`.
+        unsafe { (*buf).pad[0] as c_int }
+    };
+    // SAFETY: forwarded under this function's contract.
+    unsafe { __pthread_unregister_cancel(buf) };
+    // SAFETY: restoring the prior cancellation type; null `oldtype` is allowed.
+    let _ = unsafe { pthread_setcanceltype(saved, core::ptr::null_mut()) };
+}
+
+/// Continues forced unwinding after a cleanup handler (`__pthread_unwind_next`).
+///
+/// # Safety
+///
+/// `buf` must be the current unwind buffer; this does not return on cancel paths.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __pthread_unwind_next(_buf: *mut pthread_unwind_buf) -> ! {
+    // Without full DWARF/forced-unwind machinery, finish like `pthread_exit(PTHREAD_CANCELED)`.
+    pthread_exit(core::ptr::without_provenance_mut(PTHREAD_CANCELED))
+}
+
 #[inline]
 fn futex_wait_bitset(
     addr: &AtomicI32,
@@ -1227,14 +1907,61 @@ pub unsafe extern "C" fn pthread_attr_destroy(attr: *mut pthread_attr_t) -> c_in
     // SAFETY: `attr` is non-null and valid per the caller contract.
     let ref_attr = unsafe { &mut *attr };
     let mut cfg = unpack_attr(ref_attr);
+    free_attr_owned(&mut cfg);
+    pack_attr(ref_attr, cfg);
+    0
+}
+
+/// Releases the heap affinity mask and extension owned by `cfg`.
+fn free_attr_owned(cfg: &mut ThreadAttr) {
     if cfg.cpuset != 0 {
-        // SAFETY: the mask was allocated by `pthread_attr_setaffinity_np` and is owned here.
+        // SAFETY: the mask was allocated by `pthread_attr_setaffinity_np`.
         unsafe { crate::interpose::free(core::ptr::with_exposed_provenance_mut(cfg.cpuset)) };
         cfg.cpuset = 0;
         cfg.cpusetsize = 0;
-        pack_attr(ref_attr, cfg);
     }
-    0
+    if cfg.extension != 0 {
+        // SAFETY: the extension was allocated by `ensure_attr_extension`.
+        unsafe { crate::interpose::free(core::ptr::with_exposed_provenance_mut(cfg.extension)) };
+        cfg.extension = 0;
+    }
+}
+
+/// Affinity size of `cfg`, reading through the extension when word 6 was borrowed.
+fn attr_cpusetsize(cfg: &ThreadAttr) -> usize {
+    if cfg.extension != 0 {
+        // SAFETY: `extension` is a live `AttrExtension` owned by the attribute.
+        unsafe { (*core::ptr::with_exposed_provenance::<AttrExtension>(cfg.extension)).cpusetsize }
+    } else {
+        cfg.cpusetsize
+    }
+}
+
+/// Ensures `cfg.extension` points at a live [`AttrExtension`], mirroring `cpusetsize`.
+fn ensure_attr_extension(cfg: &mut ThreadAttr) -> Result<*mut AttrExtension, c_int> {
+    if cfg.extension != 0 {
+        // SAFETY: existing extension owned by the attribute.
+        return Ok(core::ptr::with_exposed_provenance_mut(cfg.extension));
+    }
+    // SAFETY: plain heap allocation of one `AttrExtension`.
+    let ext = unsafe {
+        crate::interpose::malloc(core::mem::size_of::<AttrExtension>()).cast::<AttrExtension>()
+    };
+    if ext.is_null() {
+        return Err(ENOMEM);
+    }
+    // SAFETY: freshly allocated, writable for one `AttrExtension`.
+    unsafe {
+        ptr::write(
+            ext,
+            AttrExtension {
+                cpusetsize: cfg.cpusetsize,
+                ..AttrExtension::default()
+            },
+        );
+    }
+    cfg.extension = ext.expose_provenance();
+    Ok(ext)
 }
 
 /// Sets the CPU affinity mask new threads created with `attr` start with
@@ -1263,6 +1990,13 @@ pub unsafe extern "C" fn pthread_attr_setaffinity_np(
         }
         cfg.cpuset = 0;
         cfg.cpusetsize = 0;
+        if cfg.extension != 0 {
+            // SAFETY: live extension owned by the attribute.
+            unsafe {
+                (*core::ptr::with_exposed_provenance_mut::<AttrExtension>(cfg.extension))
+                    .cpusetsize = 0;
+            }
+        }
         pack_attr(ref_attr, cfg);
         return 0;
     }
@@ -1280,6 +2014,13 @@ pub unsafe extern "C" fn pthread_attr_setaffinity_np(
     unsafe { core::ptr::copy_nonoverlapping(cpuset.cast::<u8>(), copy.cast::<u8>(), cpusetsize) };
     cfg.cpuset = copy.expose_provenance();
     cfg.cpusetsize = cpusetsize;
+    if cfg.extension != 0 {
+        // SAFETY: live extension owned by the attribute.
+        unsafe {
+            (*core::ptr::with_exposed_provenance_mut::<AttrExtension>(cfg.extension)).cpusetsize =
+                cpusetsize;
+        }
+    }
     pack_attr(ref_attr, cfg);
     0
 }
@@ -1302,24 +2043,21 @@ pub unsafe extern "C" fn pthread_attr_getaffinity_np(
     }
     // SAFETY: `attr` is non-null and valid per the caller contract.
     let cfg = unpack_attr(unsafe { &*attr });
+    let stored = attr_cpusetsize(&cfg);
     // SAFETY: `cpuset` is writable for `cpusetsize` bytes per the caller contract.
     unsafe {
         if cfg.cpuset == 0 {
             core::ptr::write_bytes(cpuset.cast::<u8>(), 0xff, cpusetsize);
         } else {
-            if cpusetsize < cfg.cpusetsize {
+            if cpusetsize < stored {
                 return EINVAL;
             }
             core::ptr::copy_nonoverlapping(
                 core::ptr::with_exposed_provenance::<u8>(cfg.cpuset),
                 cpuset.cast::<u8>(),
-                cfg.cpusetsize,
+                stored,
             );
-            core::ptr::write_bytes(
-                cpuset.cast::<u8>().add(cfg.cpusetsize),
-                0,
-                cpusetsize - cfg.cpusetsize,
-            );
+            core::ptr::write_bytes(cpuset.cast::<u8>().add(stored), 0, cpusetsize - stored);
         }
     }
     0
@@ -1700,6 +2438,8 @@ pub unsafe extern "C" fn pthread_create(
         return EINVAL;
     }
 
+    mark_multithreaded();
+
     let cfg = if attr.is_null() {
         ThreadAttr::default()
     } else {
@@ -1796,8 +2536,19 @@ pub unsafe extern "C" fn pthread_create(
             .store(i32::from(needs_sched), Ordering::Release);
         // Initialize non-zero sentinel before clone in case child exits fast.
         (*rec).tid_futex.store(1, Ordering::Release);
+        if cfg.extension != 0 {
+            // SAFETY: extension is a live `AttrExtension` owned by the attribute.
+            let ext = &*core::ptr::with_exposed_provenance::<AttrExtension>(cfg.extension);
+            if ext.sigmask_set {
+                (*rec).start_sigmask = ext.sigmask;
+                (*rec).start_sigmask_set = true;
+            }
+        }
     }
 
+    // Held until the new thread is cloned and released (or reaped), so a
+    // `set*id` broadcast never meets a half-created thread.
+    let _create_gate = CreateGateShared::enter();
     {
         let mut reg = REGISTRY.lock();
         if !reg.insert_active(rec as usize) {
@@ -1864,7 +2615,12 @@ pub unsafe extern "C" fn pthread_create(
                     // SAFETY: `child_tid` is a live thread waiting on `start_gate`; the
                     // attribute owns a `cpusetsize`-byte mask at `cpuset`.
                     let araw = unsafe {
-                        syscall3(nr::SCHED_SETAFFINITY, child_tid, cfg.cpusetsize, cfg.cpuset)
+                        syscall3(
+                            nr::SCHED_SETAFFINITY,
+                            child_tid,
+                            attr_cpusetsize(&cfg),
+                            cfg.cpuset,
+                        )
                     };
                     setup = decode(araw);
                 }
@@ -2076,6 +2832,7 @@ unsafe fn pthread_exit_with_record(
     run_tls_dtors(rec);
     run_key_destructors(rec);
     crate::errno::release_thread_errno(tid);
+    setxid_exit_barrier(rec);
 
     if !rec.is_main {
         rec.retval.store(retval_addr, Ordering::Release);
@@ -2159,6 +2916,9 @@ pub unsafe extern "C" fn pthread_sigmask(
 /// Sends signal `sig` to `thread`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn pthread_kill(thread: pthread_t, sig: c_int) -> c_int {
+    if thread == pthread_self() {
+        return crate::signal::raise_direct(sig);
+    }
     let ptr = thread as usize;
     let tid = if ptr == MAIN_RECORD.as_ptr() as usize {
         crate::unistd::getpid()
@@ -2253,7 +3013,7 @@ pub extern "C" fn pthread_cancel(thread: pthread_t) -> c_int {
         tid
     };
     let pid = crate::unistd::getpid();
-    // SAFETY: sends internal `SIGCANCEL` (`33`) to `tid`.
+    // SAFETY: sends internal `SIGCANCEL` to `tid`.
     let _ = unsafe { syscall3(nr::TGKILL, pid as usize, tid as usize, SIGCANCEL as usize) };
     0
 }
@@ -2609,10 +3369,10 @@ pub unsafe extern "C" fn pthread_mutexattr_setprotocol(
     if attr.is_null() {
         return EINVAL;
     }
-    if protocol == PTHREAD_PRIO_PROTECT {
-        return ENOTSUP;
-    }
-    if protocol != PTHREAD_PRIO_NONE && protocol != PTHREAD_PRIO_INHERIT {
+    if protocol != PTHREAD_PRIO_NONE
+        && protocol != PTHREAD_PRIO_INHERIT
+        && protocol != PTHREAD_PRIO_PROTECT
+    {
         return EINVAL;
     }
     // SAFETY: `attr` is non-null and valid.
@@ -2680,6 +3440,7 @@ pub unsafe extern "C" fn pthread_mutex_init(
         let m = &*mutex.cast::<MutexRepr>();
         m.kind.store(cfg.kind, Ordering::Release);
         m.flags.store(flags, Ordering::Release);
+        m.prioceiling.store(cfg.prioceiling, Ordering::Release);
     }
     0
 }
@@ -4428,6 +5189,982 @@ pub extern "C" fn pthread_getspecific(key: pthread_key_t) -> *mut c_void {
         return null_mut();
     }
     rec.specific[idx].load(Ordering::Acquire) as *mut c_void
+}
+
+// ---------------------------------------------------------------------------
+// GNU / NP pthread extensions
+// ---------------------------------------------------------------------------
+
+/// No signal mask is stored in the attribute (`pthread_attr_getsigmask_np`).
+pub const PTHREAD_ATTR_NO_SIGMASK_NP: c_int = -1;
+
+static CONCURRENCY_LEVEL: AtomicI32 = AtomicI32::new(0);
+#[cfg(target_arch = "x86_64")]
+static DEFAULT_ATTR: SyncCell<pthread_attr_t> = SyncCell::new(pthread_attr_t { __size: [0; 7] });
+#[cfg(target_arch = "aarch64")]
+static DEFAULT_ATTR: SyncCell<pthread_attr_t> = SyncCell::new(pthread_attr_t { __size: [0; 8] });
+static DEFAULT_ATTR_READY: AtomicBool = AtomicBool::new(false);
+
+fn default_attr_slot() -> &'static SyncCell<pthread_attr_t> {
+    if !DEFAULT_ATTR_READY.load(Ordering::Acquire) {
+        let mut attr = pthread_attr_t::default();
+        pack_attr(&mut attr, ThreadAttr::default());
+        // SAFETY: process-wide default; first writer wins, later ones overwrite the same value.
+        unsafe { *DEFAULT_ATTR.as_ptr() = attr };
+        DEFAULT_ATTR_READY.store(true, Ordering::Release);
+    }
+    &DEFAULT_ATTR
+}
+
+/// Sets the signal mask stored in `attr` (`pthread_attr_setsigmask_np`).
+///
+/// # Safety
+///
+/// `attr` must be initialised; `sigmask` must be null or a readable `sigset_t`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_attr_setsigmask_np(
+    attr: *mut pthread_attr_t,
+    sigmask: *const crate::types::sigset_t,
+) -> c_int {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `attr` is initialised per the caller contract.
+    let ref_attr = unsafe { &mut *attr };
+    let mut cfg = unpack_attr(ref_attr);
+    if sigmask.is_null() {
+        if cfg.extension != 0 {
+            // SAFETY: live extension owned by the attribute.
+            let ext = unsafe {
+                &mut *core::ptr::with_exposed_provenance_mut::<AttrExtension>(cfg.extension)
+            };
+            ext.sigmask_set = false;
+            // Drop the extension when it only existed for the mask.
+            if cfg.cpuset == 0 && ext.cpusetsize == 0 {
+                cfg.cpusetsize = 0;
+                free_attr_owned(&mut cfg);
+            }
+        }
+        pack_attr(ref_attr, cfg);
+        return 0;
+    }
+    let ext = match ensure_attr_extension(&mut cfg) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    // SAFETY: `sigmask` is readable; `ext` is our extension.
+    unsafe {
+        (*ext).sigmask = (*sigmask).__val;
+        // Filter the two glibc internal signals (SIGCANCEL / SIGSETXID).
+        (*ext).sigmask[0] &= !purelibc_core::signal::INTERNAL_SIG_MASK;
+        (*ext).sigmask_set = true;
+    }
+    pack_attr(ref_attr, cfg);
+    0
+}
+
+/// Reads the signal mask stored in `attr` (`pthread_attr_getsigmask_np`).
+///
+/// # Safety
+///
+/// `attr` must be initialised; `sigmask` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_attr_getsigmask_np(
+    attr: *const pthread_attr_t,
+    sigmask: *mut crate::types::sigset_t,
+) -> c_int {
+    if attr.is_null() || sigmask.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `attr` is initialised; `sigmask` is writable.
+    let cfg = unpack_attr(unsafe { &*attr });
+    if cfg.extension == 0 {
+        // SAFETY: wipe the caller's set.
+        unsafe { *sigmask = crate::types::sigset_t::default() };
+        return PTHREAD_ATTR_NO_SIGMASK_NP;
+    }
+    // SAFETY: live extension.
+    let ext = unsafe { &*core::ptr::with_exposed_provenance::<AttrExtension>(cfg.extension) };
+    if !ext.sigmask_set {
+        // SAFETY: `sigmask` is writable per the caller contract.
+        unsafe { *sigmask = crate::types::sigset_t::default() };
+        return PTHREAD_ATTR_NO_SIGMASK_NP;
+    }
+    // SAFETY: `sigmask` is writable; `ext.sigmask` is a full set.
+    unsafe {
+        (*sigmask).__val = ext.sigmask;
+    }
+    0
+}
+
+/// Deprecated stack-address setter (`pthread_attr_setstackaddr`).
+///
+/// # Safety
+///
+/// `attr` must be initialised; `stackaddr` must span the current stack size.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_attr_setstackaddr(
+    attr: *mut pthread_attr_t,
+    stackaddr: *mut c_void,
+) -> c_int {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `attr` is initialised.
+    let ref_attr = unsafe { &mut *attr };
+    let mut cfg = unpack_attr(ref_attr);
+    cfg.stackaddr = stackaddr.expose_provenance();
+    pack_attr(ref_attr, cfg);
+    0
+}
+
+/// Deprecated stack-address getter (`pthread_attr_getstackaddr`).
+///
+/// # Safety
+///
+/// `attr` must be initialised; `stackaddr` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_attr_getstackaddr(
+    attr: *const pthread_attr_t,
+    stackaddr: *mut *mut c_void,
+) -> c_int {
+    if attr.is_null() || stackaddr.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: both pointers are valid.
+    let cfg = unpack_attr(unsafe { &*attr });
+    // SAFETY: `stackaddr` is writable per the caller contract.
+    unsafe { *stackaddr = core::ptr::with_exposed_provenance_mut(cfg.stackaddr) };
+    0
+}
+
+/// Sets the process-wide default attributes for `pthread_create` (`pthread_setattr_default_np`).
+///
+/// # Safety
+///
+/// `attr` must be an initialised attribute without a custom stack address.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_setattr_default_np(attr: *const pthread_attr_t) -> c_int {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `attr` is initialised.
+    let cfg = unpack_attr(unsafe { &*attr });
+    if cfg.stackaddr != 0 {
+        return EINVAL;
+    }
+    let mut stored = pthread_attr_t::default();
+    pack_attr(&mut stored, cfg);
+    // SAFETY: process-wide default slot.
+    unsafe { *default_attr_slot().as_ptr() = stored };
+    0
+}
+
+/// Reads the process-wide default attributes (`pthread_getattr_default_np`).
+///
+/// # Safety
+///
+/// `attr` must be writable for one `pthread_attr_t`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_getattr_default_np(attr: *mut pthread_attr_t) -> c_int {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: both sides are live `pthread_attr_t`s.
+    unsafe { *attr = *default_attr_slot().as_ptr() };
+    0
+}
+
+/// Fills `attr` with the attributes of the running `thread` (`pthread_getattr_np`).
+///
+/// # Safety
+///
+/// `attr` must be writable; `thread` must name a live thread.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_getattr_np(thread: pthread_t, attr: *mut pthread_attr_t) -> c_int {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    let ptr = thread as usize;
+    let reg = REGISTRY.lock();
+    let is_main = ptr == MAIN_RECORD.as_ptr() as usize;
+    if !is_main && !reg.contains_active(ptr) {
+        return ESRCH;
+    }
+    // SAFETY: `ptr` is the main record or an active thread.
+    let rec = unsafe { &*(ptr as *const ThreadRecord) };
+    let detach = match rec.join_state.load(Ordering::Acquire) {
+        DETACHED => PTHREAD_CREATE_DETACHED,
+        _ => PTHREAD_CREATE_JOINABLE,
+    };
+    let (stackaddr, stacksize) = if rec.map_base.is_null() || rec.map_size == 0 {
+        (0usize, PTHREAD_STACK_MIN)
+    } else {
+        // Stacks grow down: the top is the end of the mapping.
+        (
+            rec.map_base.expose_provenance() + rec.map_size,
+            rec.map_size,
+        )
+    };
+    drop(reg);
+    let cfg = ThreadAttr {
+        detachstate: detach,
+        stacksize,
+        guardsize: 0,
+        stackaddr,
+        ..ThreadAttr::default()
+    };
+    // SAFETY: `attr` is writable.
+    unsafe {
+        *attr = pthread_attr_t::default();
+        pack_attr(&mut *attr, cfg);
+    }
+    0
+}
+
+/// Joins `thread` without blocking (`pthread_tryjoin_np`).
+///
+/// # Safety
+///
+/// Same as [`pthread_join`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_tryjoin_np(thread: pthread_t, retval: *mut *mut c_void) -> c_int {
+    let ptr = thread as usize;
+    {
+        let reg = REGISTRY.lock();
+        if !reg.contains_active(ptr) {
+            return ESRCH;
+        }
+        // SAFETY: active record.
+        let rec = unsafe { &*(ptr as *const ThreadRecord) };
+        if !rec.has_exited.load(Ordering::Acquire) || rec.tid_futex.load(Ordering::Acquire) != 0 {
+            return EBUSY;
+        }
+    }
+    // SAFETY: the thread has exited; join reclaims it.
+    unsafe { pthread_join(thread, retval) }
+}
+
+/// Joins `thread` until `abstime` on `CLOCK_REALTIME` (`pthread_timedjoin_np`).
+///
+/// # Safety
+///
+/// Same as [`pthread_join`]; `abstime` may be null (then wait forever).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_timedjoin_np(
+    thread: pthread_t,
+    retval: *mut *mut c_void,
+    abstime: *const timespec,
+) -> c_int {
+    // SAFETY: forwarded.
+    unsafe { pthread_clockjoin_np(thread, retval, CLOCK_REALTIME, abstime) }
+}
+
+/// Joins `thread` until `abstime` on `clockid` (`pthread_clockjoin_np`).
+///
+/// # Safety
+///
+/// Same as [`pthread_join`]; `abstime` may be null.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_clockjoin_np(
+    thread: pthread_t,
+    retval: *mut *mut c_void,
+    clockid: clockid_t,
+    abstime: *const timespec,
+) -> c_int {
+    if clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC {
+        return EINVAL;
+    }
+    if abstime.is_null() {
+        // SAFETY: unbounded join.
+        return unsafe { pthread_join(thread, retval) };
+    }
+    // SAFETY: `abstime` is readable.
+    let ts = unsafe { *abstime };
+    if ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+        return EINVAL;
+    }
+    pthread_testcancel();
+    if thread == pthread_self() {
+        return EDEADLK;
+    }
+    let ptr = thread as usize;
+    {
+        let reg = REGISTRY.lock();
+        if !reg.contains_active(ptr) {
+            return ESRCH;
+        }
+        // SAFETY: active record.
+        let rec = unsafe { &*(ptr as *const ThreadRecord) };
+        loop {
+            let st = rec.join_state.load(Ordering::Acquire);
+            if st == JOINABLE || st == EXITED_JOINABLE {
+                if rec
+                    .join_state
+                    .compare_exchange(st, JOINED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+            } else {
+                return EINVAL;
+            }
+        }
+    }
+    // SAFETY: claimed for joining.
+    let rec = unsafe { &*(ptr as *const ThreadRecord) };
+    // SAFETY: returns this thread's live record.
+    let self_rec = unsafe { &*current_thread_record() };
+    loop {
+        let tid_val = rec.tid_futex.load(Ordering::Acquire);
+        if tid_val == 0 {
+            break;
+        }
+        let err = futex_wait_bitset(&rec.tid_futex, tid_val, &ts, clockid);
+        if err == -ETIMEDOUT {
+            let _reg = REGISTRY.lock();
+            let restored = if rec.has_exited.load(Ordering::Acquire) {
+                EXITED_JOINABLE
+            } else {
+                JOINABLE
+            };
+            rec.join_state.store(restored, Ordering::Release);
+            return ETIMEDOUT;
+        }
+        if err == -ECANCELED && self_rec.is_cancel_enabled() {
+            let _reg = REGISTRY.lock();
+            let restored = if rec.has_exited.load(Ordering::Acquire) {
+                EXITED_JOINABLE
+            } else {
+                JOINABLE
+            };
+            rec.join_state.store(restored, Ordering::Release);
+            drop(_reg);
+            pthread_exit(core::ptr::without_provenance_mut(PTHREAD_CANCELED));
+        }
+    }
+    // SAFETY: exited; finish like `pthread_join`.
+    unsafe { finish_join(ptr, rec, retval) }
+}
+
+/// Completes a join after `tid_futex` has cleared.
+///
+/// # Safety
+///
+/// `rec` must be the record at `ptr`, already claimed with `JOINED`.
+unsafe fn finish_join(ptr: usize, rec: &ThreadRecord, retval: *mut *mut c_void) -> c_int {
+    if !retval.is_null() {
+        // SAFETY: writable per caller.
+        unsafe { *retval = rec.retval.load(Ordering::Acquire) as *mut c_void };
+    }
+    let map_base = rec.map_base;
+    let map_size = rec.map_size;
+    let tls_base = rec.tls_base;
+    let tls_len = rec.tls_len;
+    {
+        let mut reg = REGISTRY.lock();
+        reg.remove_active(ptr);
+    }
+    drain_and_reclaim_retired();
+    if !map_base.is_null() && map_size > 0 {
+        // SAFETY: target has exited.
+        let _ = unsafe { crate::sys::mman::munmap(map_base, map_size) };
+    }
+    // SAFETY: target has exited.
+    unsafe { purelibc_arch::tls::free_thread_tls(tls_base, tls_len) };
+    // SAFETY: `ptr` was allocated with `malloc`.
+    unsafe { free(ptr as *mut c_void) };
+    0
+}
+
+/// Yields the processor (`pthread_yield`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn pthread_yield() -> c_int {
+    crate::sched::sched_yield()
+}
+
+/// Returns the concurrency hint (`pthread_getconcurrency`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn pthread_getconcurrency() -> c_int {
+    CONCURRENCY_LEVEL.load(Ordering::Relaxed)
+}
+
+/// Sets the concurrency hint (`pthread_setconcurrency`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn pthread_setconcurrency(level: c_int) -> c_int {
+    if level < 0 {
+        return EINVAL;
+    }
+    CONCURRENCY_LEVEL.store(level, Ordering::Relaxed);
+    0
+}
+
+/// Returns the kernel TID of `thread` (`pthread_gettid_np`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn pthread_gettid_np(thread: pthread_t) -> pid_t {
+    if thread == 0 || thread == pthread_self() {
+        return crate::unistd::gettid();
+    }
+    thread_tid_of(thread).unwrap_or(-1)
+}
+
+/// Reads the thread name of `thread` (`pthread_getname_np`).
+///
+/// # Safety
+///
+/// `buf` must be writable for `len` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_getname_np(
+    thread: pthread_t,
+    buf: *mut c_char,
+    len: size_t,
+) -> c_int {
+    if buf.is_null() || len < 16 {
+        return ERANGE;
+    }
+    if thread == pthread_self() {
+        // SAFETY: `buf` is writable for at least 16 bytes (`PR_GET_NAME`).
+        let raw = unsafe { syscall2(nr::PRCTL, 16, buf as usize) };
+        return match decode(raw) {
+            Ok(_) => 0,
+            Err(e) => e.0,
+        };
+    }
+    let tid = match thread_tid_of(thread) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let mut path = [0u8; 64];
+    let prefix = b"/proc/self/task/";
+    path[..prefix.len()].copy_from_slice(prefix);
+    let mut n = tid as u32;
+    let mut tmp = [0u8; 10];
+    let mut i = 0;
+    loop {
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        i += 1;
+        if n == 0 {
+            break;
+        }
+    }
+    let mut p = prefix.len();
+    while i > 0 {
+        i -= 1;
+        path[p] = tmp[i];
+        p += 1;
+    }
+    path[p] = b'/';
+    path[p + 1] = b'c';
+    path[p + 2] = b'o';
+    path[p + 3] = b'm';
+    path[p + 4] = b'm';
+    path[p + 5] = 0;
+    // SAFETY: path is a NUL-terminated stack buffer.
+    let fd = unsafe {
+        syscall3(
+            nr::OPENAT,
+            crate::fcntl::AT_FDCWD as usize,
+            path.as_ptr() as usize,
+            crate::fcntl::O_RDONLY as usize | crate::fcntl::O_CLOEXEC as usize,
+        )
+    };
+    let fd = match decode(fd) {
+        Ok(f) => f as c_int,
+        Err(e) => return e.0,
+    };
+    // SAFETY: `buf` is writable for `len` bytes.
+    let nread = unsafe { syscall3(nr::READ, fd as usize, buf as usize, len) };
+    // SAFETY: `close` takes no pointer arguments.
+    let _ = unsafe { syscall1(nr::CLOSE, fd as usize) };
+    match decode(nread) {
+        Ok(0) => EINVAL,
+        Ok(n) => {
+            // SAFETY: kernel wrote `n` bytes into `buf`.
+            unsafe {
+                if n > 0 && *buf.add(n - 1) == b'\n' as c_char {
+                    *buf.add(n - 1) = 0;
+                } else if n < len {
+                    *buf.add(n) = 0;
+                } else {
+                    return ERANGE;
+                }
+            }
+            0
+        }
+        Err(e) => e.0,
+    }
+}
+
+/// Sets the CPU affinity of `thread` (`pthread_setaffinity_np`).
+///
+/// # Safety
+///
+/// `cpuset` must be readable for `cpusetsize` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_setaffinity_np(
+    thread: pthread_t,
+    cpusetsize: size_t,
+    cpuset: *const c_void,
+) -> c_int {
+    if cpuset.is_null() || cpusetsize == 0 {
+        return EINVAL;
+    }
+    let tid = match thread_tid_of(thread) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    // SAFETY: `cpuset` is readable for `cpusetsize` bytes.
+    let raw = unsafe {
+        syscall3(
+            nr::SCHED_SETAFFINITY,
+            tid as usize,
+            cpusetsize,
+            cpuset as usize,
+        )
+    };
+    match decode(raw) {
+        Ok(_) => 0,
+        Err(e) => e.0,
+    }
+}
+
+/// Reads the CPU affinity of `thread` (`pthread_getaffinity_np`).
+///
+/// # Safety
+///
+/// `cpuset` must be writable for `cpusetsize` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_getaffinity_np(
+    thread: pthread_t,
+    cpusetsize: size_t,
+    cpuset: *mut c_void,
+) -> c_int {
+    if cpuset.is_null() || cpusetsize == 0 {
+        return EINVAL;
+    }
+    let tid = match thread_tid_of(thread) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    // SAFETY: `cpuset` is writable for `cpusetsize` bytes.
+    let raw = unsafe {
+        syscall3(
+            nr::SCHED_GETAFFINITY,
+            tid as usize,
+            cpusetsize,
+            cpuset as usize,
+        )
+    };
+    match decode(raw) {
+        Ok(_) => 0,
+        Err(e) => e.0,
+    }
+}
+
+/// Queues a real-time signal with value to `thread` (`pthread_sigqueue`).
+///
+/// # Safety
+///
+/// `value` is passed through to the kernel as a `sigval`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_sigqueue(
+    thread: pthread_t,
+    sig: c_int,
+    value: crate::types::sigval,
+) -> c_int {
+    let tid = match thread_tid_of(thread) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let pid = crate::unistd::getpid();
+    let mut info = siginfo_t::default();
+    info.si_signo = sig;
+    info.si_code = crate::signal::SI_QUEUE;
+    let sender_pid = pid as u32 as u64;
+    let sender_uid = crate::unistd::getuid() as u32 as u64;
+    info._fields[0] = sender_pid | (sender_uid << 32);
+    // SAFETY: reading `sival_ptr` reads the full 8-byte union on 64-bit Linux.
+    info._fields[1] = unsafe { value.sival_ptr as usize as u64 };
+    // SAFETY: `info` is a live 128-byte `siginfo_t`.
+    let raw = unsafe {
+        syscall4(
+            nr::RT_TGSIGQUEUEINFO,
+            pid as usize,
+            tid as usize,
+            sig as usize,
+            (&raw const info) as usize,
+        )
+    };
+    match decode(raw) {
+        Ok(_) => 0,
+        Err(e) => {
+            crate::errno::set_errno(e.0);
+            -1
+        }
+    }
+}
+
+/// No-op (`pthread_kill_other_threads_np`); the kernel reaps threads.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn pthread_kill_other_threads_np() {}
+
+/// Alias of [`pthread_mutexattr_settype`] (`pthread_mutexattr_setkind_np`).
+///
+/// # Safety
+///
+/// See [`pthread_mutexattr_settype`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_mutexattr_setkind_np(
+    attr: *mut pthread_mutexattr_t,
+    kind: c_int,
+) -> c_int {
+    // SAFETY: forwarded.
+    unsafe { pthread_mutexattr_settype(attr, kind) }
+}
+
+/// Alias of [`pthread_mutexattr_gettype`] (`pthread_mutexattr_getkind_np`).
+///
+/// # Safety
+///
+/// See [`pthread_mutexattr_gettype`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_mutexattr_getkind_np(
+    attr: *const pthread_mutexattr_t,
+    kind: *mut c_int,
+) -> c_int {
+    // SAFETY: forwarded.
+    unsafe { pthread_mutexattr_gettype(attr, kind) }
+}
+
+/// Sets the priority ceiling on `attr` (`pthread_mutexattr_setprioceiling`).
+///
+/// # Safety
+///
+/// `attr` must be initialised.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_mutexattr_setprioceiling(
+    attr: *mut pthread_mutexattr_t,
+    prioceiling: c_int,
+) -> c_int {
+    if attr.is_null() || !(0..=99).contains(&prioceiling) {
+        return EINVAL;
+    }
+    // SAFETY: `attr` is valid.
+    let raw = unsafe { &mut *attr.cast::<u32>() };
+    let mut cfg = unpack_mutex_attr(*raw);
+    cfg.prioceiling = prioceiling;
+    *raw = pack_mutex_attr(cfg);
+    0
+}
+
+/// Reads the priority ceiling from `attr` (`pthread_mutexattr_getprioceiling`).
+///
+/// # Safety
+///
+/// `attr` and `prioceiling` must be valid.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_mutexattr_getprioceiling(
+    attr: *const pthread_mutexattr_t,
+    prioceiling: *mut c_int,
+) -> c_int {
+    if attr.is_null() || prioceiling.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: both pointers are valid.
+    let cfg = unpack_mutex_attr(unsafe { *attr.cast::<u32>() });
+    // SAFETY: `prioceiling` is writable.
+    unsafe { *prioceiling = cfg.prioceiling };
+    0
+}
+
+/// Reads the priority ceiling of `mutex` (`pthread_mutex_getprioceiling`).
+///
+/// # Safety
+///
+/// `mutex` and `prioceiling` must be valid.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_mutex_getprioceiling(
+    mutex: *const pthread_mutex_t,
+    prioceiling: *mut c_int,
+) -> c_int {
+    if mutex.is_null() || prioceiling.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `mutex` is an initialised mutex.
+    let m = unsafe { &*mutex.cast::<MutexRepr>() };
+    if (m.flags.load(Ordering::Acquire) & MF_PP) == 0 {
+        return EINVAL;
+    }
+    // SAFETY: `prioceiling` is writable.
+    unsafe { *prioceiling = m.prioceiling.load(Ordering::Acquire) };
+    0
+}
+
+/// Sets the priority ceiling of `mutex` (`pthread_mutex_setprioceiling`).
+///
+/// # Safety
+///
+/// `mutex` must be valid; `old_ceiling` may be null or writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_mutex_setprioceiling(
+    mutex: *mut pthread_mutex_t,
+    prioceiling: c_int,
+    old_ceiling: *mut c_int,
+) -> c_int {
+    if mutex.is_null() || !(0..=99).contains(&prioceiling) {
+        return EINVAL;
+    }
+    // SAFETY: `mutex` is an initialised mutex.
+    let m = unsafe { &*mutex.cast::<MutexRepr>() };
+    if (m.flags.load(Ordering::Acquire) & MF_PP) == 0 {
+        return EINVAL;
+    }
+    let prev = m.prioceiling.swap(prioceiling, Ordering::AcqRel);
+    if !old_ceiling.is_null() {
+        // SAFETY: writable.
+        unsafe { *old_ceiling = prev };
+    }
+    0
+}
+
+/// Timed lock on `clockid` (`pthread_mutex_clocklock`).
+///
+/// # Safety
+///
+/// See [`pthread_mutex_timedlock`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_mutex_clocklock(
+    mutex: *mut pthread_mutex_t,
+    clockid: clockid_t,
+    abstime: *const timespec,
+) -> c_int {
+    if clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC {
+        return EINVAL;
+    }
+    if mutex.is_null() || abstime.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `abstime` is readable.
+    let ts = unsafe { *abstime };
+    if ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+        return EINVAL;
+    }
+    // SAFETY: `mutex` is non-null and aligned.
+    let m = unsafe { &*mutex.cast::<MutexRepr>() };
+    let flags = m.flags.load(Ordering::Acquire);
+    let kind = m.kind.load(Ordering::Relaxed);
+    let tid = crate::unistd::gettid();
+    if (flags & (MF_ROBUST | MF_PI)) != 0 {
+        // SAFETY: robust/PI path with the requested clock.
+        return unsafe { robust_or_pi_lock(m, kind, tid, flags, Some(&ts), false) };
+    }
+    // SAFETY: `mutex` is a live initialised mutex.
+    if unsafe { pthread_mutex_trylock(mutex) } == 0 {
+        return 0;
+    }
+    if kind == PTHREAD_MUTEX_ERRORCHECK && m.owner.load(Ordering::Acquire) == tid {
+        return EDEADLK;
+    }
+    let shared = (flags & MF_PSHARED) != 0;
+    loop {
+        let st = m.state.load(Ordering::Relaxed);
+        if st == 2
+            || (st == 1
+                && m.state
+                    .compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok())
+        {
+            let err = if shared {
+                futex_wait_bitset_shared(&m.state, 2, &ts, clockid)
+            } else {
+                futex_wait_bitset(&m.state, 2, &ts, clockid)
+            };
+            if err == -ETIMEDOUT {
+                return ETIMEDOUT;
+            }
+        }
+        if m.state
+            .compare_exchange(0, 2, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            m.owner.store(tid, Ordering::Release);
+            m.count.store(1, Ordering::Relaxed);
+            return 0;
+        }
+    }
+}
+
+/// Condition wait on an explicit clock (`pthread_cond_clockwait`).
+///
+/// # Safety
+///
+/// See [`pthread_cond_timedwait`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_cond_clockwait(
+    cond: *mut pthread_cond_t,
+    mutex: *mut pthread_mutex_t,
+    clockid: clockid_t,
+    abstime: *const timespec,
+) -> c_int {
+    if clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC {
+        return EINVAL;
+    }
+    if cond.is_null() || mutex.is_null() || abstime.is_null() {
+        return EINVAL;
+    }
+    // Temporarily override the cond's clock for this wait.
+    // SAFETY: `cond` is initialised.
+    let c = unsafe { &*cond.cast::<CondRepr>() };
+    let prev = c.clock_id.swap(clockid, Ordering::AcqRel);
+    // SAFETY: forwarded to the timed wait.
+    let rc = unsafe { pthread_cond_timedwait(cond, mutex, abstime) };
+    c.clock_id.store(prev, Ordering::Release);
+    rc
+}
+
+/// Read-lock with an explicit clock (`pthread_rwlock_clockrdlock`).
+///
+/// # Safety
+///
+/// See [`pthread_rwlock_timedrdlock`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_rwlock_clockrdlock(
+    rwlock: *mut pthread_rwlock_t,
+    clockid: clockid_t,
+    abstime: *const timespec,
+) -> c_int {
+    if clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC {
+        return EINVAL;
+    }
+    if rwlock.is_null() || abstime.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `abstime` is readable.
+    let ts = unsafe { *abstime };
+    if ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+        return EINVAL;
+    }
+    // SAFETY: `rwlock` is initialised.
+    let rw = unsafe { &*rwlock.cast::<RwlockRepr>() };
+    let shared = rw.pshared.load(Ordering::Acquire) == PTHREAD_PROCESS_SHARED;
+    loop {
+        let st = rw.state.load(Ordering::Acquire);
+        if st >= 0 && !reader_held_back(rw) {
+            let Some(next) = st.checked_add(1) else {
+                return EAGAIN;
+            };
+            if rw
+                .state
+                .compare_exchange(st, next, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return 0;
+            }
+        } else {
+            rw.waiters.fetch_add(1, Ordering::SeqCst);
+            let mut timed_out = false;
+            if rw.state.load(Ordering::SeqCst) == st && (st < 0 || reader_held_back(rw)) {
+                let err = if shared {
+                    futex_wait_bitset_shared(&rw.state, st, &ts, clockid)
+                } else {
+                    futex_wait_bitset(&rw.state, st, &ts, clockid)
+                };
+                timed_out = err == -ETIMEDOUT;
+            }
+            rw.waiters.fetch_sub(1, Ordering::Relaxed);
+            if timed_out {
+                return ETIMEDOUT;
+            }
+        }
+    }
+}
+
+/// Write-lock with an explicit clock (`pthread_rwlock_clockwrlock`).
+///
+/// # Safety
+///
+/// See [`pthread_rwlock_timedwrlock`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pthread_rwlock_clockwrlock(
+    rwlock: *mut pthread_rwlock_t,
+    clockid: clockid_t,
+    abstime: *const timespec,
+) -> c_int {
+    if clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC {
+        return EINVAL;
+    }
+    if rwlock.is_null() || abstime.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `abstime` is readable.
+    let ts = unsafe { *abstime };
+    if ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+        return EINVAL;
+    }
+    // SAFETY: `rwlock` is initialised.
+    let rw = unsafe { &*rwlock.cast::<RwlockRepr>() };
+    let shared = rw.pshared.load(Ordering::Acquire) == PTHREAD_PROCESS_SHARED;
+    let tid = crate::unistd::gettid();
+    if rw.state.load(Ordering::Acquire) == -1 && rw.writer.load(Ordering::Acquire) == tid {
+        return EDEADLK;
+    }
+    let registered = writer_wait_begin(rw);
+    loop {
+        let st = rw.state.load(Ordering::Acquire);
+        if st == 0 {
+            if rw
+                .state
+                .compare_exchange(0, -1, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                rw.writer.store(tid, Ordering::Release);
+                writer_wait_end(rw, registered, shared);
+                return 0;
+            }
+        } else {
+            rw.waiters.fetch_add(1, Ordering::SeqCst);
+            let mut timed_out = false;
+            if rw.state.load(Ordering::SeqCst) == st && st != 0 {
+                let err = if shared {
+                    futex_wait_bitset_shared(&rw.state, st, &ts, clockid)
+                } else {
+                    futex_wait_bitset(&rw.state, st, &ts, clockid)
+                };
+                timed_out = err == -ETIMEDOUT;
+            }
+            rw.waiters.fetch_sub(1, Ordering::Relaxed);
+            if timed_out {
+                writer_wait_end(rw, registered, shared);
+                return ETIMEDOUT;
+            }
+        }
+    }
+}
+
+c_function_alias! {
+    "__pthread_mutexattr_destroy" => pthread_mutexattr_destroy,
+    "__pthread_mutexattr_init" => pthread_mutexattr_init,
+    "__pthread_mutexattr_settype" => pthread_mutexattr_settype,
+    "__pthread_mutex_destroy" => pthread_mutex_destroy,
+    "__pthread_mutex_init" => pthread_mutex_init,
+    "__pthread_mutex_lock" => pthread_mutex_lock,
+    "__pthread_mutex_trylock" => pthread_mutex_trylock,
+    "__pthread_mutex_unlock" => pthread_mutex_unlock,
+    "__pthread_rwlock_destroy" => pthread_rwlock_destroy,
+    "__pthread_rwlock_init" => pthread_rwlock_init,
+    "__pthread_rwlock_rdlock" => pthread_rwlock_rdlock,
+    "__pthread_rwlock_tryrdlock" => pthread_rwlock_tryrdlock,
+    "__pthread_rwlock_trywrlock" => pthread_rwlock_trywrlock,
+    "__pthread_rwlock_unlock" => pthread_rwlock_unlock,
+    "__pthread_rwlock_wrlock" => pthread_rwlock_wrlock,
+    "__pthread_getspecific" => pthread_getspecific,
+    "__pthread_setspecific" => pthread_setspecific,
+    "__pthread_key_create" => pthread_key_create,
+    "__pthread_once" => pthread_once,
+    "pthread_mutexattr_setrobust_np" => pthread_mutexattr_setrobust,
+    "pthread_mutexattr_getrobust_np" => pthread_mutexattr_getrobust,
+    "pthread_mutex_consistent_np" => pthread_mutex_consistent,
 }
 
 #[cfg(test)]

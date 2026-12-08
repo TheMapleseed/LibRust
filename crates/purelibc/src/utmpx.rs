@@ -1,5 +1,7 @@
 //! User accounting database (`<utmpx.h>`).
 
+#[cfg(not(target_arch = "x86_64"))]
+use core::ffi::c_long;
 use core::ffi::{CStr, c_char, c_int, c_short, c_uint};
 use core::ptr::null_mut;
 
@@ -39,6 +41,51 @@ pub struct __exit_status {
     pub __e_exit: c_short,
 }
 
+/// Record timestamp (`ut_tv`). x86_64 sets `__WORDSIZE_TIME64_COMPAT32`, so glibc
+/// keeps it two 32-bit words there, letting 32- and 64-bit programs share one
+/// record format.
+#[cfg(target_arch = "x86_64")]
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ut_timeval {
+    /// Seconds since the epoch.
+    pub tv_sec: u32,
+    /// Microseconds.
+    pub tv_usec: i32,
+}
+
+/// Record timestamp (`ut_tv`): a `struct timeval`.
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(non_camel_case_types)]
+pub type ut_timeval = timeval;
+
+/// Session ID type (`ut_session`): `int32_t` with `__WORDSIZE_TIME64_COMPAT32`.
+#[cfg(target_arch = "x86_64")]
+#[allow(non_camel_case_types)]
+pub type ut_session_t = i32;
+
+/// Session ID type (`ut_session`): `long int`.
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(non_camel_case_types)]
+pub type ut_session_t = c_long;
+
+/// Converts a `struct timeval` to the record's 32-bit `ut_tv`, truncating as
+/// glibc's assignment does.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const fn ut_timeval_from(tv: timeval) -> ut_timeval {
+    ut_timeval {
+        tv_sec: tv.tv_sec as u32,
+        tv_usec: tv.tv_usec as i32,
+    }
+}
+
+/// Converts a `struct timeval` to the record's `ut_tv`.
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) const fn ut_timeval_from(tv: timeval) -> ut_timeval {
+    tv
+}
+
 /// User accounting record (`struct utmpx`).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -59,23 +106,13 @@ pub struct utmpx {
     pub ut_host: [c_char; 256],
     /// Exit status.
     pub ut_exit: __exit_status,
-    /// Session ID (`int` + pad so `ut_tv` is 8-byte aligned on Linux).
-    #[cfg(target_endian = "little")]
-    pub ut_session: c_int,
-    /// Explicit pad for little-endian Linux `utmpx` layout.
-    #[cfg(target_endian = "little")]
-    pub __ut_pad2: c_int,
-    /// Explicit pad for big-endian Linux `utmpx` layout.
-    #[cfg(target_endian = "big")]
-    pub __ut_pad2: c_int,
-    /// Session ID (big-endian layout).
-    #[cfg(target_endian = "big")]
-    pub ut_session: c_int,
-    /// Timestamp (`struct timeval`).
-    pub ut_tv: timeval,
+    /// Session ID.
+    pub ut_session: ut_session_t,
+    /// Time the entry was made.
+    pub ut_tv: ut_timeval,
     /// IPv6 address words.
     pub ut_addr_v6: [c_uint; 4],
-    /// Reserved.
+    /// Reserved (`__glibc_reserved`).
     pub __unused: [c_char; 20],
 }
 
@@ -93,18 +130,11 @@ impl utmpx {
                 __e_termination: 0,
                 __e_exit: 0,
             },
-            #[cfg(target_endian = "little")]
             ut_session: 0,
-            #[cfg(target_endian = "little")]
-            __ut_pad2: 0,
-            #[cfg(target_endian = "big")]
-            __ut_pad2: 0,
-            #[cfg(target_endian = "big")]
-            ut_session: 0,
-            ut_tv: timeval {
+            ut_tv: ut_timeval_from(timeval {
                 tv_sec: 0,
                 tv_usec: 0,
-            },
+            }),
             ut_addr_v6: [0; 4],
             __unused: [0; 20],
         }
@@ -113,11 +143,21 @@ impl utmpx {
 
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
-    // Trailing alignment to 8 makes the on-disk Linux record 400 bytes.
-    assert!(size_of::<utmpx>() == 400);
-    assert!(align_of::<utmpx>() >= 8);
-    assert!(offset_of!(utmpx, ut_tv) % 8 == 0);
     assert!(offset_of!(utmpx, ut_session) == 336);
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(size_of::<utmpx>() == 384);
+        assert!(align_of::<utmpx>() == 4);
+        assert!(offset_of!(utmpx, ut_tv) == 340);
+        assert!(offset_of!(utmpx, ut_addr_v6) == 348);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        assert!(size_of::<utmpx>() == 400);
+        assert!(align_of::<utmpx>() == 8);
+        assert!(offset_of!(utmpx, ut_tv) == 344);
+        assert!(offset_of!(utmpx, ut_addr_v6) == 360);
+    }
 };
 
 struct UtmpxState {
@@ -332,6 +372,38 @@ pub unsafe extern "C" fn pututxline(utmpx_ptr: *const utmpx) -> *mut utmpx {
         STATIC_UTMPX = entry;
         core::ptr::addr_of_mut!(STATIC_UTMPX)
     }
+}
+
+/// Appends `ut` to the wtmpx database (`updwtmpx(3)`).
+///
+/// # Safety
+///
+/// `wtmpx_file` must be null or a NUL-terminated path; `ut` must be readable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn updwtmpx(wtmpx_file: *const c_char, ut: *const utmpx) {
+    if ut.is_null() {
+        return;
+    }
+    let path = if wtmpx_file.is_null() {
+        c"/var/log/wtmp".as_ptr()
+    } else {
+        wtmpx_file
+    };
+    // SAFETY: path is NUL-terminated; open for append.
+    let fd = unsafe {
+        crate::fcntl::open(
+            path,
+            crate::fcntl::O_WRONLY | crate::fcntl::O_APPEND | crate::fcntl::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return;
+    }
+    let rec_sz = core::mem::size_of::<utmpx>();
+    // SAFETY: write one `utmpx` record from `ut`.
+    let _ = unsafe { write(fd, ut.cast(), rec_sz) };
+    // SAFETY: `fd` opened above.
+    let _ = unsafe { close(fd) };
 }
 
 /// Changes the database filename used by `utmpx` routines (`utmpxname(3)`).

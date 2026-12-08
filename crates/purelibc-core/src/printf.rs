@@ -91,6 +91,10 @@ pub trait PrintArgs {
     fn select_arg(&mut self, _index: usize, _kinds: &[ArgKind]) -> bool {
         true
     }
+    /// Receives, once per positional (`N$`) format and before any argument is
+    /// read, the kind of every argument up to the highest index referenced;
+    /// [`ArgKind::None`] marks an index no conversion uses.
+    fn positional_kinds(&mut self, _kinds: &[ArgKind]) {}
 }
 
 fn emit_pad(sink: &mut dyn PrintSink, ch: u8, count: usize) {
@@ -1150,6 +1154,12 @@ pub fn printf_core(
         &mut nop_errmsg,
         Some(empty),
     )?;
+    let used = recorder
+        .kinds
+        .iter()
+        .rposition(|k| *k != ArgKind::None)
+        .map_or(0, |i| i + 1);
+    args.positional_kinds(&recorder.kinds[..used]);
     // Pass 2: format for real, selecting each argument by its index.
     printf_run(sink, fmt, args, with_errno_msg, Some(&recorder.kinds))
 }

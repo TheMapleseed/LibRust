@@ -12,7 +12,10 @@
 //!       REG_R8=0 R9=1 R10=2 R11=3 R12=4 R13=5 R14=6 R15=7
 //!       REG_RDI=8 RSI=9 RBP=10 RBX=11 RDX=12 RAX=13 RCX=14
 //!       REG_RSP=15 RIP=16 EFL=17 CSGSFS=18
+//! 224:  uc_mcontext.fpregs (8)
 //! 296:  uc_sigmask (128)
+//! 424:  __fpregs_mem (512; `fnstenv` image at +0, mxcsr at +24 = 448)
+//! 936:  __ssp (32)
 //! ```
 //!
 //! **aarch64 `ucontext_t`**
@@ -26,6 +29,10 @@
 //!       regs[n] at +8 + n*8  (n=0..30)
 //!       sp at +256
 //!       pc at +264
+//! 464:  uc_mcontext.__reserved: fpsimd_context
+//!       magic 0x46508001 at +0, size 528 at +4, fpsr at +8, fpcr at +12,
+//!       vregs[n] at +16 + n*16 (q8..q15 at 608..736)
+//! 992:  terminating null context header
 //! ```
 //!
 //! `makecontext` lives in `purelibc/src/ucontext.rs` (needs VaList).
@@ -178,6 +185,13 @@ global_asm!(
     // EFLAGS.
     "pushfq",
     "pop  qword ptr [rdi+40+17*8]",
+    // Floating-point environment into __fpregs_mem, as glibc does. `fnstenv`
+    // masks all x87 exceptions, so `fldenv` puts the live environment back.
+    "lea  rcx, [rdi+424]",
+    "mov  [rdi+224], rcx",
+    "fnstenv [rcx]",
+    "fldenv  [rcx]",
+    "stmxcsr [rdi+448]",
     // Save signal mask (clobbers rdi: preserve it in rbx).
     "push rbx",
     "mov  rbx, rdi",
@@ -197,6 +211,13 @@ global_asm!(
     "call {restore_mask}",
     "mov  rdi, rbx",
     "pop  rbx",
+    // Floating-point environment; a context without `fpregs` keeps the live one.
+    "mov  rcx, [rdi+224]",
+    "test rcx, rcx",
+    "jz   2f",
+    "fldenv  [rcx]",
+    "ldmxcsr [rdi+448]",
+    "2:",
     // Restore registers.
     "mov  r8,  [rdi+40+0*8]",
     "mov  r9,  [rdi+40+1*8]",
@@ -252,6 +273,11 @@ global_asm!(
     "mov  [rdi+40+16*8], rax",
     "pushfq",
     "pop  qword ptr [rdi+40+17*8]",
+    "lea  rcx, [rdi+424]",
+    "mov  [rdi+224], rcx",
+    "fnstenv [rcx]",
+    "fldenv  [rcx]",
+    "stmxcsr [rdi+448]",
     // Save signal mask for oucp.
     "push r12",
     "push r13",
@@ -265,6 +291,12 @@ global_asm!(
     "mov  rdi, r13",   // rdi = ucp for restore
     "pop  r13",
     "pop  r12",
+    "mov  rcx, [rdi+224]",
+    "test rcx, rcx",
+    "jz   3f",
+    "fldenv  [rcx]",
+    "ldmxcsr [rdi+448]",
+    "3:",
     // Restore registers from ucp (now in rdi).
     "mov  r8,  [rdi+40+0*8]",
     "mov  r9,  [rdi+40+1*8]",
@@ -327,6 +359,22 @@ global_asm!(
     "str x1, [x0, #432]",   // uc_mcontext.sp
     // PC = LR (what will be executed after getcontext returns).
     "str x30, [x0, #440]",  // uc_mcontext.pc
+    // FP/SIMD state as glibc's fpsimd_context: the callee-saved q8..q15, fpsr
+    // and fpcr, followed by a terminating null context header.
+    "movz w2, #0x8001",
+    "movk w2, #0x4650, lsl #16",
+    "str  w2, [x0, #464]",
+    "mov  w2, #528",
+    "str  w2, [x0, #468]",
+    "stp  q8,  q9,  [x0, #608]",
+    "stp  q10, q11, [x0, #640]",
+    "stp  q12, q13, [x0, #672]",
+    "stp  q14, q15, [x0, #704]",
+    "mrs  x2, fpsr",
+    "str  w2, [x0, #472]",
+    "mrs  x2, fpcr",
+    "str  w2, [x0, #476]",
+    "str  xzr, [x0, #992]",
     // Save signal mask: preserve ucontext pointer in x19 (callee-saved) across the call.
     // regs[18] and regs[19] were already stored by the stp above at [x0, #328]/[x0, #336].
     // The `bl` below overwrites LR (x30), so the caller's return address must be
@@ -350,6 +398,21 @@ global_asm!(
     "mov x19, x0",
     "bl  {restore_mask}",
     "mov x0, x19",
+    // FP/SIMD state, when the first extension record is getcontext's fpsimd_context.
+    "ldr  w2, [x0, #464]",
+    "movz w3, #0x8001",
+    "movk w3, #0x4650, lsl #16",
+    "cmp  w2, w3",
+    "b.ne 2f",
+    "ldp  q8,  q9,  [x0, #608]",
+    "ldp  q10, q11, [x0, #640]",
+    "ldp  q12, q13, [x0, #672]",
+    "ldp  q14, q15, [x0, #704]",
+    "ldr  w2, [x0, #472]",
+    "msr  fpsr, x2",
+    "ldr  w2, [x0, #476]",
+    "msr  fpcr, x2",
+    "2:",
     // Restore registers.
     "ldp x2,  x3,  [x0, #200]",
     "ldp x4,  x5,  [x0, #216]",
@@ -370,14 +433,14 @@ global_asm!(
     // Restore sp.
     "ldr x1, [x0, #432]",
     "mov sp, x1",
-    // Load pc into a scratch register (x9 is caller-saved, already restored above).
-    // We deliberately avoid overwriting x30 (LR) with the PC so that the new
-    // context's LR is correctly set to regs[30] (e.g. __purelibc_makecontext_ret).
-    "ldr x9, [x0, #440]",
+    // Load pc into the intra-procedure-call scratch register x16, as glibc does:
+    // `br x16` is accepted by a `bti c` landing pad, and x30 (LR) keeps regs[30]
+    // (e.g. __purelibc_makecontext_ret).
+    "ldr x16, [x0, #440]",
     // Restore x0, x1 last (x0 was the ucontext_t pointer — keep it valid above).
     "ldp x0, x1, [x0, #184]",
     // Branch to the saved PC; x30 retains the saved LR (trampoline or return addr).
-    "br  x9",
+    "br  x16",
 
     // ── swapcontext ─────────────────────────────────────────────────────────
     ".globl swapcontext",
@@ -404,6 +467,20 @@ global_asm!(
     "mov x2, sp",
     "str x2, [x0, #432]",
     "str x30, [x0, #440]",
+    "movz w2, #0x8001",
+    "movk w2, #0x4650, lsl #16",
+    "str  w2, [x0, #464]",
+    "mov  w2, #528",
+    "str  w2, [x0, #468]",
+    "stp  q8,  q9,  [x0, #608]",
+    "stp  q10, q11, [x0, #640]",
+    "stp  q12, q13, [x0, #672]",
+    "stp  q14, q15, [x0, #704]",
+    "mrs  x2, fpsr",
+    "str  w2, [x0, #472]",
+    "mrs  x2, fpcr",
+    "str  w2, [x0, #476]",
+    "str  xzr, [x0, #992]",
     // Preserve oucp(x0) and ucp(x1) in callee-saved regs.
     "mov x19, x0",
     "mov x20, x1",
@@ -413,6 +490,20 @@ global_asm!(
     "mov x0, x20",
     "bl  {restore_mask}",
     "mov x0, x20",
+    "ldr  w2, [x0, #464]",
+    "movz w3, #0x8001",
+    "movk w3, #0x4650, lsl #16",
+    "cmp  w2, w3",
+    "b.ne 3f",
+    "ldp  q8,  q9,  [x0, #608]",
+    "ldp  q10, q11, [x0, #640]",
+    "ldp  q12, q13, [x0, #672]",
+    "ldp  q14, q15, [x0, #704]",
+    "ldr  w2, [x0, #472]",
+    "msr  fpsr, x2",
+    "ldr  w2, [x0, #476]",
+    "msr  fpcr, x2",
+    "3:",
     // Restore registers from ucp.
     "ldp x2,  x3,  [x0, #200]",
     "ldp x4,  x5,  [x0, #216]",
@@ -432,10 +523,10 @@ global_asm!(
     "ldr x30, [x0, #424]",
     "ldr x1, [x0, #432]",
     "mov sp, x1",
-    // Load pc into scratch register to avoid overwriting the restored LR.
-    "ldr x9, [x0, #440]",
+    // Load pc into x16 to keep the restored LR and satisfy `bti c` landing pads.
+    "ldr x16, [x0, #440]",
     "ldp x0, x1, [x0, #184]",
-    "br  x9",
+    "br  x16",
 
     save_mask    = sym purelibc_getcontext_save_mask,
     restore_mask = sym purelibc_setcontext_restore_mask,

@@ -91,6 +91,65 @@ pub const AT_REMOVEDIR: c_int = 0x200;
 pub const AT_SYMLINK_FOLLOW: c_int = 0x400;
 /// Test access using effective UID/GID (`faccessat`).
 pub const AT_EACCESS: c_int = 0x200;
+/// Do not trigger automounts while resolving the path.
+pub const AT_NO_AUTOMOUNT: c_int = 0x800;
+/// Operate on `dirfd` itself when the path is empty.
+pub const AT_EMPTY_PATH: c_int = 0x1000;
+/// Apply the operation to the whole subtree.
+pub const AT_RECURSIVE: c_int = 0x8000;
+
+/// The `/proc/self/fd/<fd>` (or `/proc/self/fdinfo/<fd>`) name of an open
+/// descriptor, NUL-terminated (glibc `fd_to_filename`). It reaches the open file even through an
+/// `O_PATH` descriptor, without resolving the original pathname again.
+#[derive(Clone, Copy)]
+pub struct FdFilename {
+    buf: [u8; FdFilename::CAPACITY],
+}
+
+impl FdFilename {
+    const PREFIX: &'static [u8] = b"/proc/self/fd/";
+    const INFO_PREFIX: &'static [u8] = b"/proc/self/fdinfo/";
+    /// The longer prefix, the ten decimal digits of the largest `u32`, and the NUL.
+    const CAPACITY: usize = Self::INFO_PREFIX.len() + 10 + 1;
+
+    /// Builds the name for descriptor `fd`.
+    pub fn new(fd: u32) -> Self {
+        Self::with_prefix(Self::PREFIX, fd)
+    }
+
+    /// Builds the `/proc/self/fdinfo/<fd>` name for descriptor `fd`.
+    pub fn info(fd: u32) -> Self {
+        Self::with_prefix(Self::INFO_PREFIX, fd)
+    }
+
+    fn with_prefix(prefix: &[u8], fd: u32) -> Self {
+        let mut buf = [0u8; Self::CAPACITY];
+        buf[..prefix.len()].copy_from_slice(prefix);
+        let mut digits = [0u8; 10];
+        let mut count = 0;
+        let mut v = fd;
+        loop {
+            digits[count] = b'0' + (v % 10) as u8;
+            count += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        for (slot, digit) in buf[prefix.len()..]
+            .iter_mut()
+            .zip(digits[..count].iter().rev())
+        {
+            *slot = *digit;
+        }
+        Self { buf }
+    }
+
+    /// The name as a C string.
+    pub fn as_c_str(&self) -> &core::ffi::CStr {
+        core::ffi::CStr::from_bytes_until_nul(&self.buf).unwrap_or(c"")
+    }
+}
 
 /// Duplicate file descriptor.
 pub const F_DUPFD: c_int = 0;
@@ -170,4 +229,24 @@ pub fn parse_fopen_mode(mode: &[u8]) -> Option<ParsedFopenMode> {
         }
     }
     Some(ParsedFopenMode { oflags, sflags })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FdFilename;
+
+    #[test]
+    fn fd_filename_formats_every_width() {
+        assert_eq!(FdFilename::new(0).as_c_str(), c"/proc/self/fd/0");
+        assert_eq!(FdFilename::new(42).as_c_str(), c"/proc/self/fd/42");
+        assert_eq!(
+            FdFilename::new(u32::MAX).as_c_str(),
+            c"/proc/self/fd/4294967295"
+        );
+        assert_eq!(FdFilename::info(7).as_c_str(), c"/proc/self/fdinfo/7");
+        assert_eq!(
+            FdFilename::info(u32::MAX).as_c_str(),
+            c"/proc/self/fdinfo/4294967295"
+        );
+    }
 }

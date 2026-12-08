@@ -218,6 +218,14 @@ pub unsafe extern "C" fn cfmakeraw(termios_p: *mut termios) {
     }
 }
 
+c_function_alias! {
+    "cfgetibaud" => cfgetispeed,
+    "cfgetobaud" => cfgetospeed,
+    "cfsetibaud" => cfsetispeed,
+    "cfsetobaud" => cfsetospeed,
+    "cfsetbaud" => cfsetspeed,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

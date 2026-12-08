@@ -1,10 +1,11 @@
 //! Process entry point delegation (`_start`), runtime setup, and assertion/abort hooks.
 
-use core::ffi::{c_char, c_int, c_uint, c_ulong};
+use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+use core::ptr::{null, null_mut};
 
 pub use purelibc_arch::crt::{
-    __dso_handle, __stack_chk_fail, __stack_chk_guard, gnu_get_libc_version, run_fini_array,
-    rust_eh_personality,
+    __libc_stack_end, __libc_start_main, __stack_chk_fail, __stack_chk_guard, gnu_get_libc_release,
+    gnu_get_libc_version, run_fini_array, rust_eh_personality,
 };
 
 use crate::errno::{program_invocation_name, program_invocation_short_name};
@@ -41,6 +42,48 @@ pub unsafe extern "C" fn __assert_fail(
             } else {
                 assertion
             },
+        );
+        let _ = crate::stdio::fflush(crate::stdio::stderr);
+    }
+    crate::stdlib::abort()
+}
+
+/// Legacy assertion failure without a function name (`__assert`).
+///
+/// # Safety
+///
+/// See [`__assert_fail`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __assert(assertion: *const c_char, file: *const c_char, line: c_int) -> ! {
+    // SAFETY: forwarded without a function name.
+    unsafe { __assert_fail(assertion, file, line as c_uint, null()) }
+}
+
+/// Assertion failure that also prints `strerror(errnum)` (`__assert_perror_fail`).
+///
+/// # Safety
+///
+/// `file` and `function` must be null or NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __assert_perror_fail(
+    errnum: c_int,
+    file: *const c_char,
+    line: c_uint,
+    function: *const c_char,
+) -> ! {
+    // SAFETY: stderr + strerror for the reported errno.
+    unsafe {
+        let _ = crate::stdio::printf::fprintf(
+            crate::stdio::stderr,
+            c"%s:%u: %s: Unexpected error: %s.\n".as_ptr(),
+            if file.is_null() { c"?".as_ptr() } else { file },
+            line,
+            if function.is_null() {
+                c"?".as_ptr()
+            } else {
+                function
+            },
+            crate::string::strerror(errnum),
         );
         let _ = crate::stdio::fflush(crate::stdio::stderr);
     }
@@ -112,6 +155,37 @@ pub unsafe extern "C" fn purelibc_crt_init(
     }
 }
 
+/// Registers the process exit work of glibc's `__libc_start_main` (the
+/// dynamic linker's `rtld_fini`, then the program's destructors), and makes a
+/// secure-execution program's standard descriptors safe before constructors run.
+///
+/// # Safety
+///
+/// Called once by `purelibc_arch::crt` startup, after relocation and TLS
+/// setup; `rtld_fini` and `call_fini` must stay callable until exit.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn purelibc_crt_prepare(
+    rtld_fini: Option<unsafe extern "C" fn()>,
+    call_fini: unsafe extern "C" fn(*mut c_void),
+) {
+    if let Some(f) = rtld_fini {
+        crate::stdlib::atexit_unchecked(f);
+    }
+    // SAFETY: `call_fini` ignores its argument and stays mapped until exit.
+    let _ = unsafe { crate::stdlib::__cxa_atexit(Some(call_fini), null_mut(), null_mut()) };
+    if crate::secure::is_secure_execution() {
+        crate::secure::check_standard_fds();
+    }
+}
+
+/// The current `environ`, which constructors may have replaced, for the
+/// `envp` argument of constructors and `main`.
+#[unsafe(no_mangle)]
+pub extern "C" fn purelibc_crt_environ() -> *mut *mut c_char {
+    // SAFETY: startup is single-threaded; this reads the pointer value only.
+    unsafe { environ }
+}
+
 /// Terminates the process cleanly through [`exit`] when `main` returns.
 ///
 /// # Safety
@@ -121,4 +195,17 @@ pub unsafe extern "C" fn purelibc_crt_init(
 pub unsafe extern "C" fn purelibc_crt_exit(status: c_int) -> ! {
     // SAFETY: invoked at process termination; `exit` runs registered `atexit` handlers.
     unsafe { exit(status) }
+}
+
+/// Historical glibc startup hook (`__libc_init_first`); a no-op under purelibc.
+///
+/// # Safety
+///
+/// Retained only for ABI completeness; arguments are ignored.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __libc_init_first(
+    _argc: c_int,
+    _argv: *mut *mut c_char,
+    _envp: *mut *mut c_char,
+) {
 }

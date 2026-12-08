@@ -91,6 +91,10 @@ pub extern "C" fn getauxval(kind: c_ulong) -> c_ulong {
     0
 }
 
+c_function_alias! {
+    "__getauxval" => getauxval,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

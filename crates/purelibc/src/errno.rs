@@ -35,15 +35,28 @@ pub(crate) fn release_thread_errno(tid: c_int) {
     purelibc_core::errno::release_errno_for(tid);
 }
 
-/// GNU extension: full `argv[0]`, populated by startup code.
-#[allow(non_upper_case_globals)]
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub static mut program_invocation_name: *mut c_char = core::ptr::null_mut();
+c_data_object! {
+    /// GNU extension: full `argv[0]`, populated by startup code (`""` before
+    /// then). Exported as `__progname_full` and `program_invocation_name`.
+    #[allow(non_upper_case_globals)]
+    pub static mut program_invocation_name: *mut c_char =
+        data(crate::c_object::EMPTY_C_STRING.as_ptr().cast::<c_char>().cast_mut())
+            [".quad {empty}"], empty = sym crate::c_object::EMPTY_C_STRING;
+    strong = "__progname_full";
+    weak = ["program_invocation_name"];
+}
 
-/// GNU extension: basename of `argv[0]`, populated by startup code.
-#[allow(non_upper_case_globals)]
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub static mut program_invocation_short_name: *mut c_char = core::ptr::null_mut();
+c_data_object! {
+    /// GNU extension: basename of `argv[0]`, populated by startup code (`""`
+    /// before then). Exported as `__progname` and
+    /// `program_invocation_short_name`.
+    #[allow(non_upper_case_globals)]
+    pub static mut program_invocation_short_name: *mut c_char =
+        data(crate::c_object::EMPTY_C_STRING.as_ptr().cast::<c_char>().cast_mut())
+            [".quad {empty}"], empty = sym crate::c_object::EMPTY_C_STRING;
+    strong = "__progname";
+    weak = ["program_invocation_short_name"];
+}
 
 /// Returns the thread-local address of `errno`, as `__errno_location(3)` does.
 ///

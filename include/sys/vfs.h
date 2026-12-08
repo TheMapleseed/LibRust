@@ -1,7 +1,4 @@
-/* Purelibc declarative C ABI header: <sys/vfs.h> */
-#ifndef _SYS_VFS_H
-#define _SYS_VFS_H
+/* Other systems declare `struct statfs' et al in <sys/vfs.h>,
+   so we have this file to be compatible with programs expecting it.  */
 
 #include <sys/statfs.h>
-
-#endif /* _SYS_VFS_H */

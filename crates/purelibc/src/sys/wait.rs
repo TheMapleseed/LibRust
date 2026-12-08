@@ -19,9 +19,22 @@ pub const P_ALL: c_uint = 0;
 pub const P_PID: c_uint = 1;
 /// `idtype_t`: wait on a process group.
 pub const P_PGID: c_uint = 2;
+/// `idtype_t`: wait on the process a pidfd refers to.
+pub const P_PIDFD: c_uint = 3;
 
 /// Wait for exited children (`waitid`).
 pub const WEXITED: c_int = 4;
+/// Report stopped children (`waitid`).
+pub const WSTOPPED: c_int = 2;
+/// Leave the child waitable (`waitid`).
+pub const WNOWAIT: c_int = 0x0100_0000;
+/// Wait only for the calling thread's own children (`__WNOTHREAD`).
+pub const __WNOTHREAD: c_int = 0x2000_0000;
+/// Wait for any child, whatever signal it reports its exit with (`__WALL`).
+pub const __WALL: c_int = 0x4000_0000;
+/// Wait only for children that report their exit with a signal other than
+/// `SIGCHLD`, or none (`__WCLONE`).
+pub const __WCLONE: c_int = 0x8000_0000_u32 as c_int;
 
 /// Waits for a child process and optionally fills `rusage`.
 ///
@@ -153,4 +166,20 @@ pub const fn WSTOPSIG(status: c_int) -> c_int {
 #[allow(non_snake_case)]
 pub const fn WIFCONTINUED(status: c_int) -> bool {
     status == 0xffff
+}
+
+/// BSD `wait3`: [`wait4`] for any child.
+///
+/// # Safety
+///
+/// `wstatus` and `usage` must each be null or valid for writes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn wait3(wstatus: *mut c_int, options: c_int, usage: *mut rusage) -> pid_t {
+    // SAFETY: forwarded under this function's contract.
+    unsafe { wait4(-1, wstatus, options, usage) }
+}
+
+c_function_alias! {
+    "__wait" => wait,
+    "__waitpid" => waitpid,
 }

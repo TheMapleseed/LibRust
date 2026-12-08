@@ -22,12 +22,12 @@ fi
 # pivot_root). Keep the rest of the default Docker capability set.
 # CAP_SYS_TIME is granted only to glibc harness runs: upstream tst-clock_settime
 # calls clock_settime(CLOCK_REALTIME). The kernel clock is shared with the host.
-EXTRA_CAPS=""
-case "$*" in
-    *run-glibc-tests*) EXTRA_CAPS="--cap-add=SYS_TIME" ;;
-esac
+# SYS_TIME: glibc tst-clock_settime / tst-settimeofday mutate CLOCK_REALTIME
+# (shared with the host under OrbStack/Docker).
+# privileged: support/tst-support_fuse needs a working /dev/fuse open (EPERM
+# under the default capability set even with SYS_ADMIN + a mknod'd chardev).
 # shellcheck disable=SC2086
-exec docker run --rm --platform "$PLATFORM" --cap-add=SYS_ADMIN $EXTRA_CAPS --security-opt=seccomp=unconfined \
+exec docker run --rm --platform "$PLATFORM" --privileged --security-opt=seccomp=unconfined \
     -v "$ROOT":/work \
     -v purelibc-cargo-home:/usr/local/cargo/registry \
     -v "purelibc-target-$ARCH_TAG":/cargo-target \

@@ -1,9 +1,9 @@
 //! Memory mapping (`<sys/mman.h>`).
 
-use core::ffi::{c_char, c_int, c_uint, c_void};
+use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use core::ptr::without_provenance_mut;
 
-use pure_syscall::{decode, nr, syscall1, syscall2, syscall4, syscall6};
+use pure_syscall::{decode, nr, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 pub use purelibc_core::io_events::{MFD_ALLOW_SEALING, MFD_CLOEXEC, MFD_HUGETLB};
 pub use purelibc_core::mman::{
     MADV_DONTNEED, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED, MAP_ANONYMOUS,
@@ -12,9 +12,9 @@ pub use purelibc_core::mman::{
     POSIX_MADV_SEQUENTIAL, POSIX_MADV_WILLNEED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 
-use crate::errno::{EINVAL, ENAMETOOLONG, ENOMEM, set_errno};
+use crate::errno::{EINVAL, ENAMETOOLONG, ENOMEM, ENOSYS, set_errno};
 use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_NOFOLLOW};
-use crate::types::{mode_t, off_t, size_t};
+use crate::types::{iovec, mode_t, off_t, size_t, ssize_t};
 use crate::unistd::unlink;
 
 /// Returned by `mmap` on failure (`(void *) -1`).
@@ -288,6 +288,256 @@ pub extern "C" fn mlockall(flags: c_int) -> c_int {
 pub extern "C" fn munlockall() -> c_int {
     // SAFETY: `munlockall` takes no arguments.
     crate::ret_c_int(unsafe { syscall6(nr::MUNLOCKALL, 0, 0, 0, 0, 0, 0) })
+}
+
+/// Locks pages in `[addr, addr + len)` with `MLOCK_*` flags (`mlock2(2)`).
+///
+/// With no flags this is `mlock`; a kernel without `mlock2` reports any flag
+/// as `EINVAL`, matching glibc builds that do not assume the system call.
+///
+/// # Safety
+///
+/// `addr` must refer to a valid address range when `len > 0`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mlock2(addr: *const c_void, len: size_t, flags: c_uint) -> c_int {
+    if flags == 0 {
+        // SAFETY: same contract as `mlock`.
+        return unsafe { mlock(addr, len) };
+    }
+    // SAFETY: kernel validates the address range and flags.
+    let raw = unsafe { syscall3(nr::MLOCK2, addr as usize, len, flags as usize) };
+    match decode(raw) {
+        Ok(_) => 0,
+        Err(e) => {
+            set_errno(if e.0 == ENOSYS { EINVAL } else { e.0 });
+            -1
+        }
+    }
+}
+
+/// Reports which pages of `[start, start + len)` are resident (`mincore(2)`).
+///
+/// # Safety
+///
+/// `vec` must have room for one byte per page of the range.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mincore(start: *mut c_void, len: size_t, vec: *mut u8) -> c_int {
+    // SAFETY: kernel validates the range and writes at most one byte per page to `vec`.
+    crate::ret_c_int(unsafe { syscall3(nr::MINCORE, start as usize, len, vec as usize) })
+}
+
+/// Rearranges the pages of a shared file mapping (`remap_file_pages(2)`).
+///
+/// # Safety
+///
+/// `[start, start + size)` must be a shared mapping nothing else relies on.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn remap_file_pages(
+    start: *mut c_void,
+    size: size_t,
+    prot: c_int,
+    pgoff: size_t,
+    flags: c_int,
+) -> c_int {
+    // SAFETY: kernel validates the mapping; `prot`/`flags` are widened to
+    // `unsigned long` by sign extension like glibc's `INLINE_SYSCALL_CALL`.
+    crate::ret_c_int(unsafe {
+        syscall5(
+            nr::REMAP_FILE_PAGES,
+            start as usize,
+            size,
+            prot as isize as usize,
+            pgoff,
+            flags as isize as usize,
+        )
+    })
+}
+
+/// Seals `[addr, addr + len)` against further mapping changes (`mseal(2)`).
+///
+/// # Safety
+///
+/// `addr` must refer to a mapped range when `len > 0`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mseal(addr: *mut c_void, len: size_t, flags: c_ulong) -> c_int {
+    // SAFETY: kernel validates the range and flags.
+    crate::ret_c_int(unsafe { syscall3(nr::MSEAL, addr as usize, len, flags as usize) })
+}
+
+/// Creates an anonymous file whose pages are removed from the kernel direct
+/// map (`memfd_secret(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn memfd_secret(flags: c_uint) -> c_int {
+    // SAFETY: `memfd_secret` takes no pointer arguments.
+    crate::ret_c_int(unsafe { syscall1(nr::MEMFD_SECRET, flags as usize) })
+}
+
+/// Gives memory advice for another process's address space (`process_madvise(2)`).
+///
+/// # Safety
+///
+/// `iov` must point to `count` readable `iovec` entries.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn process_madvise(
+    pidfd: c_int,
+    iov: *const iovec,
+    count: size_t,
+    advice: c_int,
+    flags: c_uint,
+) -> ssize_t {
+    // SAFETY: kernel validates the `iovec` array against `count`.
+    crate::ret_ssize(unsafe {
+        syscall5(
+            nr::PROCESS_MADVISE,
+            pidfd as usize,
+            iov as usize,
+            count,
+            advice as usize,
+            flags as usize,
+        )
+    })
+}
+
+/// Releases the memory of a dying process early (`process_mrelease(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn process_mrelease(pidfd: c_int, flags: c_uint) -> c_int {
+    // SAFETY: `process_mrelease` takes no pointer arguments.
+    crate::ret_c_int(unsafe { syscall2(nr::PROCESS_MRELEASE, pidfd as usize, flags as usize) })
+}
+
+/// Byte range queried by `cachestat` (`struct cachestat_range`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct cachestat_range {
+    /// Starting byte offset.
+    pub off: u64,
+    /// Length in bytes (`0` means to the end of the file).
+    pub len: u64,
+}
+
+/// Page cache statistics reported by `cachestat` (`struct cachestat`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct cachestat {
+    /// Pages in the page cache.
+    pub nr_cache: u64,
+    /// Dirty pages.
+    pub nr_dirty: u64,
+    /// Pages under writeback.
+    pub nr_writeback: u64,
+    /// Evicted pages.
+    pub nr_evicted: u64,
+    /// Recently evicted pages.
+    pub nr_recently_evicted: u64,
+}
+
+/// Queries page cache statistics of a file range (`cachestat(2)`).
+///
+/// # Safety
+///
+/// `range` must be readable and `cstat` writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn cachestat(
+    fd: c_int,
+    range: *const cachestat_range,
+    cstat: *mut cachestat,
+    flags: c_uint,
+) -> c_int {
+    // SAFETY: kernel validates both structure pointers.
+    crate::ret_c_int(unsafe {
+        syscall4(
+            nr::CACHESTAT,
+            fd as usize,
+            range as usize,
+            cstat as usize,
+            flags as usize,
+        )
+    })
+}
+
+/// Allocates a memory protection key (`pkey_alloc(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn pkey_alloc(flags: c_uint, access_restrictions: c_uint) -> c_int {
+    // SAFETY: `pkey_alloc` takes no pointer arguments.
+    crate::ret_c_int(unsafe {
+        syscall2(nr::PKEY_ALLOC, flags as usize, access_restrictions as usize)
+    })
+}
+
+/// Frees a memory protection key (`pkey_free(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn pkey_free(key: c_int) -> c_int {
+    // SAFETY: `pkey_free` takes no pointer arguments.
+    crate::ret_c_int(unsafe { syscall1(nr::PKEY_FREE, key as usize) })
+}
+
+/// Changes protection of a range and tags it with protection key `pkey`
+/// (`pkey_mprotect(2)`); key `-1` is plain `mprotect`.
+///
+/// # Safety
+///
+/// Same contract as [`mprotect`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pkey_mprotect(
+    addr: *mut c_void,
+    len: size_t,
+    prot: c_int,
+    pkey: c_int,
+) -> c_int {
+    if pkey == -1 {
+        // SAFETY: forwarded under the same contract.
+        return unsafe { mprotect(addr, len, prot) };
+    }
+    // SAFETY: kernel validates the range, protection and key.
+    crate::ret_c_int(unsafe {
+        syscall4(
+            nr::PKEY_MPROTECT,
+            addr as usize,
+            len,
+            prot as usize,
+            pkey as usize,
+        )
+    })
+}
+
+/// Returns the current thread's access restrictions for `key` (`pkey_get(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn pkey_get(key: c_int) -> c_int {
+    let read = purelibc_arch::pkey::pkey_read;
+    #[cfg(target_arch = "x86_64")]
+    let rights = purelibc_core::pkey::x86_get(key, read);
+    #[cfg(target_arch = "aarch64")]
+    let rights = purelibc_core::pkey::aarch64_get(key, read);
+    rights.unwrap_or_else(|| {
+        set_errno(EINVAL);
+        -1
+    })
+}
+
+/// Sets the current thread's access restrictions for `key` (`pkey_set(3)`).
+///
+/// # Safety
+///
+/// Revoking access for a key makes every page tagged with it inaccessible to
+/// this thread; the caller must not revoke access that live code relies on.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn pkey_set(key: c_int, access_restrictions: c_uint) -> c_int {
+    let read = purelibc_arch::pkey::pkey_read;
+    #[cfg(target_arch = "x86_64")]
+    let updated = purelibc_core::pkey::x86_set(key, access_restrictions, read);
+    #[cfg(target_arch = "aarch64")]
+    let updated = purelibc_core::pkey::aarch64_set(key, access_restrictions, read);
+    match updated {
+        Some(value) => {
+            // SAFETY: the caller upholds the access contract above.
+            unsafe { purelibc_arch::pkey::pkey_write(value) };
+            0
+        }
+        None => {
+            set_errno(EINVAL);
+            -1
+        }
+    }
 }
 
 fn format_shm_path(

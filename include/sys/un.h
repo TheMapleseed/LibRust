@@ -1,20 +1,47 @@
-/* Purelibc declarative C ABI header: <sys/un.h> */
-#ifndef _SYS_UN_H
-#define _SYS_UN_H
+/* Copyright (C) 1991-2026 Free Software Foundation, Inc.
+   This file is part of the GNU C Library.
 
-#include <sys/socket.h>
+   The GNU C Library is free software; you can redistribute it and/or
+   modify it under the terms of the GNU Lesser General Public
+   License as published by the Free Software Foundation; either
+   version 2.1 of the License, or (at your option) any later version.
 
-#ifdef __cplusplus
-extern "C" {
+   The GNU C Library is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   Lesser General Public License for more details.
+
+   You should have received a copy of the GNU Lesser General Public
+   License along with the GNU C Library; if not, see
+   <https://www.gnu.org/licenses/>.  */
+
+#ifndef	_SYS_UN_H
+#define	_SYS_UN_H	1
+
+#include <sys/cdefs.h>
+
+/* Get the definition of the macro to define the common sockaddr members.  */
+#include <bits/sockaddr.h>
+
+__BEGIN_DECLS
+
+/* Structure describing the address of an AF_LOCAL (aka AF_UNIX) socket.  */
+struct __attribute_struct_may_alias__ sockaddr_un
+  {
+    __SOCKADDR_COMMON (sun_);
+    char sun_path[108];		/* Path name.  */
+  };
+
+
+#ifdef __USE_MISC
+# include <stddef.h>
+# include <string.h>		/* For prototype of `strlen'.  */
+
+/* Evaluate to actual length of the `sockaddr_un' structure.  */
+# define SUN_LEN(ptr) (offsetof (struct sockaddr_un, sun_path)		      \
+		      + strlen ((ptr)->sun_path))
 #endif
 
-struct sockaddr_un {
-    sa_family_t sun_family;
-    char sun_path[108];
-};
+__END_DECLS
 
-#ifdef __cplusplus
-}
-#endif
-
-#endif /* _SYS_UN_H */
+#endif	/* sys/un.h  */

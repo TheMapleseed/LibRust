@@ -999,9 +999,17 @@ fn valid_alignment(alignment: usize) -> bool {
 ///
 /// Register it with:
 ///
-/// ```ignore
+/// ```
 /// #[global_allocator]
 /// static ALLOCATOR: purelibc_alloc::Malloc = purelibc_alloc::Malloc;
+///
+/// fn main() {
+///     let v: Vec<u32> = (0..64).collect();
+///     assert_eq!(v.iter().sum::<u32>(), 2016);
+///     let mut s = String::from("pure");
+///     s.push_str("libc");
+///     assert_eq!(s, "purelibc");
+/// }
 /// ```
 pub struct Malloc;
 
@@ -1084,6 +1092,8 @@ mod tests {
 
     #[test]
     fn freed_small_blocks_are_reused_and_calloc_zeroes_them() {
+        // Serialize against other heap tests so nothing steals the free-list head.
+        let _serial = errno_test_guard();
         // SAFETY: each pointer is used only while live, and freed exactly once.
         unsafe {
             let first = malloc(48).cast::<u8>();

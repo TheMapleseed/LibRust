@@ -8,7 +8,7 @@ use purelibc_core::resolv::{
 };
 
 use crate::arpa::inet::htons;
-use crate::errno::{EADDRINUSE, EINVAL, EMSGSIZE, get_errno, set_errno};
+use crate::errno::{EADDRINUSE, EINVAL, EMSGSIZE, ENOSYS, get_errno, set_errno};
 use crate::netinet::in_::{in_addr, sockaddr_in};
 use crate::poll::{POLLIN, poll, pollfd};
 use crate::sys::random::getrandom;
@@ -88,8 +88,9 @@ pub struct __res_state {
     pub _vcsock: c_int,
     /// Internal flags.
     pub _flags: c_uint,
-    /// ABI padding.
-    pub _pad: [c_char; 52],
+    /// Extension area (`_u`: 52-byte pad overlaid by the 8-byte-aligned
+    /// `_ext` record).
+    pub _u: [u64; 7],
 }
 
 /// Pointer alias `res_state`.
@@ -124,7 +125,7 @@ impl __res_state {
             res_h_errno: 0,
             _vcsock: -1,
             _flags: 0,
-            _pad: [0; 52],
+            _u: [0; 7],
         }
     }
 }
@@ -816,4 +817,1537 @@ pub unsafe extern "C" fn res_querydomain(
     joined[nb.len() + 1 + db.len()] = 0;
     // SAFETY: `joined` is NUL-terminated.
     unsafe { res_query(joined.as_ptr().cast(), class_val, type_val, answer, anslen) }
+}
+
+fn label_ok(bytes: &[u8], host: bool) -> bool {
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        let alnum = b.is_ascii_alphanumeric();
+        let hyphen = b == b'-';
+        let under = !host && b == b'_';
+        if !(alnum || hyphen || under) {
+            return false;
+        }
+        if (i == 0 || i + 1 == bytes.len()) && (hyphen || under) {
+            return false;
+        }
+    }
+    true
+}
+
+fn domain_labels_ok(dn: *const c_char, host: bool) -> c_int {
+    if dn.is_null() {
+        return 0;
+    }
+    // SAFETY: `dn` is NUL-terminated.
+    let bytes = unsafe { CStr::from_ptr(dn) }.to_bytes();
+    if bytes.is_empty() {
+        return c_int::from(!host);
+    }
+    for label in bytes.split(|&b| b == b'.') {
+        if !label_ok(label, host) {
+            return 0;
+        }
+    }
+    1
+}
+
+/// Validates a hostname-shaped domain (`res_hnok(3)`).
+///
+/// # Safety
+///
+/// `dn` must be null or NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_hnok(dn: *const c_char) -> c_int {
+    domain_labels_ok(dn, true)
+}
+
+/// Validates a DNS domain name (`res_dnok(3)`).
+///
+/// # Safety
+///
+/// `dn` must be null or NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_dnok(dn: *const c_char) -> c_int {
+    domain_labels_ok(dn, false)
+}
+
+/// Validates a mailbox domain (`res_mailok(3)`).
+///
+/// # Safety
+///
+/// `dn` must be null or NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_mailok(dn: *const c_char) -> c_int {
+    if dn.is_null() {
+        return 0;
+    }
+    // SAFETY: `dn` is NUL-terminated.
+    let bytes = unsafe { CStr::from_ptr(dn) }.to_bytes();
+    let Some(at) = bytes.iter().position(|&b| b == b'@') else {
+        // SAFETY: no `@`; treat as a host label list.
+        return unsafe { res_hnok(dn) };
+    };
+    if at == 0 || at + 1 >= bytes.len() {
+        return 0;
+    }
+    let mut local = [0u8; 256];
+    if at + 1 > local.len() {
+        return 0;
+    }
+    local[..at].copy_from_slice(&bytes[..at]);
+    local[at] = 0;
+    // SAFETY: local part is copied and NUL-terminated for `res_dnok`.
+    let local_ok = unsafe { res_dnok(local.as_ptr().cast()) };
+    if local_ok == 0 {
+        return 0;
+    }
+    // SAFETY: domain after `@` remains NUL-terminated inside `bytes`.
+    unsafe { res_hnok(dn.add(at + 1)) }
+}
+
+/// Validates an in-addr owner name (`res_ownok(3)`).
+///
+/// # Safety
+///
+/// `dn` must be null or NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_ownok(dn: *const c_char) -> c_int {
+    // SAFETY: same contract as `res_hnok`.
+    unsafe { res_hnok(dn) }
+}
+
+/// Returns a 16-bit resolver query id (`res_randomid(3)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn res_randomid() -> c_uint {
+    let mut buf = [0u8; 2];
+    // SAFETY: `buf` is writable for 2 bytes.
+    let _ = unsafe { getrandom(buf.as_mut_ptr().cast(), 2, 0) };
+    u16::from_ne_bytes(buf) as c_uint
+}
+
+/// Closes a per-state resolver context (`res_nclose(3)`).
+///
+/// # Safety
+///
+/// `state` must be null or a valid `__res_state`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_nclose(_state: res_state) {}
+
+/// Internal `res_nclose` with an address-free flag (`__res_iclose`).
+///
+/// # Safety
+///
+/// Same contract as [`res_nclose`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __res_iclose(state: res_state, _free_addr: c_int) {
+    // SAFETY: forwarded; purelibc has no resolver sockets to tear down.
+    unsafe { res_nclose(state) };
+}
+
+/// Initializes a per-state resolver context (`res_ninit(3)`).
+///
+/// # Safety
+///
+/// `state` must point to a writable `__res_state`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_ninit(state: res_state) -> c_int {
+    if state.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: initialize via the global path then copy into `state`.
+    let rc = res_init();
+    if rc != 0 {
+        return rc;
+    }
+    // SAFETY: both sides are live `__res_state` objects.
+    unsafe {
+        *state = _res;
+    }
+    0
+}
+
+/// Per-state `res_mkquery` (`res_nmkquery(3)`).
+///
+/// # Safety
+///
+/// See [`res_mkquery`]; `state` may be null (falls back to `_res`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_nmkquery(
+    _state: res_state,
+    op: c_int,
+    dname: *const c_char,
+    class_val: c_int,
+    type_val: c_int,
+    data: *const c_uchar,
+    datalen: c_int,
+    newrr: *const c_uchar,
+    buf: *mut c_uchar,
+    buflen: c_int,
+) -> c_int {
+    // SAFETY: forwarded to the global helper.
+    unsafe {
+        res_mkquery(
+            op, dname, class_val, type_val, data, datalen, newrr, buf, buflen,
+        )
+    }
+}
+
+/// Per-state `res_send` (`res_nsend(3)`).
+///
+/// # Safety
+///
+/// See [`res_send`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_nsend(
+    _state: res_state,
+    msg: *const c_uchar,
+    msglen: c_int,
+    answer: *mut c_uchar,
+    anslen: c_int,
+) -> c_int {
+    // SAFETY: forwarded to the global helper.
+    unsafe { res_send(msg, msglen, answer, anslen) }
+}
+
+/// Per-state `res_query` (`res_nquery(3)`).
+///
+/// # Safety
+///
+/// See [`res_query`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_nquery(
+    _state: res_state,
+    name: *const c_char,
+    class_val: c_int,
+    type_val: c_int,
+    answer: *mut c_uchar,
+    anslen: c_int,
+) -> c_int {
+    // SAFETY: forwarded to the global helper.
+    unsafe { res_query(name, class_val, type_val, answer, anslen) }
+}
+
+/// Per-state `res_search` (`res_nsearch(3)`).
+///
+/// # Safety
+///
+/// See [`res_search`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_nsearch(
+    _state: res_state,
+    name: *const c_char,
+    class_val: c_int,
+    type_val: c_int,
+    answer: *mut c_uchar,
+    anslen: c_int,
+) -> c_int {
+    // SAFETY: forwarded to the global helper.
+    unsafe { res_search(name, class_val, type_val, answer, anslen) }
+}
+
+/// Per-state `res_querydomain` (`res_nquerydomain(3)`).
+///
+/// # Safety
+///
+/// See [`res_querydomain`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_nquerydomain(
+    _state: res_state,
+    name: *const c_char,
+    domain: *const c_char,
+    class_val: c_int,
+    type_val: c_int,
+    answer: *mut c_uchar,
+    anslen: c_int,
+) -> c_int {
+    // SAFETY: forwarded to the global helper.
+    unsafe { res_querydomain(name, domain, class_val, type_val, answer, anslen) }
+}
+
+/// Converts a compressed DNS name to presentation form (`ns_name_ntop`).
+///
+/// # Safety
+///
+/// `src` is a wire name; `dst` writable for `dstsiz` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_name_ntop(
+    src: *const c_uchar,
+    dst: *mut c_char,
+    dstsiz: size_t,
+) -> c_int {
+    if src.is_null() || dst.is_null() || dstsiz == 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // Build a tiny fake message so `dn_expand` can decode a single uncompressed name.
+    let mut msg = [0u8; 256];
+    let mut i = 0usize;
+    // SAFETY: walk labels until root or overflow.
+    unsafe {
+        loop {
+            let len = *src.add(i) as usize;
+            if i + 1 + len > msg.len() {
+                set_errno(EMSGSIZE);
+                return -1;
+            }
+            msg[i] = len as u8;
+            if len == 0 {
+                i += 1;
+                break;
+            }
+            if len > 63 {
+                set_errno(EINVAL);
+                return -1;
+            }
+            core::ptr::copy_nonoverlapping(src.add(i + 1), msg.as_mut_ptr().add(i + 1), len);
+            i += 1 + len;
+        }
+    }
+    // SAFETY: expand into caller buffer.
+    let rc = unsafe {
+        dn_expand(
+            msg.as_ptr(),
+            msg.as_ptr().add(i),
+            msg.as_ptr(),
+            dst,
+            dstsiz as c_int,
+        )
+    };
+    if rc < 0 {
+        -1
+    } else {
+        // Return bytes written excluding NUL when possible.
+        // SAFETY: `dst` is NUL-terminated on success.
+        unsafe { crate::string::strlen(dst) as c_int }
+    }
+}
+
+/// Converts presentation form to a compressed DNS name (`ns_name_pton`).
+///
+/// # Safety
+///
+/// `src` NUL-terminated; `dst` writable for `dstsiz` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_name_pton(
+    src: *const c_char,
+    dst: *mut c_uchar,
+    dstsiz: size_t,
+) -> c_int {
+    if src.is_null() || dst.is_null() || dstsiz == 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: compress presentation name into `dst`.
+    let rc = unsafe { dn_comp(src, dst, dstsiz as c_int, null_mut(), null_mut()) };
+    if rc < 0 { -1 } else { rc }
+}
+
+/// Unpacks a compressed name (`ns_name_unpack`).
+///
+/// # Safety
+///
+/// Message/name pointers follow the BIND `ns_name_unpack` contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_name_unpack(
+    msg: *const c_uchar,
+    eom: *const c_uchar,
+    src: *const c_uchar,
+    dst: *mut c_uchar,
+    dstsiz: size_t,
+) -> c_int {
+    if msg.is_null() || eom.is_null() || src.is_null() || dst.is_null() || dstsiz == 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    let mut tmp = [0 as c_char; MAXDNAME as usize];
+    // SAFETY: expand then re-encode without compression pointers.
+    let consumed = unsafe { dn_expand(msg, eom, src, tmp.as_mut_ptr(), tmp.len() as c_int) };
+    if consumed < 0 {
+        return -1;
+    }
+    // SAFETY: encode presentation form into `dst`.
+    let packed = unsafe { dn_comp(tmp.as_ptr(), dst, dstsiz as c_int, null_mut(), null_mut()) };
+    if packed < 0 { -1 } else { consumed }
+}
+
+/// Packs an uncompressed name (`ns_name_pack`).
+///
+/// # Safety
+///
+/// Pointers follow the BIND `ns_name_pack` contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_name_pack(
+    src: *const c_uchar,
+    dst: *mut c_uchar,
+    dstsiz: c_int,
+    _dnptrs: *mut *mut c_uchar,
+    _lastdnptr: *mut *mut c_uchar,
+) -> c_int {
+    if src.is_null() || dst.is_null() || dstsiz <= 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    let mut tmp = [0 as c_char; MAXDNAME as usize];
+    // SAFETY: convert wire name to presentation then compress.
+    let ntop = unsafe { ns_name_ntop(src, tmp.as_mut_ptr(), tmp.len()) };
+    if ntop < 0 {
+        return -1;
+    }
+    // SAFETY: compress into destination.
+    unsafe { dn_comp(tmp.as_ptr(), dst, dstsiz, null_mut(), null_mut()) }
+}
+
+/// Compresses a presentation name (`ns_name_compress`).
+///
+/// # Safety
+///
+/// See [`dn_comp`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_name_compress(
+    src: *const c_char,
+    dst: *mut c_uchar,
+    dstsiz: size_t,
+    dnptrs: *mut *mut c_uchar,
+    lastdnptr: *mut *mut c_uchar,
+) -> c_int {
+    // SAFETY: forwarded to `dn_comp`.
+    unsafe { dn_comp(src, dst, dstsiz as c_int, dnptrs, lastdnptr) }
+}
+
+/// Uncompresses a wire name (`ns_name_uncompress`).
+///
+/// # Safety
+///
+/// See [`dn_expand`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_name_uncompress(
+    msg: *const c_uchar,
+    eom: *const c_uchar,
+    src: *const c_uchar,
+    dst: *mut c_char,
+    dstsiz: size_t,
+) -> c_int {
+    // SAFETY: forwarded to `dn_expand`.
+    unsafe { dn_expand(msg, eom, src, dst, dstsiz as c_int) }
+}
+
+/// Skips a compressed name (`ns_name_skip`).
+///
+/// # Safety
+///
+/// `ptrptr` points into `[..eom]`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_name_skip(ptrptr: *mut *const c_uchar, eom: *const c_uchar) -> c_int {
+    if ptrptr.is_null() || eom.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: current pointer inside the message.
+    let src = unsafe { *ptrptr };
+    if src.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: skip one name.
+    let n = unsafe { dn_skipname(src, eom) };
+    if n < 0 {
+        return -1;
+    }
+    // SAFETY: advance caller's cursor.
+    unsafe {
+        *ptrptr = src.add(n as usize);
+    }
+    0
+}
+
+c_data_object! {
+    /// Resolver host-configuration knobs (`_res_hconf`).
+    #[allow(non_upper_case_globals)]
+    pub static mut _res_hconf: [u8; 64] = zeroed([0u8; 64]);
+    strong = "_res_hconf";
+    weak = [];
+}
+
+c_function_alias! {
+    "__dn_comp" => dn_comp,
+    "__dn_expand" => dn_expand,
+    "__dn_skipname" => dn_skipname,
+    "__res_dnok" => res_dnok,
+    "__res_hnok" => res_hnok,
+    "__res_init" => res_init,
+    "__res_mailok" => res_mailok,
+    "__res_mkquery" => res_mkquery,
+    "__res_nclose" => res_nclose,
+    "__res_ninit" => res_ninit,
+    "__res_nmkquery" => res_nmkquery,
+    "__res_nquery" => res_nquery,
+    "__res_nquerydomain" => res_nquerydomain,
+    "__res_nsearch" => res_nsearch,
+    "__res_nsend" => res_nsend,
+    "__res_ownok" => res_ownok,
+    "__res_query" => res_query,
+    "__res_querydomain" => res_querydomain,
+    "__res_randomid" => res_randomid,
+    "__res_search" => res_search,
+    "__res_send" => res_send,
+    "__b64_ntop" => b64_ntop,
+    "__b64_pton" => b64_pton,
+    "__putlong" => putlong,
+    "__putshort" => putshort,
+    "_getlong" => ns_get32,
+    "_getshort" => ns_get16,
+}
+
+/// Reads a network-order 16-bit value (`ns_get16`).
+///
+/// # Safety
+///
+/// `src` must point to at least 2 readable bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_get16(src: *const u8) -> c_uint {
+    // SAFETY: caller provides 2 readable bytes.
+    let b = unsafe { core::slice::from_raw_parts(src, 2) };
+    u16::from_be_bytes([b[0], b[1]]) as c_uint
+}
+
+/// Reads a network-order 32-bit value (`ns_get32`).
+///
+/// # Safety
+///
+/// `src` must point to at least 4 readable bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_get32(src: *const u8) -> c_ulong {
+    // SAFETY: caller provides 4 readable bytes.
+    let b = unsafe { core::slice::from_raw_parts(src, 4) };
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as c_ulong
+}
+
+/// Writes a network-order 16-bit value (`ns_put16`).
+///
+/// # Safety
+///
+/// `dst` must point to at least 2 writable bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_put16(src: c_uint, dst: *mut u8) {
+    let bytes = (src as u16).to_be_bytes();
+    // SAFETY: caller provides 2 writable bytes.
+    unsafe {
+        *dst = bytes[0];
+        *dst.add(1) = bytes[1];
+    }
+}
+
+/// Writes a network-order 32-bit value (`ns_put32`).
+///
+/// # Safety
+///
+/// `dst` must point to at least 4 writable bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_put32(src: c_ulong, dst: *mut u8) {
+    let bytes = (src as u32).to_be_bytes();
+    // SAFETY: caller provides 4 writable bytes.
+    unsafe {
+        *dst = bytes[0];
+        *dst.add(1) = bytes[1];
+        *dst.add(2) = bytes[2];
+        *dst.add(3) = bytes[3];
+    }
+}
+
+/// Writes a network-order 32-bit value (`putlong` / `__putlong`).
+///
+/// # Safety
+///
+/// See [`ns_put32`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn putlong(src: u32, dst: *mut u8) {
+    // SAFETY: same as `ns_put32`.
+    unsafe { ns_put32(src as c_ulong, dst) }
+}
+
+/// Writes a network-order 16-bit value (`putshort` / `__putshort`).
+///
+/// # Safety
+///
+/// See [`ns_put16`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn putshort(src: c_uint, dst: *mut u8) {
+    // SAFETY: same as `ns_put16`.
+    unsafe { ns_put16(src, dst) }
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Base64 encode (`b64_ntop` / `__b64_ntop`).
+///
+/// # Safety
+///
+/// `src` readable for `srclength`; `target` writable for `targsize`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn b64_ntop(
+    src: *const u8,
+    srclength: size_t,
+    target: *mut c_char,
+    targsize: size_t,
+) -> c_int {
+    if src.is_null() || target.is_null() {
+        return -1;
+    }
+    // SAFETY: readable input per caller.
+    let input = unsafe { core::slice::from_raw_parts(src, srclength) };
+    // SAFETY: writable output per caller.
+    let out = unsafe { core::slice::from_raw_parts_mut(target.cast::<u8>(), targsize) };
+    let need = input.len().div_ceil(3) * 4 + 1;
+    if need > out.len() {
+        return -1;
+    }
+    let mut o = 0usize;
+    let mut i = 0usize;
+    while i + 3 <= input.len() {
+        let n =
+            (u32::from(input[i]) << 16) | (u32::from(input[i + 1]) << 8) | u32::from(input[i + 2]);
+        out[o] = B64[((n >> 18) & 0x3f) as usize];
+        out[o + 1] = B64[((n >> 12) & 0x3f) as usize];
+        out[o + 2] = B64[((n >> 6) & 0x3f) as usize];
+        out[o + 3] = B64[(n & 0x3f) as usize];
+        o += 4;
+        i += 3;
+    }
+    if i < input.len() {
+        let mut n = u32::from(input[i]) << 16;
+        out[o] = B64[((n >> 18) & 0x3f) as usize];
+        if i + 1 < input.len() {
+            n |= u32::from(input[i + 1]) << 8;
+            out[o + 1] = B64[((n >> 12) & 0x3f) as usize];
+            out[o + 2] = B64[((n >> 6) & 0x3f) as usize];
+            out[o + 3] = b'=';
+        } else {
+            out[o + 1] = B64[((n >> 12) & 0x3f) as usize];
+            out[o + 2] = b'=';
+            out[o + 3] = b'=';
+        }
+        o += 4;
+    }
+    out[o] = 0;
+    o as c_int
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Base64 decode (`b64_pton` / `__b64_pton`).
+///
+/// # Safety
+///
+/// `src` NUL-terminated; `target` writable for `targsize`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn b64_pton(src: *const c_char, target: *mut u8, targsize: size_t) -> c_int {
+    if src.is_null() || target.is_null() {
+        return -1;
+    }
+    // SAFETY: NUL-terminated.
+    let Some(bytes) = (unsafe { crate::ffi::cstr(src) }) else {
+        return -1;
+    };
+    // SAFETY: writable output.
+    let out = unsafe { core::slice::from_raw_parts_mut(target, targsize) };
+    let mut vals = [0u8; 4];
+    let mut vn = 0usize;
+    let mut o = 0usize;
+    for &b in bytes {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let Some(v) = b64_val(b) else {
+            return -1;
+        };
+        vals[vn] = v;
+        vn += 1;
+        if vn == 4 {
+            if o + 3 > out.len() {
+                return -1;
+            }
+            out[o] = (vals[0] << 2) | (vals[1] >> 4);
+            out[o + 1] = (vals[1] << 4) | (vals[2] >> 2);
+            out[o + 2] = (vals[2] << 6) | vals[3];
+            o += 3;
+            vn = 0;
+        }
+    }
+    if vn >= 2 {
+        if o >= out.len() {
+            return -1;
+        }
+        out[o] = (vals[0] << 2) | (vals[1] >> 4);
+        o += 1;
+        if vn >= 3 {
+            if o >= out.len() {
+                return -1;
+            }
+            out[o] = (vals[1] << 4) | (vals[2] >> 2);
+            o += 1;
+        }
+    }
+    o as c_int
+}
+
+/// Case-insensitive domain equality (`ns_samename`).
+///
+/// # Safety
+///
+/// Both arguments must be NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_samename(a: *const c_char, b: *const c_char) -> c_int {
+    // SAFETY: null or NUL-terminated.
+    let (Some(aa), Some(bb)) = (unsafe { crate::ffi::cstr(a) }, unsafe {
+        crate::ffi::cstr(b)
+    }) else {
+        return -1;
+    };
+    i32::from(aa.eq_ignore_ascii_case(bb))
+}
+
+/// Whether `a` is `b` or a subdomain of `b` (`ns_samedomain`).
+///
+/// # Safety
+///
+/// Both arguments must be NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_samedomain(a: *const c_char, b: *const c_char) -> c_int {
+    // SAFETY: null or NUL-terminated.
+    let (Some(aa), Some(bb)) = (unsafe { crate::ffi::cstr(a) }, unsafe {
+        crate::ffi::cstr(b)
+    }) else {
+        return 0;
+    };
+    if aa.eq_ignore_ascii_case(bb) {
+        return 1;
+    }
+    if bb.is_empty() {
+        return 1;
+    }
+    if aa.len() <= bb.len() {
+        return 0;
+    }
+    let prefix = aa.len() - bb.len();
+    if aa[prefix - 1] != b'.' {
+        return 0;
+    }
+    i32::from(aa[prefix..].eq_ignore_ascii_case(bb))
+}
+
+/// Whether `a` is a strict subdomain of `b` (`ns_subdomain`).
+///
+/// # Safety
+///
+/// Both arguments must be NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_subdomain(a: *const c_char, b: *const c_char) -> c_int {
+    // SAFETY: forwarded.
+    if unsafe { ns_samename(a, b) } != 0 {
+        return 0;
+    }
+    // SAFETY: forwarded.
+    unsafe { ns_samedomain(a, b) }
+}
+
+/// Lowercases a DNS wire name (`ns_name_ntol`).
+///
+/// # Safety
+///
+/// `src` readable compressed name; `dst` writable for `dstsiz`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_name_ntol(src: *const u8, dst: *mut u8, dstsiz: size_t) -> c_int {
+    if src.is_null() || dst.is_null() || dstsiz == 0 {
+        return -1;
+    }
+    let mut i = 0usize;
+    loop {
+        // SAFETY: walk labels inside caller buffer.
+        let lab = unsafe { *src.add(i) } as usize;
+        if lab == 0 {
+            if i + 1 > dstsiz {
+                return -1;
+            }
+            // SAFETY: writable.
+            unsafe { *dst.add(i) = 0 };
+            return (i + 1) as c_int;
+        }
+        if lab > 63 || i + 1 + lab > dstsiz {
+            return -1;
+        }
+        // SAFETY: writable.
+        unsafe { *dst.add(i) = lab as u8 };
+        for j in 0..lab {
+            // SAFETY: label bytes readable inside the source name.
+            let c = unsafe { *src.add(i + 1 + j) };
+            // SAFETY: destination slot writable for this label byte.
+            unsafe { *dst.add(i + 1 + j) = c.to_ascii_lowercase() };
+        }
+        i += 1 + lab;
+    }
+}
+
+/// Canonicalizes a presentation name (`ns_makecanon`).
+///
+/// # Safety
+///
+/// `src` NUL-terminated; `dst` writable for `dstsize`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_makecanon(
+    src: *const c_char,
+    dst: *mut c_char,
+    dstsize: size_t,
+) -> c_int {
+    // SAFETY: null or NUL-terminated.
+    let Some(bytes) = (unsafe { crate::ffi::cstr(src) }) else {
+        return -1;
+    };
+    if dst.is_null() || dstsize == 0 {
+        return -1;
+    }
+    let need = bytes.len() + 1 + usize::from(!bytes.ends_with(b"."));
+    if need > dstsize {
+        set_errno(EMSGSIZE);
+        return -1;
+    }
+    // SAFETY: writable output.
+    let out = unsafe { core::slice::from_raw_parts_mut(dst.cast::<u8>(), dstsize) };
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i] = b.to_ascii_lowercase();
+    }
+    let mut n = bytes.len();
+    if !bytes.ends_with(b".") {
+        out[n] = b'.';
+        n += 1;
+    }
+    out[n] = 0;
+    0
+}
+
+/// Closes the global resolver (`__res_close`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn __res_close() {
+    // SAFETY: operate on the process resolver state.
+    unsafe { res_nclose(__res_state()) };
+}
+
+/// Hosts-file enumeration hooks used by older resolvers.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn _sethtent(_stayopen: c_int) {}
+
+/// Ends hosts-file enumeration (`_gethtent` companion).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn _gethtent() -> *mut crate::netdb::hostent {
+    null_mut()
+}
+
+/// Hosts-file lookup by name (`_gethtbyname`).
+///
+/// # Safety
+///
+/// `name` must be NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _gethtbyname(name: *const c_char) -> *mut crate::netdb::hostent {
+    // SAFETY: forwarded to `gethostbyname`.
+    unsafe { crate::netdb::gethostbyname(name) }
+}
+
+/// Hosts-file lookup by name and family (`_gethtbyname2`).
+///
+/// # Safety
+///
+/// `name` must be NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _gethtbyname2(
+    name: *const c_char,
+    af: c_int,
+) -> *mut crate::netdb::hostent {
+    // SAFETY: forwarded.
+    unsafe { crate::netdb::gethostbyname2(name, af) }
+}
+
+/// Hosts-file lookup by address (`_gethtbyaddr`).
+///
+/// # Safety
+///
+/// `addr` readable for `len` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _gethtbyaddr(
+    addr: *const c_void,
+    len: socklen_t,
+    typ: c_int,
+) -> *mut crate::netdb::hostent {
+    // SAFETY: forwarded.
+    unsafe { crate::netdb::gethostbyaddr(addr, len, typ) }
+}
+
+c_function_alias! {
+    "res_gethostbyname" => crate::netdb::gethostbyname,
+    "res_gethostbyname2" => crate::netdb::gethostbyname2,
+    "res_gethostbyaddr" => crate::netdb::gethostbyaddr,
+}
+
+/// Installs an optional query hook (`res_send_setqhook`).
+///
+/// # Safety
+///
+/// `hook` must be null or remain valid for the process lifetime.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_send_setqhook(_hook: *mut c_void) {}
+
+/// Installs an optional response hook (`res_send_setrhook`).
+///
+/// # Safety
+///
+/// `hook` must be null or remain valid for the process lifetime.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn res_send_setrhook(_hook: *mut c_void) {}
+
+c_data_object! {
+    /// Opcode name table (`_res_opcodes`).
+    #[allow(non_upper_case_globals)]
+    pub static mut _res_opcodes: [*const c_char; 16] = zeroed([core::ptr::null(); 16]);
+    strong = "_res_opcodes";
+    weak = [];
+}
+
+// ---- remaining libresolv print/parse ABI stubs ----
+/// Resolver helper stub (`__dn_count_labels`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __dn_count_labels(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Resolver helper stub (`__fp_nquery`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __fp_nquery(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__fp_query`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __fp_query(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__fp_resstat`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __fp_resstat(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__hostalias`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __hostalias(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__loc_aton`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __loc_aton(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Resolver helper stub (`__loc_ntoa`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __loc_ntoa(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__p_cdname`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __p_cdname(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__p_cdnname`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __p_cdnname(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__p_class`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __p_class(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+c_data_object! {
+    /// Class-symbol table for DNS printers (`__p_class_syms`).
+    #[allow(non_upper_case_globals)]
+    pub static mut __p_class_syms: *mut c_void = zeroed(core::ptr::null_mut());
+    strong = "__p_class_syms";
+    weak = [];
+}
+
+/// Resolver helper stub (`__p_fqname`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __p_fqname(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__p_fqnname`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __p_fqnname(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__p_option`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __p_option(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__p_query`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __p_query(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__p_rcode`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __p_rcode(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__p_secstodate`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __p_secstodate(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__p_time`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __p_time(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__p_type`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __p_type(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+c_data_object! {
+    /// Type-symbol table for DNS printers (`__p_type_syms`).
+    #[allow(non_upper_case_globals)]
+    pub static mut __p_type_syms: *mut c_void = zeroed(core::ptr::null_mut());
+    strong = "__p_type_syms";
+    weak = [];
+}
+
+/// Resolver helper stub (`__res_hostalias`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __res_hostalias(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__res_isourserver`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __res_isourserver(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Resolver helper stub (`__res_nameinquery`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __res_nameinquery(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Resolver helper stub (`__res_queriesmatch`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __res_queriesmatch(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Resolver helper stub (`__sym_ntop`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __sym_ntop(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__sym_ntos`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __sym_ntos(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`__sym_ston`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __sym_ston(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`inet_net_ntop`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn inet_net_ntop(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`inet_net_pton`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn inet_net_pton(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Resolver helper stub (`inet_neta`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn inet_neta(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`ns_datetosecs`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_datetosecs(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Resolver helper stub (`ns_format_ttl`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_format_ttl(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`ns_initparse`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_initparse(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Resolver helper stub (`ns_msg_getflag`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_msg_getflag(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Resolver helper stub (`ns_name_rollback`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_name_rollback(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Resolver helper stub (`ns_parse_ttl`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_parse_ttl(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Resolver helper stub (`ns_parserr`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_parserr(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Resolver helper stub (`ns_skiprr`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_skiprr(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Resolver helper stub (`ns_sprintrr`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_sprintrr(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
+}
+
+/// Resolver helper stub (`ns_sprintrrf`).
+///
+/// # Safety
+///
+/// Pointer arguments follow the BIND/libresolv contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn ns_sprintrrf(
+    _a: *mut c_void,
+    _b: *mut c_void,
+    _c: *mut c_void,
+    _d: *mut c_void,
+) -> *mut c_char {
+    set_errno(ENOSYS);
+    null_mut()
 }

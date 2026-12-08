@@ -241,6 +241,8 @@ pub const MAP_PRIVATE: c_int = 0x02;
 pub const MAP_FIXED: c_int = 0x10;
 /// The mapping is not backed by a file; `fd` is ignored and must be `-1`.
 pub const MAP_ANONYMOUS: c_int = 0x20;
+/// The mapping is a thread or process stack.
+pub const MAP_STACK: c_int = 0x20000;
 
 /// Allow `mremap` to move the mapping if it cannot grow in place.
 pub const MREMAP_MAYMOVE: c_int = 1;

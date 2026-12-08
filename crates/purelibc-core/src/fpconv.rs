@@ -488,12 +488,11 @@ impl<const N: usize> Decimal<N> {
             };
             sig = sig * 10 + digit;
         }
-        let mut sticky = self.trunc;
-        for i in int_digits..self.nd {
-            if self.d[i] != b'0' {
-                sticky = true;
-            }
-        }
+        let sticky = self.trunc
+            || self
+                .d
+                .get(int_digits..self.nd)
+                .is_some_and(|frac| frac.iter().any(|&b| b != b'0'));
         round_binary(neg, sig, exp2, sticky, fmt, mode)
     }
 }

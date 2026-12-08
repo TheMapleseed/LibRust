@@ -57,8 +57,14 @@ impl LocFile {
 
     /// Number of items in the file.
     #[inline]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.nstrings
+    }
+
+    /// The whole file image.
+    #[inline]
+    pub const fn image(&self) -> &'static [u8] {
+        self.data
     }
 
     /// Whether the file has no items.
@@ -135,6 +141,124 @@ impl LocFile {
     pub fn item_ptr(&self, index: usize) -> Option<*const u8> {
         self.tail(index).map(<[u8]>::as_ptr)
     }
+
+    /// Item index of the `LC_CTYPE` character map `name` (`wctrans`): the position of
+    /// `name` in `_NL_CTYPE_MAP_NAMES` added to `_NL_CTYPE_MAP_OFFSET`.
+    pub fn ctype_map_item(&self, name: &[u8]) -> Option<usize> {
+        let names = self.tail(ctype_item::MAP_NAMES)?;
+        let offset = self.word(ctype_item::MAP_OFFSET)? as usize;
+        let mut rest = names;
+        let mut cnt = 0usize;
+        loop {
+            let end = rest.iter().position(|&b| b == 0)?;
+            if end == 0 {
+                return None;
+            }
+            if &rest[..end] == name {
+                let item = offset.checked_add(cnt)?;
+                return (item < self.nstrings).then_some(item);
+            }
+            rest = &rest[end + 1..];
+            cnt += 1;
+        }
+    }
+
+    /// Applies the `LC_CTYPE` character map stored at item `item` to `wc`
+    /// (`towctrans`); characters outside the table map to themselves.
+    pub fn ctype_map_apply(&self, item: usize, wc: u32) -> u32 {
+        match self.tail(item) {
+            Some(table) => wctrans_table_lookup(table, wc),
+            None => wc,
+        }
+    }
+
+    /// `_NL_CTYPE_INDIGITS_MB_LEN`: number of multibyte representations per digit.
+    pub fn indigits_mb_len(&self) -> usize {
+        self.word(ctype_item::INDIGITS_MB_LEN).unwrap_or(0) as usize
+    }
+
+    /// Multibyte representation `level` of digit `digit` (`_NL_CTYPE_INDIGITS<d>_MB`).
+    pub fn indigit_mb(&self, digit: usize, level: usize) -> Option<&'static [u8]> {
+        if digit >= 10 {
+            return None;
+        }
+        let mut rest = self.tail(ctype_item::INDIGITS0_MB + digit)?;
+        for _ in 0..level {
+            let end = rest.iter().position(|&b| b == 0)?;
+            rest = &rest[end + 1..];
+        }
+        let end = rest.iter().position(|&b| b == 0)?;
+        Some(&rest[..end])
+    }
+
+    /// `_NL_CTYPE_INDIGITS_WC_LEN`: number of wide representations per digit.
+    pub fn indigits_wc_len(&self) -> usize {
+        self.word(ctype_item::INDIGITS_WC_LEN).unwrap_or(0) as usize
+    }
+
+    /// Wide representation `level` of digit `digit` (`_NL_CTYPE_INDIGITS<d>_WC`).
+    pub fn indigit_wc(&self, digit: usize, level: usize) -> Option<u32> {
+        if digit >= 10 {
+            return None;
+        }
+        let off = self.offset(ctype_item::INDIGITS0_WC + digit)?;
+        read_u32(self.data, off.checked_add(level.checked_mul(4)?)?)
+    }
+}
+
+/// `LC_CTYPE` item indices (`_NL_CTYPE_*` in glibc's `langinfo.h`).
+pub mod ctype_item {
+    /// `_NL_CTYPE_CLASS`: 384 `u16` class masks for bytes -128..=255.
+    pub const CLASS: usize = 0;
+    /// `_NL_CTYPE_TOUPPER`: 384 `i32` upper-case mappings for bytes -128..=255.
+    pub const TOUPPER: usize = 1;
+    /// `_NL_CTYPE_TOLOWER`: 384 `i32` lower-case mappings for bytes -128..=255.
+    pub const TOLOWER: usize = 3;
+    /// `_NL_CTYPE_MAP_NAMES`: NUL-separated names of the character maps.
+    pub const MAP_NAMES: usize = 11;
+    /// `_NL_CTYPE_MAP_OFFSET`: item index of the first character map.
+    pub const MAP_OFFSET: usize = 18;
+    /// `_NL_CTYPE_INDIGITS_MB_LEN`.
+    pub const INDIGITS_MB_LEN: usize = 19;
+    /// `_NL_CTYPE_INDIGITS0_MB`.
+    pub const INDIGITS0_MB: usize = 20;
+    /// `_NL_CTYPE_INDIGITS_WC_LEN`.
+    pub const INDIGITS_WC_LEN: usize = 30;
+    /// `_NL_CTYPE_INDIGITS0_WC`.
+    pub const INDIGITS0_WC: usize = 31;
+}
+
+/// Looks `wc` up in a glibc three-level character map table
+/// (`wctrans_table_lookup`); any lookup outside `table` leaves `wc` unchanged.
+pub fn wctrans_table_lookup(table: &[u8], wc: u32) -> u32 {
+    let at = |base: usize, index: u32| -> Option<u32> {
+        read_u32(table, base.checked_add((index as usize).checked_mul(4)?)?)
+    };
+    let lookup = || -> Option<u32> {
+        let shift1 = at(0, 0)?;
+        let bound = at(0, 1)?;
+        let index1 = wc.checked_shr(shift1).unwrap_or(0);
+        if index1 >= bound {
+            return None;
+        }
+        let lookup1 = at(20, index1)?;
+        if lookup1 == 0 {
+            return None;
+        }
+        let shift2 = at(0, 2)?;
+        let mask2 = at(0, 3)?;
+        let lookup2 = at(
+            lookup1 as usize,
+            wc.checked_shr(shift2).unwrap_or(0) & mask2,
+        )?;
+        if lookup2 == 0 {
+            return None;
+        }
+        let mask3 = at(0, 4)?;
+        let delta = at(lookup2 as usize, wc & mask3)?;
+        Some(wc.wrapping_add(delta))
+    };
+    lookup().unwrap_or(wc)
 }
 
 /// Normalizes a codeset name the way glibc does for locale directory names:
@@ -161,7 +285,7 @@ pub fn normalize_codeset(codeset: &[u8], out: &mut [u8]) -> usize {
             t += 1;
         }
     }
-    if digits_only && t > 0 {
+    if digits_only {
         for &b in b"iso" {
             push(b, &mut n);
         }
@@ -246,6 +370,26 @@ mod tests {
         assert_eq!(&out[..n], b"iso88591");
         let n = normalize_codeset(b"88591", &mut out);
         assert_eq!(&out[..n], b"iso88591");
+    }
+
+    #[test]
+    fn three_level_map_lookup() {
+        // shift1 = 7, bound = 1, shift2 = 3, mask2 = 0xf, mask3 = 0x7; one level-1
+        // entry at word 5 -> level 2 at byte 24 -> level 3 at byte 88.
+        let mut words = std::vec![0u32; 6 + 16 + 8];
+        words[..5].copy_from_slice(&[7, 1, 3, 0xf, 0x7]);
+        words[5] = 24;
+        // '0' = 0x30: index2 = 6, index3 = 0; map it to U+06F0.
+        words[6 + 6] = 88;
+        words[22] = 0x06f0 - 0x30;
+        let table: std::vec::Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        assert_eq!(wctrans_table_lookup(&table, 0x30), 0x06f0);
+        assert_eq!(wctrans_table_lookup(&table, 0x31), 0x31);
+        assert_eq!(wctrans_table_lookup(&table, 0x41), 0x41);
+        assert_eq!(wctrans_table_lookup(&table, 0x1_0000), 0x1_0000);
+        // Truncated tables never read out of bounds.
+        assert_eq!(wctrans_table_lookup(&table[..30], 0x30), 0x30);
+        assert_eq!(wctrans_table_lookup(&[], 0x30), 0x30);
     }
 
     #[test]

@@ -1,33 +1,56 @@
-/* Purelibc declarative C ABI header: <iconv.h> */
+/* Copyright (C) 1997-2026 Free Software Foundation, Inc.
+   This file is part of the GNU C Library.
+
+   The GNU C Library is free software; you can redistribute it and/or
+   modify it under the terms of the GNU Lesser General Public
+   License as published by the Free Software Foundation; either
+   version 2.1 of the License, or (at your option) any later version.
+
+   The GNU C Library is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   Lesser General Public License for more details.
+
+   You should have received a copy of the GNU Lesser General Public
+   License along with the GNU C Library; if not, see
+   <https://www.gnu.org/licenses/>.  */
+
 #ifndef _ICONV_H
-#define _ICONV_H
+#define _ICONV_H	1
 
-#include <bits/types.h>
+#include <features.h>
+#define __need_size_t
+#include <stddef.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
 
-/*
- * Supported encodings (case-insensitive; '-'/'_'/space ignored):
- *   UTF-8, ASCII/US-ASCII, ISO-8859-{1,2,4,5,9,10,13,14,15,16},
- *   CP1252/WINDOWS-1252, UTF-16/UTF-16BE/UTF-16LE, UTF-32/UTF-32BE/UTF-32LE
- *   (plus UCS-2/UCS-4 aliases where noted in the implementation).
- * Suffixes //IGNORE and //TRANSLIT are accepted.
- *
- * East-Asian charsets (GBK, Big5, EUC-JP, Shift_JIS, …) are intentionally
- * unsupported until real mapping tables are present; iconv_open returns
- * (iconv_t)-1 with errno=EINVAL for those names.
- */
+__BEGIN_DECLS
 
+/* Identifier for conversion method from one codeset to another.  */
 typedef void *iconv_t;
 
-iconv_t iconv_open(const char *tocode, const char *fromcode);
-size_t iconv(iconv_t cd, char **restrict inbuf, size_t *restrict inbytesleft, char **restrict outbuf, size_t *restrict outbytesleft);
-int iconv_close(iconv_t cd);
 
-#ifdef __cplusplus
-}
-#endif
+/* Free resources allocated for descriptor CD for code conversion.
 
-#endif /* _ICONV_H */
+   This function is a possible cancellation point and therefore not
+   marked with __THROW.  */
+extern int iconv_close (iconv_t __cd);
+
+/* Allocate descriptor for code conversion from codeset FROMCODE to
+   codeset TOCODE.
+
+   This function is a possible cancellation point and therefore not
+   marked with __THROW.  */
+extern iconv_t iconv_open (const char *__tocode, const char *__fromcode)
+	__attribute_malloc__ __attr_dealloc (iconv_close, 1);
+
+/* Convert at most *INBYTESLEFT bytes from *INBUF according to the
+   code conversion algorithm specified by CD and place up to
+   *OUTBYTESLEFT bytes in buffer at *OUTBUF.  */
+extern size_t iconv (iconv_t __cd, char **__restrict __inbuf,
+		     size_t *__restrict __inbytesleft,
+		     char **__restrict __outbuf,
+		     size_t *__restrict __outbytesleft);
+
+__END_DECLS
+
+#endif /* iconv.h */

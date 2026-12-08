@@ -23,10 +23,16 @@ use crate::numfmt::current_numeric_format;
 
 use crate::fenv::{current_round_mode, raise_conversion_flags};
 
-/// Legacy global sign of `lgamma(x)` / `lgammal(x)` (`signgam`).
+/// Legacy global sign of `lgamma(x)` / `lgammal(x)` (`signgam` / `__signgam`).
 #[allow(non_upper_case_globals)]
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub static mut signgam: c_int = 0;
+
+#[cfg(all(feature = "export-symbols", target_arch = "x86_64"))]
+core::arch::global_asm!(".globl __signgam", ".set __signgam, signgam");
+
+#[cfg(all(feature = "export-symbols", target_arch = "aarch64"))]
+core::arch::global_asm!(".globl __signgam", ".set __signgam, signgam");
 
 /// Platform C `wchar_t` type (`i32` on `x86_64`, `u32` on `aarch64`).
 #[cfg(target_arch = "x86_64")]
@@ -385,6 +391,44 @@ mod arch {
         from_ld(unsafe { parse_ldbl_wcstr(nptr, endptr, false) })
     }
 
+    /// glibc-internal `__wcstold_internal`: `wcstold` with a locale-grouping flag, on
+    /// `aarch64`.
+    ///
+    /// # Safety
+    ///
+    /// See [`wcstold`].
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn __wcstold_internal(
+        nptr: *const ArchWchar,
+        endptr: *mut *mut ArchWchar,
+        group: c_int,
+    ) -> uint64x2_t {
+        // SAFETY: `parse_ldbl_wcstr` honors `nptr`/`endptr` contracts.
+        from_ld(unsafe { parse_ldbl_wcstr(nptr, endptr, group != 0) })
+    }
+
+    // On aarch64, `_Float64x` / `_Float128` / `long double` share the IEEE binary128 ABI.
+    #[cfg(feature = "export-symbols")]
+    core::arch::global_asm!(
+        ".globl strtof64x",
+        ".set strtof64x, strtold",
+        ".globl strtof128",
+        ".set strtof128, strtold",
+        ".globl __strtof128_internal",
+        ".set __strtof128_internal, __strtold_internal",
+        ".globl wcstof64x",
+        ".set wcstof64x, wcstold",
+        ".globl wcstof128",
+        ".set wcstof128, wcstold",
+        ".globl __wcstof128_internal",
+        ".set __wcstof128_internal, __wcstold_internal",
+        ".globl strfromf64x",
+        ".set strfromf64x, strfroml",
+        ".globl strfromf128",
+        ".set strfromf128, strfroml",
+    );
+
     /// `long double` sign transfer (`copysignl`) on `aarch64`.
     #[allow(improper_ctypes_definitions)]
     #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
@@ -400,6 +444,11 @@ mod arch {
     }
 
     /// `strfroml` on `aarch64`: the `long double` (binary128) argument arrives in `v0`.
+    ///
+    /// # Safety
+    ///
+    /// `s` must be null with `n == 0`, or writable for `n` bytes; `format` must be
+    /// a valid NUL-terminated `strfrom` format.
     #[allow(improper_ctypes_definitions)]
     #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
     pub unsafe extern "C" fn strfroml(
@@ -507,6 +556,55 @@ mod arch {
     #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
     pub extern "C" fn ilogbl(x: uint64x2_t) -> c_int {
         mathl::ldbl_ilogb(to_ld(x))
+    }
+
+    /// `__isinfl`: 1 for +inf, -1 for -inf, else 0.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn __isinfl(x: uint64x2_t) -> c_int {
+        purelibc_core::classify::isinf_f128(to_u128(x))
+    }
+
+    /// `isinfl`: see [`__isinfl`].
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn isinfl(x: uint64x2_t) -> c_int {
+        __isinfl(x)
+    }
+
+    /// `__isnanl`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn __isnanl(x: uint64x2_t) -> c_int {
+        purelibc_core::classify::isnan_f128(to_u128(x))
+    }
+
+    /// `isnanl`: see [`__isnanl`].
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn isnanl(x: uint64x2_t) -> c_int {
+        __isnanl(x)
+    }
+
+    /// `__finitel`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn __finitel(x: uint64x2_t) -> c_int {
+        purelibc_core::classify::finite_f128(to_u128(x))
+    }
+
+    /// `finitel`: see [`__finitel`].
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn finitel(x: uint64x2_t) -> c_int {
+        __finitel(x)
+    }
+
+    /// `__signbitl`.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn __signbitl(x: uint64x2_t) -> c_int {
+        purelibc_core::classify::signbit_f128(to_u128(x))
     }
 
     /// Unbiased exponent as `long double` (`logbl`).
@@ -954,6 +1052,98 @@ mod arch {
         unsafe { write_x87(out, val) };
     }
 
+    /// `__wcstold_internal` helper for `x86_64`: like [`purelibc_wcstold_bytes`] with grouping.
+    ///
+    /// # Safety
+    ///
+    /// See [`purelibc_wcstold_bytes`].
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn purelibc_wcstold_group_bytes(
+        nptr: *const ArchWchar,
+        endptr: *mut *mut ArchWchar,
+        group: c_int,
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: caller upholds `nptr`, `endptr`, and `out` pointer validity.
+        let val = unsafe { parse_ldbl_wcstr(nptr, endptr, group != 0) };
+        // SAFETY: `out` points to 10 writable stack bytes.
+        unsafe { write_x87(out, val) };
+    }
+
+    /// `_Float128` / `strtof128` helper: writes IEEE binary128 little-endian bytes.
+    ///
+    /// # Safety
+    ///
+    /// `nptr` must be NUL-terminated; `endptr` null or writable; `out` writable for 16 bytes.
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn purelibc_strtof128_bytes(
+        nptr: *const c_char,
+        endptr: *mut *mut c_char,
+        out: *mut [u8; 16],
+    ) {
+        // SAFETY: same contract as `strtold` helpers.
+        let val = unsafe { parse_ldbl_cstr(nptr, endptr, false) };
+        let bits = purelibc_core::ldbl::to_raw_u128(val).to_le_bytes();
+        // SAFETY: `out` is writable for 16 bytes.
+        unsafe { (*out) = bits };
+    }
+
+    /// `__strtof128_internal` helper for `x86_64`.
+    ///
+    /// # Safety
+    ///
+    /// See [`purelibc_strtof128_bytes`].
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn purelibc_strtof128_group_bytes(
+        nptr: *const c_char,
+        endptr: *mut *mut c_char,
+        group: c_int,
+        out: *mut [u8; 16],
+    ) {
+        // SAFETY: same contract as `strtold` helpers.
+        let val = unsafe { parse_ldbl_cstr(nptr, endptr, group != 0) };
+        let bits = purelibc_core::ldbl::to_raw_u128(val).to_le_bytes();
+        // SAFETY: `out` is writable for 16 bytes.
+        unsafe { (*out) = bits };
+    }
+
+    /// Wide `_Float128` helper (`wcstof128`).
+    ///
+    /// # Safety
+    ///
+    /// See [`purelibc_wcstold_bytes`]; `out` must be writable for 16 bytes.
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn purelibc_wcstof128_bytes(
+        nptr: *const ArchWchar,
+        endptr: *mut *mut ArchWchar,
+        out: *mut [u8; 16],
+    ) {
+        // SAFETY: same contract as the `wcstold` helper.
+        let val = unsafe { parse_ldbl_wcstr(nptr, endptr, false) };
+        let bits = purelibc_core::ldbl::to_raw_u128(val).to_le_bytes();
+        // SAFETY: `out` is writable for 16 bytes.
+        unsafe { (*out) = bits };
+    }
+
+    /// `__wcstof128_internal` helper for `x86_64`.
+    ///
+    /// # Safety
+    ///
+    /// See [`purelibc_wcstof128_bytes`].
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub unsafe extern "C" fn purelibc_wcstof128_group_bytes(
+        nptr: *const ArchWchar,
+        endptr: *mut *mut ArchWchar,
+        group: c_int,
+        out: *mut [u8; 16],
+    ) {
+        // SAFETY: same contract as the `wcstold` helper.
+        let val = unsafe { parse_ldbl_wcstr(nptr, endptr, group != 0) };
+        let bits = purelibc_core::ldbl::to_raw_u128(val).to_le_bytes();
+        // SAFETY: `out` is writable for 16 bytes.
+        unsafe { (*out) = bits };
+    }
+
     #[cfg(feature = "export-symbols")]
     unsafe extern "C" fn purelibc_nanl_bytes(tagp: *const c_char, out: *mut [u8; 10]) {
         let tag = if tagp.is_null() {
@@ -1036,6 +1226,50 @@ mod arch {
     unsafe extern "C" fn purelibc_ilogbl_val(x: *const [u8; 10]) -> c_int {
         // SAFETY: `x` points to 10 readable bytes.
         mathl::ldbl_ilogb(unsafe { read_x87(x) })
+    }
+
+    /// The glibc words of the x87 image at `x`.
+    ///
+    /// # Safety
+    ///
+    /// `x` must point to 10 readable bytes.
+    #[cfg(feature = "export-symbols")]
+    unsafe fn x87_words(x: *const [u8; 10]) -> purelibc_core::classify::X87Words {
+        // SAFETY: per the caller.
+        purelibc_core::classify::X87Words::from_bytes(unsafe { x.read_unaligned() })
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_isinfl_val(x: *const [u8; 10]) -> c_int {
+        // SAFETY: `x` points to the caller's `long double` argument.
+        purelibc_core::classify::isinf_x87(unsafe { x87_words(x) })
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_isnanl_val(x: *const [u8; 10]) -> c_int {
+        // SAFETY: `x` points to the caller's `long double` argument.
+        purelibc_core::classify::isnan_x87(unsafe { x87_words(x) })
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_finitel_val(x: *const [u8; 10]) -> c_int {
+        // SAFETY: `x` points to the caller's `long double` argument.
+        purelibc_core::classify::finite_x87(unsafe { x87_words(x) })
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_signbitl_val(x: *const [u8; 10]) -> c_int {
+        // SAFETY: `x` points to the caller's `long double` argument.
+        purelibc_core::classify::signbit_x87(unsafe { x87_words(x) })
+    }
+
+    /// `__isnanf128`: `_Float128` is binary128 in `xmm0` on this ABI.
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn __isnanf128(x: core::arch::x86_64::__m128i) -> c_int {
+        // SAFETY: `__m128i` and `u128` are both 16 bytes of plain data.
+        let bits = unsafe { core::mem::transmute::<core::arch::x86_64::__m128i, u128>(x) };
+        purelibc_core::classify::isnan_f128(bits)
     }
 
     #[cfg(feature = "export-symbols")]
@@ -1552,7 +1786,37 @@ mod arch {
         lroundl => purelibc_lroundl_val,
         llroundl => purelibc_llroundl_val,
         ilogbl => purelibc_ilogbl_val,
+        isinfl => purelibc_isinfl_val,
+        __isinfl => purelibc_isinfl_val,
+        isnanl => purelibc_isnanl_val,
+        __isnanl => purelibc_isnanl_val,
+        finitel => purelibc_finitel_val,
+        __finitel => purelibc_finitel_val,
+        __signbitl => purelibc_signbitl_val,
     );
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" {
+        fn isinfl();
+        fn __isinfl();
+        fn isnanl();
+        fn __isnanl();
+        fn finitel();
+        fn __finitel();
+        fn __signbitl();
+    }
+
+    #[cfg(feature = "export-symbols")]
+    #[used]
+    static KEEP_X87_CLASSIFY: [crate::KeepSym; 7] = [
+        crate::KeepSym(isinfl as *const ()),
+        crate::KeepSym(__isinfl as *const ()),
+        crate::KeepSym(isnanl as *const ()),
+        crate::KeepSym(__isnanl as *const ()),
+        crate::KeepSym(finitel as *const ()),
+        crate::KeepSym(__finitel as *const ()),
+        crate::KeepSym(__signbitl as *const ()),
+    ];
 
     x86_ldbl_ptr_out!(
         scalblnl => purelibc_scalblnl_bytes,
@@ -1593,14 +1857,14 @@ mod arch {
         "fld tbyte ptr [rsp]",
         "add rsp, 24",
         "ret",
-        // glibc-internal `__strtold_internal(nptr, endptr, group)`: the group flag
-        // (rdx) is ignored, so the body is identical to `strtold`.
+        // glibc-internal `__strtold_internal(nptr, endptr, group)`: rdi, rsi and
+        // the group flag in edx pass through; rcx receives the result buffer.
         ".globl __strtold_internal",
         ".type __strtold_internal,@function",
         "__strtold_internal:",
         "sub rsp, 24",
-        "lea rdx, [rsp]",
-        "call {strtold_bytes}",
+        "lea rcx, [rsp]",
+        "call {strtold_group_bytes}",
         "fld tbyte ptr [rsp]",
         "add rsp, 24",
         "ret",
@@ -1611,6 +1875,61 @@ mod arch {
         "lea rdx, [rsp]",
         "call {wcstold_bytes}",
         "fld tbyte ptr [rsp]",
+        "add rsp, 24",
+        "ret",
+        ".globl __wcstold_internal",
+        ".type __wcstold_internal,@function",
+        "__wcstold_internal:",
+        "sub rsp, 24",
+        "lea rcx, [rsp]",
+        "call {wcstold_group_bytes}",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 24",
+        "ret",
+        // `_Float64x` is the 80-bit x87 format on this ABI.
+        ".globl strtof64x",
+        ".set strtof64x, strtold",
+        ".globl wcstof64x",
+        ".set wcstof64x, wcstold",
+        // `_Float128` returns in xmm0/xmm1 (System V).
+        ".globl strtof128",
+        ".type strtof128,@function",
+        "strtof128:",
+        "sub rsp, 24",
+        "lea rdx, [rsp]",
+        "call {strtof128_bytes}",
+        "movsd xmm0, qword ptr [rsp]",
+        "movsd xmm1, qword ptr [rsp + 8]",
+        "add rsp, 24",
+        "ret",
+        ".globl __strtof128_internal",
+        ".type __strtof128_internal,@function",
+        "__strtof128_internal:",
+        "sub rsp, 24",
+        "lea rcx, [rsp]",
+        "call {strtof128_group_bytes}",
+        "movsd xmm0, qword ptr [rsp]",
+        "movsd xmm1, qword ptr [rsp + 8]",
+        "add rsp, 24",
+        "ret",
+        ".globl wcstof128",
+        ".type wcstof128,@function",
+        "wcstof128:",
+        "sub rsp, 24",
+        "lea rdx, [rsp]",
+        "call {wcstof128_bytes}",
+        "movsd xmm0, qword ptr [rsp]",
+        "movsd xmm1, qword ptr [rsp + 8]",
+        "add rsp, 24",
+        "ret",
+        ".globl __wcstof128_internal",
+        ".type __wcstof128_internal,@function",
+        "__wcstof128_internal:",
+        "sub rsp, 24",
+        "lea rcx, [rsp]",
+        "call {wcstof128_group_bytes}",
+        "movsd xmm0, qword ptr [rsp]",
+        "movsd xmm1, qword ptr [rsp + 8]",
         "add rsp, 24",
         "ret",
         ".globl nanl",
@@ -1678,6 +1997,11 @@ mod arch {
         strtold_bytes = sym purelibc_strtold_bytes,
         strtold_group_bytes = sym purelibc_strtold_group_bytes,
         wcstold_bytes = sym purelibc_wcstold_bytes,
+        wcstold_group_bytes = sym purelibc_wcstold_group_bytes,
+        strtof128_bytes = sym purelibc_strtof128_bytes,
+        strtof128_group_bytes = sym purelibc_strtof128_group_bytes,
+        wcstof128_bytes = sym purelibc_wcstof128_bytes,
+        wcstof128_group_bytes = sym purelibc_wcstof128_group_bytes,
         nanl_bytes = sym purelibc_nanl_bytes,
         fmal_bytes = sym purelibc_fmal_bytes,
         remquol_bytes = sym purelibc_remquol_bytes,
@@ -1762,6 +2086,8 @@ mod arch {
         ".globl copysignl",
         ".globl copysignf64x",
         ".globl strfroml",
+        ".globl strfromf64x",
+        ".globl strfromf128",
         ".globl fabsl",
         ".globl scalbnl",
         ".globl ldexpl",
@@ -1769,6 +2095,9 @@ mod arch {
         // TS 18661 `_Float64x` is `long double` on this ABI.
         ".set copysignf64x, purelibc_copysignl",
         ".set strfroml, purelibc_strfroml",
+        // `_Float64x` / `_Float128` strfrom share the long-double formatter here.
+        ".set strfromf64x, purelibc_strfroml",
+        ".set strfromf128, purelibc_strfroml",
         ".set fabsl, purelibc_fabsl",
         ".set scalbnl, purelibc_scalbnl",
         ".set ldexpl, purelibc_scalbnl",

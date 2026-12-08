@@ -36,8 +36,8 @@ const FUTEX_CLOCK_REALTIME: usize = 256;
 /// Match any bit in `FUTEX_WAIT_BITSET`.
 const FUTEX_BITSET_MATCH_ANY: usize = 0xffff_ffff;
 
-/// POSIX semaphore object (`sem_t`).
-#[repr(C)]
+/// POSIX semaphore object (`sem_t`, aligned as glibc's `long int __align`).
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct sem_t {
     /// Internal atomic words: `[0]` = count (sign bit indicates waiters), `[1]` = waiter count, `[2]` = private flag.
@@ -118,13 +118,18 @@ fn futex_wait_abs(
     expected: i32,
     priv_flag: usize,
     abs_timeout: *const timespec,
+    clock_realtime: bool,
 ) -> isize {
+    let mut op = FUTEX_WAIT_BITSET | priv_flag;
+    if clock_realtime {
+        op |= FUTEX_CLOCK_REALTIME;
+    }
     // SAFETY: `word` is valid aligned `i32`, `abs_timeout` is null or validated by kernel.
     unsafe {
         syscall_cp(
             nr::FUTEX,
             (word as *const c_int) as usize,
-            FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME | priv_flag,
+            op,
             expected as isize as usize,
             abs_timeout as usize,
             0,
@@ -222,13 +227,16 @@ pub unsafe extern "C" fn sem_trywait(sem: *mut sem_t) -> c_int {
     }
 }
 
-/// Locks semaphore `sem` with optional absolute `CLOCK_REALTIME` deadline (`sem_timedwait(3)`).
+/// Locks semaphore `sem` with an optional absolute deadline on `clock_realtime`.
 ///
 /// # Safety
 ///
 /// `sem` must point to an initialized `sem_t`; `abs_timeout` must be null or valid for reads.
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn sem_timedwait(sem: *mut sem_t, abs_timeout: *const timespec) -> c_int {
+unsafe fn sem_wait_abs(
+    sem: *mut sem_t,
+    abs_timeout: *const timespec,
+    clock_realtime: bool,
+) -> c_int {
     pthread_testcancel();
     if sem.is_null() {
         set_errno(EINVAL);
@@ -283,7 +291,13 @@ pub unsafe extern "C" fn sem_timedwait(sem: *mut sem_t, abs_timeout: *const time
         {
             continue;
         }
-        let raw = futex_wait_abs(&s.__val[0], i32::MIN, priv_flag, abs_timeout);
+        let raw = futex_wait_abs(
+            &s.__val[0],
+            i32::MIN,
+            priv_flag,
+            abs_timeout,
+            clock_realtime,
+        );
         if raw < 0 {
             let err = -raw as c_int;
             if err == ETIMEDOUT || err == EINVAL {
@@ -298,6 +312,41 @@ pub unsafe extern "C" fn sem_timedwait(sem: *mut sem_t, abs_timeout: *const time
     unsafe { __purelibc_cleanup_pop(&mut cleanup, 0) };
     waiters_at.fetch_sub(1, Ordering::SeqCst);
     rc
+}
+
+/// Locks semaphore `sem` with optional absolute `CLOCK_REALTIME` deadline (`sem_timedwait(3)`).
+///
+/// # Safety
+///
+/// `sem` must point to an initialized `sem_t`; `abs_timeout` must be null or valid for reads.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sem_timedwait(sem: *mut sem_t, abs_timeout: *const timespec) -> c_int {
+    // SAFETY: forwarded under this function's contract.
+    unsafe { sem_wait_abs(sem, abs_timeout, true) }
+}
+
+/// Locks semaphore `sem` with an absolute deadline on `clock_id` (`sem_clockwait(3)`).
+///
+/// # Safety
+///
+/// `sem` must point to an initialized `sem_t`; `abstime` must be valid for reads.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sem_clockwait(
+    sem: *mut sem_t,
+    clock_id: crate::types::clockid_t,
+    abstime: *const timespec,
+) -> c_int {
+    use crate::time::{CLOCK_MONOTONIC, CLOCK_REALTIME};
+    if clock_id != CLOCK_REALTIME && clock_id != CLOCK_MONOTONIC {
+        set_errno(EINVAL);
+        return -1;
+    }
+    if abstime.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: forwarded under this function's contract.
+    unsafe { sem_wait_abs(sem, abstime, clock_id == CLOCK_REALTIME) }
 }
 
 /// Locks semaphore `sem`, blocking until available (`sem_wait(3)`).

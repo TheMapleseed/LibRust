@@ -17,33 +17,15 @@
 #ifndef internal_function
 # define internal_function
 #endif
-#ifndef libc_hidden_proto
-# define libc_hidden_proto(...)
-#endif
-#ifndef libc_hidden_def
-# define libc_hidden_def(...)
-#endif
-#ifndef libc_hidden_weak
-# define libc_hidden_weak(...)
-#endif
-#ifndef libc_hidden_ver
-# define libc_hidden_ver(...)
-#endif
-#ifndef libc_hidden_data_proto
-# define libc_hidden_data_proto(...)
-#endif
-#ifndef libc_hidden_data_def
-# define libc_hidden_data_def(...)
-#endif
-#ifndef libc_hidden_builtin_def
-# define libc_hidden_builtin_def(...)
-#endif
-#ifndef hidden_proto
-# define hidden_proto(...)
-#endif
-#ifndef hidden_def
-# define hidden_def(...)
-#endif
+/* Do not predefine libc_hidden_* / hidden_*: many string/wcsmbs tests
+ * `#define` them empty before including glibc implementation sources, and
+ * `-Werror` rejects the redefinition. Support objects get the real macros
+ * from glibc's `-include libc-symbols.h`. */
+
+/* Thread-local destructor registration (Itanium C++ ABI / glibc). */
+int __cxa_thread_atexit_impl (void (*__func) (void *), void *__obj,
+			      void *__dso_handle);
+extern void *__dso_handle __attribute__ ((__weak__));
 
 /* glibc's internal errno setter (`errno` comes from the includer's <errno.h>). */
 #ifndef __set_errno

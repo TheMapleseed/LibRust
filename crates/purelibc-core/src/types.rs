@@ -220,6 +220,13 @@ pub struct siginfo_t {
     pub _fields: [u64; 14],
 }
 
+impl siginfo_t {
+    /// Sending process of a `kill`/`tgkill`/`sigqueue`/`SIGCHLD` signal (`si_pid`).
+    pub const fn si_pid(&self) -> c_int {
+        self._fields[0] as u32 as c_int
+    }
+}
+
 /// Signal notification value (`union sigval`).
 #[repr(C)]
 #[derive(Clone, Copy)]

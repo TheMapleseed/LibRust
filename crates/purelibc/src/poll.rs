@@ -67,6 +67,10 @@ pub unsafe extern "C" fn poll(fds: *mut pollfd, nfds: nfds_t, timeout: c_int) ->
     unsafe { ppoll(fds, nfds, &ts, core::ptr::null()) }
 }
 
+c_function_alias! {
+    "__poll" => poll,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

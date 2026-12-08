@@ -1,6 +1,9 @@
 //! Standard buffered I/O (`<stdio.h>`).
 
 pub mod ext;
+pub(crate) mod fx;
+pub mod iofile;
+pub mod libio;
 pub mod printf;
 pub mod scanf;
 
@@ -11,7 +14,7 @@ use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use pure_syscall::{nr, syscall4, syscall5};
 use purelibc_core::fcntl::{F_APPEND, F_READ, F_WRITE, parse_fopen_mode};
 
-use crate::errno::{EBADF, EINVAL, EISDIR, ENOMEM, EOVERFLOW, get_errno, set_errno};
+use crate::errno::{EBADF, EINVAL, EISDIR, ENOMEM, EOVERFLOW, ESPIPE, get_errno, set_errno};
 use crate::fcntl::{
     AT_FDCWD, F_GETFL, F_SETFL, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, fcntl, openat_raw,
 };
@@ -19,9 +22,14 @@ use crate::ffi::{SyncCell, cstr};
 use crate::malloc::{free, malloc, realloc};
 use crate::string::memcpy;
 use crate::sync::SpinLock;
-use crate::types::{off_t, size_t};
+use crate::types::{mbstate_t, off_t, size_t, ssize_t};
 use crate::unistd::{
     SEEK_CUR, SEEK_END, SEEK_SET, close, gettid, lseek, read, rmdir, unlink, write,
+};
+use iofile::{
+    IO_CURRENTLY_PUTTING, IO_EOF_SEEN, IO_ERR_SEEN, IO_IN_BACKUP, IO_IS_APPENDING, IO_IS_FILEBUF,
+    IO_LINE_BUF, IO_LINKED, IO_MAGIC, IO_NO_READS, IO_NO_WRITES, IO_UNBUFFERED, IO_USER_BUF,
+    IoFile,
 };
 
 /// End-of-file sentinel (`EOF`).
@@ -42,14 +50,61 @@ const F_OWNED_BUF: u32 = 0x0080;
 const F_MEM: u32 = 0x0100;
 const F_MEM_GROW: u32 = 0x0200;
 const F_WMEM: u32 = 0x0400;
+const F_COOKIE: u32 = 0x0800;
+
+/// Cookie I/O callbacks (`cookie_io_functions_t` / `_IO_cookie_io_functions_t`).
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct cookie_io_functions_t {
+    /// Read up to `nbytes` into `buf`; return bytes read.
+    pub read: Option<
+        unsafe extern "C" fn(cookie: *mut c_void, buf: *mut c_char, nbytes: size_t) -> ssize_t,
+    >,
+    /// Write `nbytes` from `buf`; return bytes written (0 on error).
+    pub write: Option<
+        unsafe extern "C" fn(cookie: *mut c_void, buf: *const c_char, nbytes: size_t) -> ssize_t,
+    >,
+    /// Seek/tell via `*pos` and `whence`; return 0 on success.
+    pub seek:
+        Option<unsafe extern "C" fn(cookie: *mut c_void, pos: *mut off_t, whence: c_int) -> c_int>,
+    /// Close the cookie; return 0 on success.
+    pub close: Option<unsafe extern "C" fn(cookie: *mut c_void) -> c_int>,
+}
+
+impl cookie_io_functions_t {
+    const fn empty() -> Self {
+        Self {
+            read: None,
+            write: None,
+            seek: None,
+            close: None,
+        }
+    }
+}
+
+/// Stream position (`fpos_t` / `fpos64_t`, glibc `struct _G_fpos_t`).
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct fpos_t {
+    /// File offset.
+    pub __pos: off_t,
+    /// Multibyte conversion state of a wide-oriented stream.
+    pub __state: mbstate_t,
+}
 
 /// Must cover `FileScan` multi-byte unget (float/`inf`/`nan` rewind).
 const UNGET_CAP: usize = 64;
 const MAX_OPEN_FILES: usize = 256;
 
 /// Buffered I/O stream (`FILE`).
+///
+/// Starts with glibc's public `struct _IO_FILE` ([`IoFile`]); the rest is
+/// private to purelibc and is the authoritative stream state.
 #[repr(C)]
 pub struct FILE {
+    io: IoFile,
     fd: c_int,
     flags: u32,
     buf_mode: c_int,
@@ -68,18 +123,66 @@ pub struct FILE {
     mem_pos: usize,
     mem_user_bufp: *mut *mut c_char,
     mem_user_sizep: *mut size_t,
+    cookie: *mut c_void,
+    cookie_io: cookie_io_functions_t,
     lock_owner: AtomicI32,
     lock_depth: AtomicU32,
     /// Saved `pthread` cancel state while this thread owns the lock (depth 1).
     lock_cancel_prev: AtomicI32,
+    /// Nesting depth of purelibc stdio operations on this stream. The public
+    /// window is read back when it rises from 0 and republished when it
+    /// returns to 0.
+    op_depth: u32,
+    /// Read window `[rpos, rlen)` is published in `io` starting at `pub_rpos`.
+    pub_read: bool,
+    /// Write window `[wpos, buf_cap)` is published in `io` starting at `pub_wpos`.
+    pub_write: bool,
+    pub_rpos: usize,
+    pub_wpos: usize,
 }
 
 // SAFETY: `FILE` fields are synchronized via `flockfile`/`funlockfile` reentrant locks.
 unsafe impl Sync for FILE {}
 
+/// glibc `_flags` value describing a stream with private `flags`.
+const fn public_flags(flags: u32, buf_mode: c_int, last_op: u8, user_buf: bool) -> u32 {
+    let mut v = IO_MAGIC | IO_LINKED;
+    if user_buf {
+        v |= IO_USER_BUF;
+    }
+    if buf_mode == _IONBF {
+        v |= IO_UNBUFFERED;
+    } else if buf_mode == _IOLBF {
+        v |= IO_LINE_BUF;
+    }
+    if (flags & F_READ) == 0 {
+        v |= IO_NO_READS;
+    }
+    if (flags & F_WRITE) == 0 {
+        v |= IO_NO_WRITES;
+    }
+    if (flags & F_EOF) != 0 {
+        v |= IO_EOF_SEEN;
+    }
+    if (flags & F_ERR) != 0 {
+        v |= IO_ERR_SEEN;
+    }
+    if last_op == 2 {
+        v |= IO_CURRENTLY_PUTTING;
+    }
+    if (flags & F_APPEND) != 0 {
+        v |= IO_IS_APPENDING;
+    }
+    if (flags & F_MEM) == 0 && (flags & F_COOKIE) == 0 {
+        v |= IO_IS_FILEBUF;
+    }
+    v
+}
+
 impl FILE {
     const fn new_std(fd: c_int, flags: u32, buf_mode: c_int, buf: *mut u8, cap: usize) -> Self {
         Self {
+            io: IoFile::new(fd, public_flags(flags, buf_mode, 0, false)),
             fd,
             flags: flags | F_PERM,
             buf_mode,
@@ -98,10 +201,120 @@ impl FILE {
             mem_pos: 0,
             mem_user_bufp: null_mut(),
             mem_user_sizep: null_mut(),
+            cookie: null_mut(),
+            cookie_io: cookie_io_functions_t::empty(),
             lock_owner: AtomicI32::new(0),
             lock_depth: AtomicU32::new(0),
             lock_cancel_prev: AtomicI32::new(0),
+            op_depth: 0,
+            pub_read: false,
+            pub_write: false,
+            pub_rpos: 0,
+            pub_wpos: 0,
         }
+    }
+
+    /// Begins a purelibc operation: takes back the window positions and
+    /// indicator bits that inline C code may have changed.
+    pub(crate) fn enter(&mut self) {
+        if self.op_depth == 0 {
+            self.absorb();
+        }
+        self.op_depth += 1;
+    }
+
+    /// Ends a purelibc operation: republishes the window for inline C code.
+    pub(crate) fn leave(&mut self) {
+        self.op_depth = self.op_depth.saturating_sub(1);
+        if self.op_depth == 0 {
+            self.publish();
+        }
+    }
+
+    fn absorb(&mut self) {
+        let base = self.buf.addr();
+        if self.pub_read {
+            let p = self.io.read_ptr.addr();
+            if p < base + self.pub_rpos || p > base + self.rlen {
+                iofile::stream_corrupted();
+            }
+            self.rpos = p - base;
+        }
+        if self.pub_write {
+            let p = self.io.write_ptr.addr();
+            if p < base + self.pub_wpos || p > base + self.buf_cap {
+                iofile::stream_corrupted();
+            }
+            self.wpos = p - base;
+        }
+        let ind = (self.io.flags as u32) & (IO_EOF_SEEN | IO_ERR_SEEN);
+        self.flags = (self.flags & !(F_EOF | F_ERR))
+            | if ind & IO_EOF_SEEN != 0 { F_EOF } else { 0 }
+            | if ind & IO_ERR_SEEN != 0 { F_ERR } else { 0 };
+    }
+
+    /// Writes the public view of the private state. Only byte-oriented,
+    /// descriptor-backed buffered streams get non-empty windows; everything
+    /// else is served through `__uflow` / `__overflow`.
+    fn publish(&mut self) {
+        let mem = (self.flags & F_MEM) != 0;
+        let buffered = !mem && !self.buf.is_null() && self.buf_mode != _IONBF;
+        let bytes = self.orient <= 0;
+        self.io.flags = public_flags(
+            self.flags,
+            self.buf_mode,
+            self.last_op,
+            !(mem || self.buf.is_null() || (self.flags & F_OWNED_BUF) != 0),
+        ) as c_int;
+        self.io.fileno = self.fd;
+        if self.unget_len > 0 {
+            self.io.flags |= IO_IN_BACKUP as c_int;
+        }
+        self.io.mode = c_int::from(self.orient);
+        self.io.lock = (&raw const self.lock_owner).cast_mut().cast();
+        if !buffered {
+            self.io.buf_base = null_mut();
+            self.io.buf_end = null_mut();
+            self.io.close_windows(null_mut());
+            self.pub_read = false;
+            self.pub_write = false;
+            return;
+        }
+        let buf = self.buf;
+        self.io.buf_base = buf;
+        self.io.buf_end = buf.wrapping_add(self.buf_cap);
+        self.io.close_windows(buf);
+        self.pub_read = bytes
+            && self.last_op == 1
+            && self.unget_len == 0
+            && (self.flags & (F_READ | F_EOF)) == F_READ
+            && self.rpos <= self.rlen
+            && self.rlen <= self.buf_cap;
+        if self.pub_read {
+            self.io.read_ptr = buf.wrapping_add(self.rpos);
+            self.io.read_end = buf.wrapping_add(self.rlen);
+            self.pub_rpos = self.rpos;
+        }
+        if self.last_op == 2 && self.wpos <= self.buf_cap {
+            self.io.write_ptr = buf.wrapping_add(self.wpos);
+            self.io.write_end = self.io.write_ptr;
+        }
+        self.pub_write = bytes
+            && self.last_op == 2
+            && self.buf_mode == _IOFBF
+            && (self.flags & F_WRITE) != 0
+            && self.wpos <= self.buf_cap;
+        if self.pub_write {
+            self.io.write_end = buf.wrapping_add(self.buf_cap);
+            self.pub_wpos = self.wpos;
+        }
+    }
+
+    /// Forgets any published window (fork child, where the operation that
+    /// owned it no longer exists).
+    fn reset_public(&mut self) {
+        self.op_depth = 0;
+        self.publish();
     }
 
     fn disable_cancel_for_lock(&self) {
@@ -114,7 +327,48 @@ impl FILE {
         crate::pthread::cancel_restore(prev);
     }
 
-    pub(crate) fn lock(&self) {
+    /// Locks the stream and begins an operation on it.
+    pub(crate) fn lock(&mut self) {
+        self.lock_raw();
+        self.enter();
+    }
+
+    /// Ends an operation and unlocks the stream.
+    pub(crate) fn unlock(&mut self) {
+        self.leave();
+        self.unlock_raw();
+    }
+
+    /// Whether the error indicator is set.
+    pub(crate) fn has_error(&self) -> bool {
+        (self.flags & F_ERR) != 0
+    }
+
+    /// Clears the error indicator and reports whether it was set, so a reader
+    /// can tell a new error from an old one (glibc's `old_error` idiom).
+    pub(crate) fn take_error(&mut self) -> bool {
+        let old = self.has_error();
+        self.flags &= !F_ERR;
+        old
+    }
+
+    /// Sets the error indicator again if `old` (from [`FILE::take_error`]) was set.
+    pub(crate) fn merge_error(&mut self, old: bool) {
+        if old {
+            self.flags |= F_ERR;
+        }
+    }
+
+    fn try_lock(&mut self) -> bool {
+        if self.try_lock_raw() {
+            self.enter();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn lock_raw(&self) {
         let tid = gettid().max(1);
         if self.lock_owner.load(Ordering::Relaxed) == tid {
             self.lock_depth.fetch_add(1, Ordering::Relaxed);
@@ -132,7 +386,7 @@ impl FILE {
         self.lock_depth.store(1, Ordering::Relaxed);
     }
 
-    fn try_lock(&self) -> bool {
+    fn try_lock_raw(&self) -> bool {
         let tid = gettid().max(1);
         if self.lock_owner.load(Ordering::Relaxed) == tid {
             self.lock_depth.fetch_add(1, Ordering::Relaxed);
@@ -152,7 +406,7 @@ impl FILE {
         }
     }
 
-    pub(crate) fn unlock(&self) {
+    fn unlock_raw(&self) {
         let depth = self.lock_depth.load(Ordering::Relaxed);
         if depth > 1 {
             self.lock_depth.store(depth - 1, Ordering::Relaxed);
@@ -261,6 +515,20 @@ pub static mut stdout: *mut FILE = STDOUT_FILE.as_ptr();
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub static mut stderr: *mut FILE = STDERR_FILE.as_ptr();
 
+// glibc's `_IO_2_1_std{in,out,err}_` are the FILE objects themselves (not pointers).
+#[cfg(feature = "export-symbols")]
+core::arch::global_asm!(
+    ".globl _IO_2_1_stdin_",
+    ".set _IO_2_1_stdin_, {}",
+    ".globl _IO_2_1_stdout_",
+    ".set _IO_2_1_stdout_, {}",
+    ".globl _IO_2_1_stderr_",
+    ".set _IO_2_1_stderr_, {}",
+    sym STDIN_FILE,
+    sym STDOUT_FILE,
+    sym STDERR_FILE,
+);
+
 struct StreamRegistry {
     slots: [usize; MAX_OPEN_FILES],
     len: usize,
@@ -314,9 +582,10 @@ pub(crate) unsafe fn unlock_for_fork() {
     }
 }
 
-fn reset_file_lock(f: &FILE) {
+fn reset_file_lock(f: &mut FILE) {
     f.lock_depth.store(0, Ordering::Release);
     f.lock_owner.store(0, Ordering::Release);
+    f.reset_public();
 }
 
 /// Clears inherited per-`FILE` lock ownership in the fork child (sole thread).
@@ -326,9 +595,9 @@ fn reset_file_lock(f: &FILE) {
 pub(crate) fn reset_file_locks_after_fork() {
     // SAFETY: standard streams are never freed.
     unsafe {
-        reset_file_lock(&*STDIN_FILE.as_ptr());
-        reset_file_lock(&*STDOUT_FILE.as_ptr());
-        reset_file_lock(&*STDERR_FILE.as_ptr());
+        reset_file_lock(&mut *STDIN_FILE.as_ptr());
+        reset_file_lock(&mut *STDOUT_FILE.as_ptr());
+        reset_file_lock(&mut *STDERR_FILE.as_ptr());
     }
     let reg = STREAMS.lock();
     for &addr in reg.slots.iter().take(reg.len) {
@@ -337,7 +606,7 @@ pub(crate) fn reset_file_locks_after_fork() {
         }
         let f = core::ptr::with_exposed_provenance_mut::<FILE>(addr);
         // SAFETY: entry remains registered while `STREAMS` is held; child is sole thread.
-        unsafe { reset_file_lock(&*f) };
+        unsafe { reset_file_lock(&mut *f) };
     }
 }
 
@@ -414,6 +683,80 @@ pub(crate) fn flush_all_streams() -> c_int {
     rc
 }
 
+/// glibc's `_IO_unbuffer_all` step for one locked stream: a stream that has
+/// been used (has an orientation) loses its buffer, and every stream is
+/// fixed to byte orientation so the wide functions can no longer claim it.
+fn unbuffer_locked(f: &mut FILE) {
+    if f.buf_mode != _IONBF && f.orient != 0 {
+        if (f.flags & F_OWNED_BUF) != 0 && !f.buf.is_null() {
+            // SAFETY: an owned buffer came from `malloc` and is dropped here.
+            unsafe { free(f.buf.cast()) };
+            f.flags &= !F_OWNED_BUF;
+        }
+        f.buf = null_mut();
+        f.buf_cap = 0;
+        f.buf_mode = _IONBF;
+        f.rpos = 0;
+        f.rlen = 0;
+        f.wpos = 0;
+    }
+    f.orient = -1;
+}
+
+/// Applies [`unbuffer_locked`] to the standard streams and every registered
+/// stream, with the same lock discipline as [`flush_all_streams`].
+fn unbuffer_all_streams() {
+    // SAFETY: the standard stream pointers are set once at startup.
+    for std_stream in unsafe { [stdin, stdout, stderr] } {
+        // SAFETY: the standard streams are never freed.
+        unsafe {
+            (*std_stream).lock();
+            unbuffer_locked(&mut *std_stream);
+            (*std_stream).unlock();
+        }
+    }
+    let mut snap = [0usize; MAX_OPEN_FILES];
+    let mut snap_len = 0usize;
+    {
+        let reg = STREAMS.lock();
+        for &addr in reg.slots.iter().take(reg.len) {
+            if addr != 0 && snap_len < MAX_OPEN_FILES {
+                snap[snap_len] = addr;
+                snap_len += 1;
+            }
+        }
+    }
+    for &addr in &snap[..snap_len] {
+        let f = {
+            let reg = STREAMS.lock();
+            if !reg.slots.iter().take(reg.len).any(|&a| a == addr) {
+                continue;
+            }
+            let f = core::ptr::with_exposed_provenance_mut::<FILE>(addr);
+            // SAFETY: still registered; `try_lock` avoids ABBA with `fclose`.
+            if unsafe { !(*f).try_lock() } {
+                continue;
+            }
+            f
+        };
+        // SAFETY: `f` is locked above, so `fclose` cannot free it meanwhile.
+        unsafe {
+            unbuffer_locked(&mut *f);
+            (*f).unlock();
+        }
+    }
+}
+
+/// GNU `fcloseall`: like glibc's `_IO_cleanup`, flushes every stream and then
+/// unbuffers them (it does not close them). Returns 0, or `EOF` when a flush
+/// failed.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn fcloseall() -> c_int {
+    let rc = flush_all_streams();
+    unbuffer_all_streams();
+    rc
+}
+
 /// Parses fopen mode string -> `(stream_flags, open_flags)`.
 unsafe fn parse_mode(mode: *const c_char) -> Option<(u32, c_int)> {
     // SAFETY: `mode` is null or NUL-terminated per caller's contract.
@@ -438,6 +781,27 @@ unsafe fn write_all_fd(fd: c_int, mut buf: *const u8, mut len: usize) -> bool {
         // SAFETY: `0 < n <= len`.
         buf = unsafe { buf.add(n as usize) };
         len -= n as usize;
+    }
+    true
+}
+
+unsafe fn write_all_cookie(f: &FILE, mut buf: *const u8, mut len: usize) -> bool {
+    let Some(write_fn) = f.cookie_io.write else {
+        return false;
+    };
+    while len > 0 {
+        // SAFETY: cookie write contract; `buf` has `len` readable bytes.
+        let n = unsafe { write_fn(f.cookie, buf.cast(), len) };
+        if n <= 0 {
+            return false;
+        }
+        let n = n as usize;
+        if n > len {
+            return false;
+        }
+        // SAFETY: `0 < n <= len`.
+        buf = unsafe { buf.add(n) };
+        len -= n;
     }
     true
 }
@@ -476,8 +840,14 @@ unsafe fn flush_unlocked(f: &mut FILE) -> c_int {
     }
 
     if f.last_op == 2 && f.wpos > 0 {
-        // SAFETY: `f.buf` has `f.wpos` valid buffered bytes.
-        let ok = unsafe { write_all_fd(f.fd, f.buf, f.wpos) };
+        // SAFETY: `f.buf` has `f.wpos` valid buffered bytes for cookie or fd write.
+        let ok = unsafe {
+            if (f.flags & F_COOKIE) != 0 {
+                write_all_cookie(f, f.buf, f.wpos)
+            } else {
+                write_all_fd(f.fd, f.buf, f.wpos)
+            }
+        };
         f.wpos = 0;
         if !ok {
             f.flags |= F_ERR;
@@ -485,8 +855,19 @@ unsafe fn flush_unlocked(f: &mut FILE) -> c_int {
         }
     } else if f.last_op == 1 {
         let unread = f.rlen - f.rpos + usize::from(f.unget_len);
-        if unread > 0 && f.fd >= 0 {
-            let _ = lseek(f.fd, -(unread as off_t), SEEK_CUR);
+        if unread > 0 {
+            if (f.flags & F_COOKIE) != 0 {
+                if let Some(seek_fn) = f.cookie_io.seek {
+                    let mut pos = -(unread as off_t);
+                    // SAFETY: cookie seek with relative rewind of unread bytes.
+                    if unsafe { seek_fn(f.cookie, &raw mut pos, SEEK_CUR) } != 0 {
+                        f.flags |= F_ERR;
+                        return EOF;
+                    }
+                }
+            } else if f.fd >= 0 {
+                let _ = lseek(f.fd, -(unread as off_t), SEEK_CUR);
+            }
         }
         f.rpos = 0;
         f.rlen = 0;
@@ -579,10 +960,20 @@ pub(crate) unsafe fn fgetc_unlocked_inner(f: &mut FILE) -> c_int {
     if f.buf_mode == _IONBF || f.buf.is_null() {
         let mut byte = 0u8;
         loop {
-            // SAFETY: `byte` is 1 writable byte.
-            let n = unsafe { read(f.fd, (&raw mut byte).cast(), 1) };
+            let n = if (f.flags & F_COOKIE) != 0 {
+                let Some(read_fn) = f.cookie_io.read else {
+                    f.flags |= F_ERR;
+                    set_errno(EBADF);
+                    return EOF;
+                };
+                // SAFETY: cookie read into one stack byte.
+                unsafe { read_fn(f.cookie, (&raw mut byte).cast(), 1) }
+            } else {
+                // SAFETY: `byte` is 1 writable byte.
+                unsafe { read(f.fd, (&raw mut byte).cast(), 1) }
+            };
             if n < 0 {
-                if get_errno() == crate::errno::EINTR {
+                if (f.flags & F_COOKIE) == 0 && get_errno() == crate::errno::EINTR {
                     continue;
                 }
                 f.flags |= F_ERR;
@@ -596,10 +987,20 @@ pub(crate) unsafe fn fgetc_unlocked_inner(f: &mut FILE) -> c_int {
         }
     }
     loop {
-        // SAFETY: `f.buf` is writable for `f.buf_cap` bytes.
-        let n = unsafe { read(f.fd, f.buf.cast(), f.buf_cap) };
+        let n = if (f.flags & F_COOKIE) != 0 {
+            let Some(read_fn) = f.cookie_io.read else {
+                f.flags |= F_ERR;
+                set_errno(EBADF);
+                return EOF;
+            };
+            // SAFETY: cookie read into the stream buffer.
+            unsafe { read_fn(f.cookie, f.buf.cast(), f.buf_cap) }
+        } else {
+            // SAFETY: `f.buf` is writable for `f.buf_cap` bytes.
+            unsafe { read(f.fd, f.buf.cast(), f.buf_cap) }
+        };
         if n < 0 {
-            if get_errno() == crate::errno::EINTR {
+            if (f.flags & F_COOKIE) == 0 && get_errno() == crate::errno::EINTR {
                 continue;
             }
             f.flags |= F_ERR;
@@ -678,8 +1079,14 @@ pub(crate) unsafe fn fputc_unlocked_inner(f: &mut FILE, c: c_int) -> c_int {
     unsafe { ensure_buf(f) };
 
     if f.buf_mode == _IONBF || f.buf.is_null() {
-        // SAFETY: `byte` is 1 readable stack byte.
-        if !unsafe { write_all_fd(f.fd, &byte, 1) } {
+        let ok = if (f.flags & F_COOKIE) != 0 {
+            // SAFETY: cookie write of one buffered byte.
+            unsafe { write_all_cookie(f, &byte, 1) }
+        } else {
+            // SAFETY: `byte` is 1 readable stack byte.
+            unsafe { write_all_fd(f.fd, &byte, 1) }
+        };
+        if !ok {
             f.flags |= F_ERR;
             return EOF;
         }
@@ -713,7 +1120,7 @@ pub(crate) unsafe fn fputc_unlocked_inner(f: &mut FILE, c: c_int) -> c_int {
 pub unsafe extern "C" fn flockfile(stream: *mut FILE) {
     if !stream.is_null() {
         // SAFETY: `stream` is valid per caller's contract.
-        unsafe { (*stream).lock() };
+        unsafe { (*stream).lock_raw() };
     }
 }
 
@@ -728,7 +1135,7 @@ pub unsafe extern "C" fn ftrylockfile(stream: *mut FILE) -> c_int {
         return -1;
     }
     // SAFETY: `stream` is valid per caller's contract.
-    if unsafe { (*stream).try_lock() } {
+    if unsafe { (*stream).try_lock_raw() } {
         0
     } else {
         -1
@@ -744,7 +1151,7 @@ pub unsafe extern "C" fn ftrylockfile(stream: *mut FILE) -> c_int {
 pub unsafe extern "C" fn funlockfile(stream: *mut FILE) {
     if !stream.is_null() {
         // SAFETY: `stream` is locked by caller.
-        unsafe { (*stream).unlock() };
+        unsafe { (*stream).unlock_raw() };
     }
 }
 
@@ -938,7 +1345,22 @@ pub unsafe extern "C" fn fflush_unlocked(stream: *mut FILE) -> c_int {
         return flush_all_streams();
     }
     // SAFETY: caller guarantees exclusive access to `stream`.
-    unsafe { flush_unlocked(&mut *stream) }
+    unsafe { unlocked_op(stream, |f| flush_unlocked(f)) }
+}
+
+/// Runs `op` as one stdio operation on `stream` without taking its lock
+/// (the `*_unlocked` entry points).
+///
+/// # Safety
+///
+/// `stream` must be a valid open `FILE` that no other thread uses concurrently.
+unsafe fn unlocked_op<R>(stream: *mut FILE, op: impl FnOnce(&mut FILE) -> R) -> R {
+    // SAFETY: caller guarantees validity and exclusive access.
+    let f = unsafe { &mut *stream };
+    f.enter();
+    let r = op(f);
+    f.leave();
+    r
 }
 
 /// Flushes and closes `stream` (`fclose(3)`).
@@ -957,7 +1379,16 @@ pub unsafe extern "C" fn fclose(stream: *mut FILE) -> c_int {
         (*stream).lock();
         let f = &mut *stream;
         let mut rc = flush_unlocked(f);
-        if (f.flags & F_MEM) == 0 && f.fd >= 0 && close(f.fd) < 0 {
+        if (f.flags & F_COOKIE) != 0 {
+            if let Some(close_fn) = f.cookie_io.close {
+                // SAFETY: cookie close under stream lock before unregister.
+                if close_fn(f.cookie) != 0 {
+                    rc = EOF;
+                }
+            }
+            f.cookie = null_mut();
+            f.cookie_io = cookie_io_functions_t::empty();
+        } else if (f.flags & F_MEM) == 0 && f.fd >= 0 && close(f.fd) < 0 {
             rc = EOF;
         }
         if (f.flags & F_OWNED_BUF) != 0 && !f.buf.is_null() {
@@ -1054,6 +1485,48 @@ pub unsafe extern "C" fn setlinebuf(stream: *mut FILE) {
     }
 }
 
+/// BSD `setbuffer`: fully buffered through `buf` of `size` bytes, or
+/// unbuffered when `buf` is null.
+///
+/// # Safety
+///
+/// `stream` must point to an open `FILE`; `buf` must be null or writable for
+/// `size` bytes for as long as the stream uses it.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn setbuffer(stream: *mut FILE, buf: *mut c_char, size: size_t) {
+    let mode = if buf.is_null() { _IONBF } else { _IOFBF };
+    // SAFETY: forwarded under this function's contract.
+    unsafe {
+        let _ = setvbuf(stream, buf, mode, size);
+    }
+}
+
+/// Writes the `int` `w` to `stream` in native byte order; 0 or `EOF`.
+///
+/// # Safety
+///
+/// `stream` must point to an open `FILE`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn putw(w: c_int, stream: *mut FILE) -> c_int {
+    // SAFETY: `w` is a local of the size written.
+    let n = unsafe { fwrite((&raw const w).cast(), size_of::<c_int>(), 1, stream) };
+    if n == 1 { 0 } else { EOF }
+}
+
+/// Reads an `int` written by [`putw`]; `EOF` on end of file or error (use
+/// `feof`/`ferror` to tell an `EOF`-valued word apart).
+///
+/// # Safety
+///
+/// `stream` must point to an open `FILE`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getw(stream: *mut FILE) -> c_int {
+    let mut w: c_int = 0;
+    // SAFETY: `w` is a writable local of the size read.
+    let n = unsafe { fread((&raw mut w).cast(), 1, size_of::<c_int>(), stream) };
+    if n == size_of::<c_int>() { w } else { EOF }
+}
+
 unsafe fn fread_unlocked_inner(
     ptr: *mut c_void,
     size: size_t,
@@ -1128,8 +1601,16 @@ pub unsafe extern "C" fn fread_unlocked(
     nmemb: size_t,
     stream: *mut FILE,
 ) -> size_t {
+    if stream.is_null() {
+        return 0;
+    }
     // SAFETY: caller guarantees exclusive access.
-    unsafe { fread_unlocked_inner(ptr, size, nmemb, stream) }
+    unsafe {
+        (*stream).enter();
+        let n = fread_unlocked_inner(ptr, size, nmemb, stream);
+        (*stream).leave();
+        n
+    }
 }
 
 unsafe fn fwrite_unlocked_inner(
@@ -1197,8 +1678,16 @@ pub unsafe extern "C" fn fwrite_unlocked(
     nmemb: size_t,
     stream: *mut FILE,
 ) -> size_t {
+    if stream.is_null() {
+        return 0;
+    }
     // SAFETY: caller guarantees exclusive access.
-    unsafe { fwrite_unlocked_inner(ptr, size, nmemb, stream) }
+    unsafe {
+        (*stream).enter();
+        let n = fwrite_unlocked_inner(ptr, size, nmemb, stream);
+        (*stream).leave();
+        n
+    }
 }
 
 /// Reads the next byte from `stream` (`fgetc` / `getc`).
@@ -1245,9 +1734,10 @@ pub unsafe extern "C" fn fgetc_unlocked(stream: *mut FILE) -> c_int {
     }
     // SAFETY: caller holds exclusive/locked access to `stream`.
     unsafe {
-        let f = &mut *stream;
-        f.ensure_byte_orient();
-        fgetc_unlocked_inner(f)
+        unlocked_op(stream, |f| {
+            f.ensure_byte_orient();
+            fgetc_unlocked_inner(f)
+        })
     }
 }
 
@@ -1324,9 +1814,10 @@ pub unsafe extern "C" fn fputc_unlocked(c: c_int, stream: *mut FILE) -> c_int {
     }
     // SAFETY: caller holds exclusive/locked access to `stream`.
     unsafe {
-        let f = &mut *stream;
-        f.ensure_byte_orient();
-        fputc_unlocked_inner(f, c)
+        unlocked_op(stream, |f| {
+            f.ensure_byte_orient();
+            fputc_unlocked_inner(f, c)
+        })
     }
 }
 
@@ -1357,6 +1848,194 @@ pub extern "C" fn putchar(c: c_int) -> c_int {
 pub unsafe extern "C" fn putchar_unlocked(c: c_int) -> c_int {
     // SAFETY: `stdout` is static live stream; caller owns locking discipline.
     unsafe { putc_unlocked(c, stdout) }
+}
+
+/// Returns the next byte of locked `f` without consuming it.
+unsafe fn peek_unlocked(f: &mut FILE) -> c_int {
+    if f.unget_len > 0 && (f.flags & F_READ) != 0 {
+        f.flags &= !F_EOF;
+        return c_int::from(f.unget[usize::from(f.unget_len) - 1]);
+    }
+    // SAFETY: caller holds the stream.
+    let c = unsafe { fgetc_unlocked_inner(f) };
+    if c == EOF {
+        return EOF;
+    }
+    if (f.flags & F_MEM) != 0 {
+        f.mem_pos -= 1;
+    } else if !f.buf.is_null() && f.buf_mode != _IONBF && f.rpos > 0 && f.rpos <= f.rlen {
+        f.rpos -= 1;
+    } else {
+        f.push_unget_byte(c as u8);
+    }
+    c
+}
+
+/// Refills the read window and returns the next byte without consuming it
+/// (`__underflow`, the slow path of glibc's inline peek).
+///
+/// # Safety
+///
+/// `stream` must be an open `FILE` that the caller has locked or otherwise
+/// owns exclusively.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __underflow(stream: *mut FILE) -> c_int {
+    if stream.is_null() {
+        return EOF;
+    }
+    // SAFETY: caller guarantees exclusive access.
+    unsafe {
+        unlocked_op(stream, |f| {
+            f.ensure_byte_orient();
+            peek_unlocked(f)
+        })
+    }
+}
+
+/// Refills the read window and consumes the next byte (`__uflow`, the slow
+/// path of glibc's inline `getc_unlocked`).
+///
+/// # Safety
+///
+/// See [`__underflow`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __uflow(stream: *mut FILE) -> c_int {
+    // SAFETY: forwarded.
+    unsafe { fgetc_unlocked(stream) }
+}
+
+/// Writes `ch`, or flushes pending output when `ch` is `EOF` (`__overflow`,
+/// the slow path of glibc's inline `putc_unlocked`).
+///
+/// # Safety
+///
+/// See [`__underflow`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __overflow(stream: *mut FILE, ch: c_int) -> c_int {
+    if stream.is_null() {
+        return EOF;
+    }
+    // SAFETY: caller guarantees exclusive access.
+    unsafe {
+        unlocked_op(stream, |f| {
+            f.ensure_byte_orient();
+            if ch != EOF {
+                return fputc_unlocked_inner(f, ch);
+            }
+            if (f.flags & F_WRITE) == 0 {
+                f.flags |= F_ERR;
+                set_errno(EBADF);
+                return EOF;
+            }
+            if f.last_op == 2 { flush_unlocked(f) } else { 0 }
+        })
+    }
+}
+
+/// Locked peek at the next byte (`_IO_peekc_locked`).
+///
+/// # Safety
+///
+/// `stream` must be an open `FILE`.
+#[allow(non_snake_case)]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _IO_peekc_locked(stream: *mut FILE) -> c_int {
+    if stream.is_null() {
+        return EOF;
+    }
+    // SAFETY: `stream` is valid per caller's contract.
+    unsafe {
+        (*stream).lock();
+        let f = &mut *stream;
+        f.ensure_byte_orient();
+        let c = peek_unlocked(f);
+        f.unlock();
+        c
+    }
+}
+
+/// Legacy libio name of [`fgetc`] (`_IO_getc`).
+///
+/// # Safety
+///
+/// See [`fgetc`].
+#[allow(non_snake_case)]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _IO_getc(stream: *mut FILE) -> c_int {
+    // SAFETY: forwarded.
+    unsafe { fgetc(stream) }
+}
+
+/// Legacy libio name of [`fputc`] (`_IO_putc`).
+///
+/// # Safety
+///
+/// See [`fputc`].
+#[allow(non_snake_case)]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _IO_putc(c: c_int, stream: *mut FILE) -> c_int {
+    // SAFETY: forwarded.
+    unsafe { fputc(c, stream) }
+}
+
+/// Legacy libio name of [`feof`] (`_IO_feof`).
+///
+/// # Safety
+///
+/// See [`feof`].
+#[allow(non_snake_case)]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _IO_feof(stream: *mut FILE) -> c_int {
+    // SAFETY: forwarded.
+    unsafe { feof(stream) }
+}
+
+/// Legacy libio name of [`ferror`] (`_IO_ferror`).
+///
+/// # Safety
+///
+/// See [`ferror`].
+#[allow(non_snake_case)]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _IO_ferror(stream: *mut FILE) -> c_int {
+    // SAFETY: forwarded.
+    unsafe { ferror(stream) }
+}
+
+/// Legacy libio name of [`flockfile`] (`_IO_flockfile`).
+///
+/// # Safety
+///
+/// See [`flockfile`].
+#[allow(non_snake_case)]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _IO_flockfile(stream: *mut FILE) {
+    // SAFETY: forwarded.
+    unsafe { flockfile(stream) }
+}
+
+/// Legacy libio name of [`funlockfile`] (`_IO_funlockfile`).
+///
+/// # Safety
+///
+/// See [`funlockfile`].
+#[allow(non_snake_case)]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _IO_funlockfile(stream: *mut FILE) {
+    // SAFETY: forwarded.
+    unsafe { funlockfile(stream) }
+}
+
+/// Legacy libio name of [`ftrylockfile`] (`_IO_ftrylockfile`).
+///
+/// # Safety
+///
+/// See [`ftrylockfile`].
+#[allow(non_snake_case)]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _IO_ftrylockfile(stream: *mut FILE) -> c_int {
+    // SAFETY: forwarded.
+    unsafe { ftrylockfile(stream) }
 }
 
 /// Pushes byte `c` back onto `stream`'s input buffer (`ungetc(3)`).
@@ -1421,6 +2100,41 @@ unsafe fn fgets_unlocked_inner(s: *mut c_char, size: c_int, stream: *mut FILE) -
     }
 }
 
+/// glibc's `_IO_getline(f, s, max, '\n', extract)`: reads up to `max` bytes
+/// into `s`, stopping at a newline, which is stored when `keep_newline` and
+/// consumed but dropped otherwise. Returns the number stored; no terminator
+/// is written.
+///
+/// # Safety
+///
+/// `s` is writable for `max` bytes; the caller holds the stream lock or owns `f`.
+pub(crate) unsafe fn getline_bytes(
+    f: &mut FILE,
+    s: *mut u8,
+    max: usize,
+    keep_newline: bool,
+) -> usize {
+    f.ensure_byte_orient();
+    let mut count = 0usize;
+    while count < max {
+        // SAFETY: forwarded caller contract.
+        let ch = unsafe { fgetc_unlocked_inner(f) };
+        if ch == EOF {
+            break;
+        }
+        if ch == c_int::from(b'\n') && !keep_newline {
+            break;
+        }
+        // SAFETY: `count < max`.
+        unsafe { *s.add(count) = ch as u8 };
+        count += 1;
+        if ch == c_int::from(b'\n') {
+            break;
+        }
+    }
+    count
+}
+
 /// Reads at most `size - 1` characters from `stream` into `s` until `'\n'` or EOF.
 ///
 /// # Safety
@@ -1451,12 +2165,20 @@ pub unsafe extern "C" fn fgets_unlocked(
     size: c_int,
     stream: *mut FILE,
 ) -> *mut c_char {
+    if stream.is_null() {
+        return null_mut();
+    }
     // SAFETY: caller guarantees exclusive access.
-    unsafe { fgets_unlocked_inner(s, size, stream) }
+    unsafe {
+        (*stream).enter();
+        let r = fgets_unlocked_inner(s, size, stream);
+        (*stream).leave();
+        r
+    }
 }
 
 /// Linker warning for the inherently unsafe `gets` ABI (glibc/musl-compatible).
-#[cfg(feature = "export-symbols")]
+#[cfg(feature = "link-warnings")]
 #[used]
 #[unsafe(link_section = ".gnu.warning.gets")]
 static GNU_WARNING_GETS: [u8; 57] = *b"the `gets' function is dangerous and should not be used.\0";
@@ -1537,7 +2259,7 @@ pub unsafe extern "C" fn fputs_unlocked(s: *const c_char, stream: *mut FILE) -> 
     // SAFETY: `s` is NUL-terminated; caller holds the stream lock.
     let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
     // SAFETY: exclusive stream access; `bytes` is readable.
-    let wrote = unsafe { fwrite_unlocked_inner(bytes.as_ptr().cast(), 1, bytes.len(), stream) };
+    let wrote = unsafe { fwrite_unlocked(bytes.as_ptr().cast(), 1, bytes.len(), stream) };
     if wrote < bytes.len() { EOF } else { 0 }
 }
 
@@ -1628,10 +2350,24 @@ pub unsafe extern "C" fn fseeko(stream: *mut FILE, offset: off_t, whence: c_int)
         f.rlen = 0;
         f.unget_len = 0;
         f.last_op = 0;
-        let rc = lseek(f.fd, adj, whence);
-        if rc < 0 {
-            f.unlock();
-            return -1;
+        if (f.flags & F_COOKIE) != 0 {
+            let Some(seek_fn) = f.cookie_io.seek else {
+                set_errno(ESPIPE);
+                f.unlock();
+                return -1;
+            };
+            let mut pos = adj;
+            // SAFETY: cookie seek with adjusted offset.
+            if seek_fn(f.cookie, &raw mut pos, whence) != 0 {
+                f.unlock();
+                return -1;
+            }
+        } else {
+            let rc = lseek(f.fd, adj, whence);
+            if rc < 0 {
+                f.unlock();
+                return -1;
+            }
         }
         f.flags &= !F_EOF;
         f.unlock();
@@ -1689,11 +2425,27 @@ pub unsafe extern "C" fn ftello(stream: *mut FILE) -> off_t {
             f.unlock();
             return -1;
         }
-        let base = lseek(f.fd, 0, SEEK_CUR);
-        if base < 0 {
-            f.unlock();
-            return -1;
-        }
+        let base = if (f.flags & F_COOKIE) != 0 {
+            let Some(seek_fn) = f.cookie_io.seek else {
+                set_errno(ESPIPE);
+                f.unlock();
+                return -1;
+            };
+            let mut pos = 0;
+            // SAFETY: cookie tell via SEEK_CUR.
+            if seek_fn(f.cookie, &raw mut pos, SEEK_CUR) != 0 {
+                f.unlock();
+                return -1;
+            }
+            pos
+        } else {
+            let base = lseek(f.fd, 0, SEEK_CUR);
+            if base < 0 {
+                f.unlock();
+                return -1;
+            }
+            base
+        };
         let pos = match f.last_op {
             1 => base - ((f.rlen - f.rpos + usize::from(f.unget_len)) as off_t),
             2 => base + (f.wpos as off_t),
@@ -1751,8 +2503,8 @@ pub unsafe extern "C" fn rewind(stream: *mut FILE) {
 ///
 /// `pos` must be writable and `stream` must be an open `FILE`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn fgetpos(stream: *mut FILE, pos: *mut off_t) -> c_int {
-    if pos.is_null() {
+pub unsafe extern "C" fn fgetpos(stream: *mut FILE, pos: *mut fpos_t) -> c_int {
+    if pos.is_null() || stream.is_null() {
         set_errno(EINVAL);
         return -1;
     }
@@ -1761,8 +2513,15 @@ pub unsafe extern "C" fn fgetpos(stream: *mut FILE, pos: *mut off_t) -> c_int {
     if off < 0 {
         return -1;
     }
-    // SAFETY: `pos` is non-null and writable.
-    unsafe { *pos = off };
+    // SAFETY: `pos` is non-null and writable; `stream` is open. As in glibc,
+    // the conversion state is recorded only for wide-oriented streams, whose
+    // conversions purelibc completes within each call.
+    unsafe {
+        (*pos).__pos = off;
+        if (*stream).orient > 0 {
+            (*pos).__state = mbstate_t::default();
+        }
+    }
     0
 }
 
@@ -1772,7 +2531,7 @@ pub unsafe extern "C" fn fgetpos(stream: *mut FILE, pos: *mut off_t) -> c_int {
 ///
 /// See [`fgetpos`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn fgetpos64(stream: *mut FILE, pos: *mut off_t) -> c_int {
+pub unsafe extern "C" fn fgetpos64(stream: *mut FILE, pos: *mut fpos_t) -> c_int {
     // SAFETY: forwarded to `fgetpos`.
     unsafe { fgetpos(stream, pos) }
 }
@@ -1783,13 +2542,13 @@ pub unsafe extern "C" fn fgetpos64(stream: *mut FILE, pos: *mut off_t) -> c_int 
 ///
 /// `pos` must be readable and `stream` must be an open `FILE`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn fsetpos(stream: *mut FILE, pos: *const off_t) -> c_int {
+pub unsafe extern "C" fn fsetpos(stream: *mut FILE, pos: *const fpos_t) -> c_int {
     if pos.is_null() {
         set_errno(EINVAL);
         return -1;
     }
     // SAFETY: `pos` is non-null and readable; `stream` is open.
-    unsafe { fseeko(stream, *pos, SEEK_SET) }
+    unsafe { fseeko(stream, (*pos).__pos, SEEK_SET) }
 }
 
 /// 64-bit alias (`fsetpos64`).
@@ -1798,7 +2557,7 @@ pub unsafe extern "C" fn fsetpos(stream: *mut FILE, pos: *const off_t) -> c_int 
 ///
 /// See [`fsetpos`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn fsetpos64(stream: *mut FILE, pos: *const off_t) -> c_int {
+pub unsafe extern "C" fn fsetpos64(stream: *mut FILE, pos: *const fpos_t) -> c_int {
     // SAFETY: forwarded to `fsetpos`.
     unsafe { fsetpos(stream, pos) }
 }
@@ -1833,7 +2592,7 @@ pub unsafe extern "C" fn feof_unlocked(stream: *mut FILE) -> c_int {
         return 0;
     }
     // SAFETY: caller guarantees exclusive access to `stream`.
-    unsafe { c_int::from(((*stream).flags & F_EOF) != 0) }
+    unsafe { unlocked_op(stream, |f| c_int::from((f.flags & F_EOF) != 0)) }
 }
 
 /// Tests the error indicator (`ferror(3)`).
@@ -1866,7 +2625,7 @@ pub unsafe extern "C" fn ferror_unlocked(stream: *mut FILE) -> c_int {
         return 0;
     }
     // SAFETY: caller guarantees exclusive access to `stream`.
-    unsafe { c_int::from(((*stream).flags & F_ERR) != 0) }
+    unsafe { unlocked_op(stream, |f| c_int::from((f.flags & F_ERR) != 0)) }
 }
 
 /// Clears EOF and error indicators (`clearerr(3)`).
@@ -1895,9 +2654,7 @@ pub unsafe extern "C" fn clearerr(stream: *mut FILE) {
 pub unsafe extern "C" fn clearerr_unlocked(stream: *mut FILE) {
     if !stream.is_null() {
         // SAFETY: caller guarantees exclusive access to `stream`.
-        unsafe {
-            (*stream).flags &= !(F_EOF | F_ERR);
-        }
+        unsafe { unlocked_op(stream, |f| f.flags &= !(F_EOF | F_ERR)) }
     }
 }
 
@@ -1919,6 +2676,17 @@ pub unsafe extern "C" fn fileno(stream: *mut FILE) -> c_int {
         return -1;
     }
     fd
+}
+
+/// Unlocked [`fileno`] (`fileno_unlocked`).
+///
+/// # Safety
+///
+/// See [`fileno`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fileno_unlocked(stream: *mut FILE) -> c_int {
+    // SAFETY: forwarded.
+    unsafe { fileno(stream) }
 }
 
 /// Prints `s` (if non-empty) followed by `": "` and `strerror(errno)` to `stderr`.
@@ -2121,6 +2889,48 @@ pub unsafe extern "C" fn fmemopen(
         st.mem_len = initial_len;
         st.mem_cap = size;
         st.mem_pos = start_pos;
+        core::ptr::write(f, st);
+    }
+    STREAMS.lock().register(f);
+    f
+}
+
+/// Opens a custom stream backed by cookie callbacks (`fopencookie(3)`).
+///
+/// # Safety
+///
+/// `mode` must be NUL-terminated. Cookie callbacks and `cookie` must remain valid
+/// until `fclose` returns.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fopencookie(
+    cookie: *mut c_void,
+    mode: *const c_char,
+    io_funcs: cookie_io_functions_t,
+) -> *mut FILE {
+    // SAFETY: `mode` is NUL-terminated.
+    let Some((sflags, _)) = (unsafe { parse_mode(mode) }) else {
+        set_errno(EINVAL);
+        return null_mut();
+    };
+    if (sflags & F_READ) != 0 && io_funcs.read.is_none() {
+        set_errno(EINVAL);
+        return null_mut();
+    }
+    if (sflags & F_WRITE) != 0 && io_funcs.write.is_none() {
+        set_errno(EINVAL);
+        return null_mut();
+    }
+    let f = malloc(core::mem::size_of::<FILE>()).cast::<FILE>();
+    if f.is_null() {
+        set_errno(ENOMEM);
+        return null_mut();
+    }
+    // SAFETY: `f` is writable for one `FILE`.
+    unsafe {
+        let mut st = FILE::new_std(-1, sflags | F_COOKIE, _IOFBF, null_mut(), 0);
+        st.flags &= !F_PERM;
+        st.cookie = cookie;
+        st.cookie_io = io_funcs;
         core::ptr::write(f, st);
     }
     STREAMS.lock().register(f);
@@ -2348,14 +3158,14 @@ fn tmp_name_entropy() -> Option<u64> {
 }
 
 /// Linker warning for the TOCTOU-prone `tmpnam` ABI.
-#[cfg(feature = "export-symbols")]
+#[cfg(feature = "link-warnings")]
 #[used]
 #[unsafe(link_section = ".gnu.warning.tmpnam")]
 static GNU_WARNING_TMPNAM: [u8; 59] =
     *b"the `tmpnam' function is dangerous; use `mkstemp' instead.\0";
 
 /// Linker warning for the TOCTOU-prone `tempnam` ABI.
-#[cfg(feature = "export-symbols")]
+#[cfg(feature = "link-warnings")]
 #[used]
 #[unsafe(link_section = ".gnu.warning.tempnam")]
 static GNU_WARNING_TEMPNAM: [u8; 60] =
@@ -2409,6 +3219,21 @@ pub unsafe extern "C" fn tmpnam(s: *mut c_char) -> *mut c_char {
         }
     }
     null_mut()
+}
+
+/// Reentrant [`tmpnam`]: writes the name into `s`, or returns null when `s`
+/// is null.
+///
+/// # Safety
+///
+/// `s` must be null or writable for `L_tmpnam` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn tmpnam_r(s: *mut c_char) -> *mut c_char {
+    if s.is_null() {
+        return null_mut();
+    }
+    // SAFETY: `s` is non-null and large enough per the contract.
+    unsafe { tmpnam(s) }
 }
 
 /// Generates a dynamically allocated temporary filename (`tempnam(3)`).
@@ -2733,6 +3558,43 @@ pub unsafe extern "C" fn pclose(stream: *mut FILE) -> c_int {
             return -1;
         }
     }
+}
+
+/// Flushes every open stream (`_IO_flush_all`).
+#[allow(non_snake_case)]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn _IO_flush_all() -> c_int {
+    flush_all_streams()
+}
+
+/// Flushes every line-buffered open stream (`_IO_flush_all_linebuffered`).
+#[allow(non_snake_case)]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn _IO_flush_all_linebuffered() {
+    let _ = flush_all_streams();
+}
+
+c_function_alias! {
+    "__getdelim" => getdelim,
+    "_IO_fclose" => fclose,
+    "_IO_fdopen" => fdopen,
+    "_IO_fflush" => fflush,
+    "_IO_fgetpos" => fgetpos,
+    "_IO_fgetpos64" => fgetpos64,
+    "_IO_fgets" => fgets,
+    "_IO_fopen" => fopen,
+    "_IO_fputs" => fputs,
+    "_IO_fread" => fread,
+    "_IO_fsetpos" => fsetpos,
+    "_IO_fsetpos64" => fsetpos64,
+    "_IO_ftell" => ftell,
+    "_IO_fwrite" => fwrite,
+    "_IO_popen" => popen,
+    "_IO_puts" => puts,
+    "_IO_setbuffer" => setbuffer,
+    "_IO_setvbuf" => setvbuf,
+    "_IO_ungetc" => ungetc,
+    "_IO_gets" => gets,
 }
 
 #[cfg(test)]

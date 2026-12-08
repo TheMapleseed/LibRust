@@ -1,9 +1,9 @@
 //! Scheduling controls and CPU affinity (`<sched.h>`).
 
-use core::ffi::{c_int, c_void};
+use core::ffi::{c_int, c_uint, c_void};
 use core::ptr::null_mut;
 
-use pure_syscall::{nr, syscall0, syscall1, syscall2, syscall3};
+use pure_syscall::{nr, syscall0, syscall1, syscall2, syscall3, syscall4};
 pub use purelibc_core::pthread::{
     SCHED_BATCH, SCHED_FIFO, SCHED_IDLE, SCHED_OTHER, SCHED_RR, cpu_set_t, sched_param,
 };
@@ -261,6 +261,99 @@ pub extern "C" fn sched_getcpu() -> c_int {
     } else {
         cpu as c_int
     }
+}
+
+/// Stores the CPU and NUMA node the caller is running on (`getcpu(2)`);
+/// either pointer may be null.
+///
+/// # Safety
+///
+/// `cpu` and `node` must each be null or writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getcpu(cpu: *mut c_uint, node: *mut c_uint) -> c_int {
+    // SAFETY: the kernel writes only through non-null pointers and reports
+    // `EFAULT` for bad ones; the third (cache) argument is unused.
+    crate::ret_c_int(unsafe { syscall3(nr::GETCPU, cpu as usize, node as usize, 0) })
+}
+
+/// Extended scheduling attributes (`struct sched_attr`, `SCHED_ATTR_SIZE_VER1`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct sched_attr {
+    /// Size of the structure as understood by the caller.
+    pub size: u32,
+    /// Scheduling policy.
+    pub sched_policy: u32,
+    /// `SCHED_FLAG_*` bits.
+    pub sched_flags: u64,
+    /// Nice value (`SCHED_OTHER`, `SCHED_BATCH`).
+    pub sched_nice: i32,
+    /// Static priority (`SCHED_FIFO`, `SCHED_RR`).
+    pub sched_priority: u32,
+    /// `SCHED_DEADLINE` runtime (ns).
+    pub sched_runtime: u64,
+    /// `SCHED_DEADLINE` deadline (ns).
+    pub sched_deadline: u64,
+    /// `SCHED_DEADLINE` period (ns).
+    pub sched_period: u64,
+    /// Utilization clamp minimum.
+    pub sched_util_min: u32,
+    /// Utilization clamp maximum.
+    pub sched_util_max: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<sched_attr>() == 56);
+
+/// Sets the scheduling policy and attributes of thread `tid` (`sched_setattr(2)`).
+///
+/// # Safety
+///
+/// `attr` must point to a readable `struct sched_attr` of `attr->size` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sched_setattr(tid: pid_t, attr: *mut sched_attr, flags: c_uint) -> c_int {
+    // SAFETY: kernel validates the sized attribute structure.
+    crate::ret_c_int(unsafe {
+        syscall3(
+            nr::SCHED_SETATTR,
+            tid as usize,
+            attr as usize,
+            flags as usize,
+        )
+    })
+}
+
+/// Reads the scheduling policy and attributes of thread `tid` (`sched_getattr(2)`).
+///
+/// # Safety
+///
+/// `attr` must point to `size` writable bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sched_getattr(
+    tid: pid_t,
+    attr: *mut sched_attr,
+    size: c_uint,
+    flags: c_uint,
+) -> c_int {
+    // SAFETY: kernel writes at most `size` bytes to `attr`.
+    crate::ret_c_int(unsafe {
+        syscall4(
+            nr::SCHED_GETATTR,
+            tid as usize,
+            attr as usize,
+            size as usize,
+            flags as usize,
+        )
+    })
+}
+
+c_function_alias! {
+    "__clone" => clone,
+    "__sched_get_priority_max" => sched_get_priority_max,
+    "__sched_get_priority_min" => sched_get_priority_min,
+    "__sched_getparam" => sched_getparam,
+    "__sched_getscheduler" => sched_getscheduler,
+    "__sched_setscheduler" => sched_setscheduler,
+    "__sched_yield" => sched_yield,
 }
 
 #[cfg(test)]

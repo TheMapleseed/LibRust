@@ -395,6 +395,8 @@ pub mod nr {
     pub const READLINKAT: usize = 267;
     /// `fchmodat(2)`.
     pub const FCHMODAT: usize = 268;
+    /// `fchmodat2(2)` (Linux 6.6), which honours `AT_SYMLINK_NOFOLLOW`.
+    pub const FCHMODAT2: usize = 452;
     /// `faccessat(2)`.
     pub const FACCESSAT: usize = 269;
     /// `pselect6(2)`.
@@ -481,6 +483,302 @@ pub mod nr {
     pub const EPOLL_PWAIT2: usize = 441;
     /// `poll(2)`.
     pub const POLL: usize = 7;
+    /// `open(2)`.
+    pub const OPEN: usize = 2;
+    /// `stat(2)`.
+    pub const STAT: usize = 4;
+    /// `lstat(2)`.
+    pub const LSTAT: usize = 6;
+    /// `brk(2)`.
+    pub const BRK: usize = 12;
+    /// `access(2)`.
+    pub const ACCESS: usize = 21;
+    /// `pipe(2)`.
+    pub const PIPE: usize = 22;
+    /// `mincore(2)`.
+    pub const MINCORE: usize = 27;
+    /// `getdents(2)`.
+    pub const GETDENTS: usize = 78;
+    /// `rename(2)`.
+    pub const RENAME: usize = 82;
+    /// `mkdir(2)`.
+    pub const MKDIR: usize = 83;
+    /// `rmdir(2)`.
+    pub const RMDIR: usize = 84;
+    /// `creat(2)`.
+    pub const CREAT: usize = 85;
+    /// `link(2)`.
+    pub const LINK: usize = 86;
+    /// `unlink(2)`.
+    pub const UNLINK: usize = 87;
+    /// `symlink(2)`.
+    pub const SYMLINK: usize = 88;
+    /// `readlink(2)`.
+    pub const READLINK: usize = 89;
+    /// `chmod(2)`.
+    pub const CHMOD: usize = 90;
+    /// `chown(2)`.
+    pub const CHOWN: usize = 92;
+    /// `lchown(2)`.
+    pub const LCHOWN: usize = 94;
+    /// `getrlimit(2)`.
+    pub const GETRLIMIT: usize = 97;
+    /// `ptrace(2)`.
+    pub const PTRACE: usize = 101;
+    /// `getpgrp(2)`.
+    pub const GETPGRP: usize = 111;
+    /// `setfsuid(2)`.
+    pub const SETFSUID: usize = 122;
+    /// `setfsgid(2)`.
+    pub const SETFSGID: usize = 123;
+    /// `utime(2)`.
+    pub const UTIME: usize = 132;
+    /// `mknod(2)`.
+    pub const MKNOD: usize = 133;
+    /// `uselib(2)`.
+    pub const USELIB: usize = 134;
+    /// `personality(2)`.
+    pub const PERSONALITY: usize = 135;
+    /// `ustat(2)`.
+    pub const USTAT: usize = 136;
+    /// `sysfs(2)`.
+    pub const SYSFS: usize = 139;
+    /// `vhangup(2)`.
+    pub const VHANGUP: usize = 153;
+    /// `modify_ldt(2)`.
+    pub const MODIFY_LDT: usize = 154;
+    /// `_sysctl(2)`.
+    pub const _SYSCTL: usize = 156;
+    /// `setrlimit(2)`.
+    pub const SETRLIMIT: usize = 160;
+    /// `acct(2)`.
+    pub const ACCT: usize = 163;
+    /// `iopl(2)`.
+    pub const IOPL: usize = 172;
+    /// `ioperm(2)`.
+    pub const IOPERM: usize = 173;
+    /// `create_module(2)`.
+    pub const CREATE_MODULE: usize = 174;
+    /// `init_module(2)`.
+    pub const INIT_MODULE: usize = 175;
+    /// `delete_module(2)`.
+    pub const DELETE_MODULE: usize = 176;
+    /// `get_kernel_syms(2)`.
+    pub const GET_KERNEL_SYMS: usize = 177;
+    /// `query_module(2)`.
+    pub const QUERY_MODULE: usize = 178;
+    /// `quotactl(2)`.
+    pub const QUOTACTL: usize = 179;
+    /// `nfsservctl(2)`.
+    pub const NFSSERVCTL: usize = 180;
+    /// `getpmsg(2)`.
+    pub const GETPMSG: usize = 181;
+    /// `putpmsg(2)`.
+    pub const PUTPMSG: usize = 182;
+    /// `afs_syscall(2)`.
+    pub const AFS_SYSCALL: usize = 183;
+    /// `tuxcall(2)`.
+    pub const TUXCALL: usize = 184;
+    /// `security(2)`.
+    pub const SECURITY: usize = 185;
+    /// `time(2)`.
+    pub const TIME: usize = 201;
+    /// `set_thread_area(2)`.
+    pub const SET_THREAD_AREA: usize = 205;
+    /// `io_setup(2)`.
+    pub const IO_SETUP: usize = 206;
+    /// `io_destroy(2)`.
+    pub const IO_DESTROY: usize = 207;
+    /// `io_getevents(2)`.
+    pub const IO_GETEVENTS: usize = 208;
+    /// `io_submit(2)`.
+    pub const IO_SUBMIT: usize = 209;
+    /// `io_cancel(2)`.
+    pub const IO_CANCEL: usize = 210;
+    /// `get_thread_area(2)`.
+    pub const GET_THREAD_AREA: usize = 211;
+    /// `lookup_dcookie(2)`.
+    pub const LOOKUP_DCOOKIE: usize = 212;
+    /// `epoll_ctl_old(2)`.
+    pub const EPOLL_CTL_OLD: usize = 214;
+    /// `epoll_wait_old(2)`.
+    pub const EPOLL_WAIT_OLD: usize = 215;
+    /// `remap_file_pages(2)`.
+    pub const REMAP_FILE_PAGES: usize = 216;
+    /// `restart_syscall(2)`.
+    pub const RESTART_SYSCALL: usize = 219;
+    /// `vserver(2)`.
+    pub const VSERVER: usize = 236;
+    /// `mbind(2)`.
+    pub const MBIND: usize = 237;
+    /// `set_mempolicy(2)`.
+    pub const SET_MEMPOLICY: usize = 238;
+    /// `get_mempolicy(2)`.
+    pub const GET_MEMPOLICY: usize = 239;
+    /// `kexec_load(2)`.
+    pub const KEXEC_LOAD: usize = 246;
+    /// `add_key(2)`.
+    pub const ADD_KEY: usize = 248;
+    /// `request_key(2)`.
+    pub const REQUEST_KEY: usize = 249;
+    /// `keyctl(2)`.
+    pub const KEYCTL: usize = 250;
+    /// `ioprio_set(2)`.
+    pub const IOPRIO_SET: usize = 251;
+    /// `ioprio_get(2)`.
+    pub const IOPRIO_GET: usize = 252;
+    /// `migrate_pages(2)`.
+    pub const MIGRATE_PAGES: usize = 256;
+    /// `futimesat(2)`.
+    pub const FUTIMESAT: usize = 261;
+    /// `move_pages(2)`.
+    pub const MOVE_PAGES: usize = 279;
+    /// `rt_tgsigqueueinfo(2)`.
+    pub const RT_TGSIGQUEUEINFO: usize = 297;
+    /// `perf_event_open(2)`.
+    pub const PERF_EVENT_OPEN: usize = 298;
+    /// `fanotify_init(2)`.
+    pub const FANOTIFY_INIT: usize = 300;
+    /// `fanotify_mark(2)`.
+    pub const FANOTIFY_MARK: usize = 301;
+    /// `name_to_handle_at(2)`.
+    pub const NAME_TO_HANDLE_AT: usize = 303;
+    /// `open_by_handle_at(2)`.
+    pub const OPEN_BY_HANDLE_AT: usize = 304;
+    /// `process_vm_readv(2)`.
+    pub const PROCESS_VM_READV: usize = 310;
+    /// `process_vm_writev(2)`.
+    pub const PROCESS_VM_WRITEV: usize = 311;
+    /// `kcmp(2)`.
+    pub const KCMP: usize = 312;
+    /// `finit_module(2)`.
+    pub const FINIT_MODULE: usize = 313;
+    /// `sched_setattr(2)`.
+    pub const SCHED_SETATTR: usize = 314;
+    /// `sched_getattr(2)`.
+    pub const SCHED_GETATTR: usize = 315;
+    /// `seccomp(2)`.
+    pub const SECCOMP: usize = 317;
+    /// `kexec_file_load(2)`.
+    pub const KEXEC_FILE_LOAD: usize = 320;
+    /// `bpf(2)`.
+    pub const BPF: usize = 321;
+    /// `userfaultfd(2)`.
+    pub const USERFAULTFD: usize = 323;
+    /// `membarrier(2)`.
+    pub const MEMBARRIER: usize = 324;
+    /// `preadv2(2)`.
+    pub const PREADV2: usize = 327;
+    /// `pwritev2(2)`.
+    pub const PWRITEV2: usize = 328;
+    /// `pkey_mprotect(2)`.
+    pub const PKEY_MPROTECT: usize = 329;
+    /// `pkey_alloc(2)`.
+    pub const PKEY_ALLOC: usize = 330;
+    /// `pkey_free(2)`.
+    pub const PKEY_FREE: usize = 331;
+    /// `io_pgetevents(2)`.
+    pub const IO_PGETEVENTS: usize = 333;
+    /// `rseq(2)`.
+    pub const RSEQ: usize = 334;
+    /// `uretprobe(2)`.
+    pub const URETPROBE: usize = 335;
+    /// `uprobe(2)`.
+    pub const UPROBE: usize = 336;
+    /// `pidfd_send_signal(2)`.
+    pub const PIDFD_SEND_SIGNAL: usize = 424;
+    /// `io_uring_setup(2)`.
+    pub const IO_URING_SETUP: usize = 425;
+    /// `io_uring_enter(2)`.
+    pub const IO_URING_ENTER: usize = 426;
+    /// `io_uring_register(2)`.
+    pub const IO_URING_REGISTER: usize = 427;
+    /// `open_tree(2)`.
+    pub const OPEN_TREE: usize = 428;
+    /// `move_mount(2)`.
+    pub const MOVE_MOUNT: usize = 429;
+    /// `fsopen(2)`.
+    pub const FSOPEN: usize = 430;
+    /// `fsconfig(2)`.
+    pub const FSCONFIG: usize = 431;
+    /// `fsmount(2)`.
+    pub const FSMOUNT: usize = 432;
+    /// `fspick(2)`.
+    pub const FSPICK: usize = 433;
+    /// `pidfd_open(2)`.
+    pub const PIDFD_OPEN: usize = 434;
+    /// `clone3(2)`.
+    pub const CLONE3: usize = 435;
+    /// `close_range(2)`.
+    pub const CLOSE_RANGE: usize = 436;
+    /// `openat2(2)`.
+    pub const OPENAT2: usize = 437;
+    /// `pidfd_getfd(2)`.
+    pub const PIDFD_GETFD: usize = 438;
+    /// `faccessat2(2)`.
+    pub const FACCESSAT2: usize = 439;
+    /// `process_madvise(2)`.
+    pub const PROCESS_MADVISE: usize = 440;
+    /// `mount_setattr(2)`.
+    pub const MOUNT_SETATTR: usize = 442;
+    /// `quotactl_fd(2)`.
+    pub const QUOTACTL_FD: usize = 443;
+    /// `landlock_create_ruleset(2)`.
+    pub const LANDLOCK_CREATE_RULESET: usize = 444;
+    /// `landlock_add_rule(2)`.
+    pub const LANDLOCK_ADD_RULE: usize = 445;
+    /// `landlock_restrict_self(2)`.
+    pub const LANDLOCK_RESTRICT_SELF: usize = 446;
+    /// `memfd_secret(2)`.
+    pub const MEMFD_SECRET: usize = 447;
+    /// `process_mrelease(2)`.
+    pub const PROCESS_MRELEASE: usize = 448;
+    /// `futex_waitv(2)`.
+    pub const FUTEX_WAITV: usize = 449;
+    /// `set_mempolicy_home_node(2)`.
+    pub const SET_MEMPOLICY_HOME_NODE: usize = 450;
+    /// `cachestat(2)`.
+    pub const CACHESTAT: usize = 451;
+    /// `map_shadow_stack(2)`.
+    pub const MAP_SHADOW_STACK: usize = 453;
+    /// `futex_wake(2)`.
+    pub const FUTEX_WAKE: usize = 454;
+    /// `futex_wait(2)`.
+    pub const FUTEX_WAIT: usize = 455;
+    /// `futex_requeue(2)`.
+    pub const FUTEX_REQUEUE: usize = 456;
+    /// `statmount(2)`.
+    pub const STATMOUNT: usize = 457;
+    /// `listmount(2)`.
+    pub const LISTMOUNT: usize = 458;
+    /// `lsm_get_self_attr(2)`.
+    pub const LSM_GET_SELF_ATTR: usize = 459;
+    /// `lsm_set_self_attr(2)`.
+    pub const LSM_SET_SELF_ATTR: usize = 460;
+    /// `lsm_list_modules(2)`.
+    pub const LSM_LIST_MODULES: usize = 461;
+    /// `mseal(2)`.
+    pub const MSEAL: usize = 462;
+    /// `setxattrat(2)`.
+    pub const SETXATTRAT: usize = 463;
+    /// `getxattrat(2)`.
+    pub const GETXATTRAT: usize = 464;
+    /// `listxattrat(2)`.
+    pub const LISTXATTRAT: usize = 465;
+    /// `removexattrat(2)`.
+    pub const REMOVEXATTRAT: usize = 466;
+    /// `open_tree_attr(2)`.
+    pub const OPEN_TREE_ATTR: usize = 467;
+    /// `file_getattr(2)`.
+    pub const FILE_GETATTR: usize = 468;
+    /// `file_setattr(2)`.
+    pub const FILE_SETATTR: usize = 469;
+    /// `listns(2)`.
+    pub const LISTNS: usize = 470;
+    /// `rseq_slice_yield(2)`.
+    pub const RSEQ_SLICE_YIELD: usize = 471;
+    /// `fchroot(2)`.
+    pub const FCHROOT: usize = 472;
 }
 
 /// Issues a system call with up to six arguments and returns the raw result.

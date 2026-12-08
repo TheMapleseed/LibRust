@@ -1,52 +1,48 @@
 //! Error reporting helpers (`<err.h>`).
+//!
+//! As glibc's `misc/err.c`: each message is written under the `stderr` lock
+//! as `program_invocation_short_name: `, the formatted text and, for the
+//! `warn`/`err` forms, `: strerror (errno)` with `errno` as it was on entry,
+//! then a newline. Streams of either orientation are supported.
 
-use core::ffi::{VaList, c_char, c_int};
+use core::ffi::{CStr, VaList, c_char, c_int};
 
-use crate::errno::{get_errno, program_invocation_short_name};
-use crate::stdio::printf::vfprintf;
-use crate::stdio::{fputc, stderr};
+use crate::errno::{get_errno, program_invocation_short_name, set_errno};
+use crate::stdio::fx::{fx_puts, vfx_printf};
+use crate::stdio::{FILE, flockfile, funlockfile, stderr};
 use crate::stdlib::exit;
 use crate::string::strerror;
-use crate::unistd::{STDERR_FILENO, write};
 
-fn write_stderr(msg: &[u8]) {
-    // SAFETY: stderr fd; `msg` is a local byte slice.
-    let _ = unsafe { write(STDERR_FILENO, msg.as_ptr().cast(), msg.len()) };
-}
-
-fn prog_prefix() {
-    // SAFETY: CRT sets `program_invocation_short_name` before user code; may be null.
+/// `program_invocation_short_name: ` (glibc's `__progname`).
+///
+/// # Safety
+///
+/// `err` must be the open `stderr`.
+unsafe fn progname_prefix(err: *mut FILE) {
+    // SAFETY: plain read of the C variable, set by startup code.
     let name = unsafe { program_invocation_short_name };
     if !name.is_null() {
-        let mut p = name;
-        // SAFETY: CRT pointer to argv[0] basename; `stderr` is live.
-        unsafe {
-            while *p != 0 {
-                let _ = fputc(c_int::from(*p), stderr);
-                p = p.add(1);
-            }
-        }
-    } else {
-        write_stderr(b"purelibc");
+        // SAFETY: startup code points it at a NUL-terminated basename of `argv[0]`.
+        let _ = unsafe { fx_puts(err, CStr::from_ptr(name).to_bytes()) };
     }
-    write_stderr(b": ");
+    // SAFETY: caller contract.
+    let _ = unsafe { fx_puts(err, b": ") };
 }
 
-fn emit_errno_suffix() {
-    write_stderr(b": ");
-    let e = get_errno();
-    let msg = strerror(e);
+/// `strerror (saved)` followed by a newline (glibc's `"%m\n"`).
+///
+/// # Safety
+///
+/// `err` must be the open `stderr`.
+unsafe fn errno_text(err: *mut FILE, saved: c_int) {
+    let msg = strerror(saved);
     if !msg.is_null() {
-        let mut p = msg;
-        // SAFETY: `strerror` returns a static C string; `stderr` is live.
-        unsafe {
-            while *p != 0 {
-                let _ = fputc(c_int::from(*p as u8), stderr);
-                p = p.add(1);
-            }
-        }
+        // SAFETY: `strerror` returns a NUL-terminated string.
+        let _ = unsafe { fx_puts(err, CStr::from_ptr(msg).to_bytes()) };
     }
-    write_stderr(b"\n");
+    // SAFETY: caller contract.
+    let _ = unsafe { fx_puts(err, b"\n") };
+    set_errno(saved);
 }
 
 /// Prints a warning with errno text (`vwarn(3)`).
@@ -56,12 +52,20 @@ fn emit_errno_suffix() {
 /// `fmt`/`ap` must form a valid printf call when `fmt` is non-null.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn vwarn(fmt: *const c_char, ap: VaList<'_>) {
-    prog_prefix();
-    if !fmt.is_null() {
-        // SAFETY: stderr + caller format contract.
-        let _ = unsafe { vfprintf(stderr, fmt, ap) };
+    let saved = get_errno();
+    // SAFETY: plain read of the standard stream pointer.
+    let err = unsafe { stderr };
+    // SAFETY: `stderr` is always open; caller's format contract.
+    unsafe {
+        flockfile(err);
+        progname_prefix(err);
+        if !fmt.is_null() {
+            let _ = vfx_printf(err, fmt, ap);
+            let _ = fx_puts(err, b": ");
+        }
+        errno_text(err, saved);
+        funlockfile(err);
     }
-    emit_errno_suffix();
 }
 
 /// Prints a warning with errno text (`warn(3)`).
@@ -82,12 +86,18 @@ pub unsafe extern "C" fn warn(fmt: *const c_char, ap: ...) {
 /// See [`vwarn`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn vwarnx(fmt: *const c_char, ap: VaList<'_>) {
-    prog_prefix();
-    if !fmt.is_null() {
-        // SAFETY: stderr + caller format contract.
-        let _ = unsafe { vfprintf(stderr, fmt, ap) };
+    // SAFETY: plain read of the standard stream pointer.
+    let err = unsafe { stderr };
+    // SAFETY: `stderr` is always open; caller's format contract.
+    unsafe {
+        flockfile(err);
+        progname_prefix(err);
+        if !fmt.is_null() {
+            let _ = vfx_printf(err, fmt, ap);
+        }
+        let _ = fx_puts(err, b"\n");
+        funlockfile(err);
     }
-    write_stderr(b"\n");
 }
 
 /// Prints a warning without errno (`warnx(3)`).

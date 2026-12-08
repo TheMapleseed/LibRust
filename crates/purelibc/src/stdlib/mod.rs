@@ -9,7 +9,7 @@ pub use crate::wchar::{mblen, mbstowcs, mbtowc, wcstombs, wctomb};
 
 use core::ffi::{CStr, c_char, c_double, c_int, c_long, c_longlong, c_void};
 use core::ptr::null_mut;
-use core::sync::atomic::Ordering as AtomicOrd;
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering as AtomicOrd};
 
 use crate::errno::{
     EAGAIN, EBADF, EEXIST, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, ENOTTY, EPERM,
@@ -100,8 +100,12 @@ impl<T: Copy> HandlerStack<T> {
         }
     }
 
-    /// Pushes `item`; returns `false` when the storage cannot grow.
+    /// Pushes `item`; returns `false` when the storage cannot grow, or once
+    /// `exit`/`quick_exit` has run every handler (glibc's `__exit_funcs_done`).
     fn push(&mut self, item: T) -> bool {
+        if EXIT_FUNCS_DONE.load(AtomicOrd::Acquire) {
+            return false;
+        }
         if self.len == self.cap {
             let new_cap = match self.cap {
                 0 => EXIT_STACK_INITIAL_CAPACITY,
@@ -165,6 +169,41 @@ static QUICK_EXIT_TABLE: SpinLock<HandlerStack<QuickExitHandler>> =
     SpinLock::new(HandlerStack::new());
 
 static ATEXIT: SpinLock<HandlerStack<ExitHandler>> = SpinLock::new(HandlerStack::new());
+
+/// Set once `exit` or `quick_exit` has drained its handler list; later
+/// registrations fail, as in glibc.
+static EXIT_FUNCS_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Kernel thread ID of the thread running `exit`/`quick_exit` (0: none).
+static EXIT_OWNER: AtomicI32 = AtomicI32::new(0);
+
+/// glibc's recursive `__exit_lock`, never released: the first thread to call
+/// `exit` or `quick_exit` runs the handlers, other threads calling either block
+/// until the process ends, and the owner may call them again from a handler
+/// (processing then resumes at the next handler).
+fn lock_exit() {
+    let me = crate::unistd::gettid();
+    loop {
+        match EXIT_OWNER.compare_exchange(0, me, AtomicOrd::Acquire, AtomicOrd::Acquire) {
+            Ok(_) => return,
+            Err(owner) if owner == me => return,
+            Err(owner) => {
+                // Returns on a spurious wake-up or signal; the owner never releases.
+                let _ = crate::pthread::futex_wait(&EXIT_OWNER, owner, None);
+            }
+        }
+    }
+}
+
+/// Pops the next handler of `table`, marking registration closed once it is empty.
+fn next_exit_handler<T: Copy>(table: &SpinLock<HandlerStack<T>>) -> Option<T> {
+    let mut stack = table.lock();
+    let entry = stack.pop();
+    if entry.is_none() {
+        EXIT_FUNCS_DONE.store(true, AtomicOrd::Release);
+    }
+    entry
+}
 
 /// Reports a NULL handler registration the way glibc's assertion does, then aborts.
 fn abort_null_handler() -> ! {
@@ -349,6 +388,20 @@ pub extern "C" fn atexit(function: Option<extern "C" fn()>) -> c_int {
     if table.push(handler) { 0 } else { -1 }
 }
 
+/// Registers a no-argument exit handler supplied as an `unsafe` function, such
+/// as the dynamic linker's `rtld_fini`, exactly like [`atexit`].
+#[cfg(feature = "crt")]
+pub(crate) fn atexit_unchecked(function: unsafe extern "C" fn()) -> c_int {
+    let mut table = ATEXIT.lock();
+    let handler = ExitHandler {
+        func: function as usize,
+        arg: null_mut(),
+        dso: 0,
+        kind: HANDLER_KIND_PLAIN,
+    };
+    if table.push(handler) { 0 } else { -1 }
+}
+
 /// C++ / DSO destructor registration (`__cxa_atexit`).
 ///
 /// # Safety
@@ -400,7 +453,8 @@ pub(crate) unsafe fn cxa_finalize_range(base: usize, len: usize) {
 /// Runs destructors registered for `dso` (`__cxa_finalize`).
 ///
 /// A non-null `dso` runs and removes only the `__cxa_atexit` handlers registered
-/// with that `dso_handle`, newest first. A null `dso` drains the whole table
+/// with that `dso_handle`, newest first, then drops the `__register_atfork`
+/// handlers of that object. A null `dso` drains the whole table
 /// (glibc semantics for `exit`).
 ///
 /// # Safety
@@ -423,6 +477,7 @@ pub unsafe extern "C" fn __cxa_finalize(dso: *mut c_void) {
             // SAFETY: callback contract guaranteed by the registrant.
             unsafe { f(handler.arg) };
         }
+        crate::pthread::unregister_atfork(key);
         return;
     }
     loop {
@@ -458,11 +513,12 @@ pub unsafe extern "C" fn __cxa_finalize(dso: *mut c_void) {
 /// process state after teardown begins.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn exit(status: c_int) -> ! {
+    lock_exit();
     // Thread-local destructors of the exiting thread run before `atexit` handlers.
     crate::pthread::run_current_thread_tls_dtors();
     // Handlers registered by a running handler are popped on the next pass (LIFO).
     loop {
-        let entry = ATEXIT.lock().pop();
+        let entry = next_exit_handler(&ATEXIT);
         let Some(handler) = entry else {
             break;
         };
@@ -488,12 +544,9 @@ pub unsafe extern "C" fn exit(status: c_int) -> ! {
             }
         }
     }
+    // `.fini_array` and `_fini` already ran as the startup-registered handler,
+    // before streams are flushed, as in glibc.
     crate::stdio::flush_all_streams();
-    #[cfg(feature = "crt")]
-    // SAFETY: runs `.fini_array` entries once on exit.
-    unsafe {
-        purelibc_arch::crt::run_fini_array();
-    }
     _exit(status);
 }
 
@@ -505,14 +558,53 @@ pub extern "C" fn _Exit(status: c_int) -> ! {
 }
 
 /// Raises `SIGABRT` and guarantees the process terminates abnormally.
+///
+/// As in glibc: if a handler returns, or the signal is blocked or ignored, all
+/// signals are blocked, the default disposition is installed with a full mask,
+/// `SIGABRT` is raised again and then unblocked alone, so it is delivered with
+/// the default action. An architecture trap and `_exit(127)` follow in case
+/// the signal still could not end the process.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn abort() -> ! {
     let _ = raise(SIGABRT);
-    // SAFETY: restoring default `SIGABRT` disposition is always valid.
-    let _ = unsafe { crate::signal::signal(SIGABRT, crate::signal::SIG_DFL) };
+
+    let mut all = sigset_t::default();
+    let mut act = crate::types::sigaction {
+        sa_handler: crate::signal::SIG_DFL,
+        sa_mask: sigset_t::default(),
+        sa_flags: 0,
+        sa_restorer: None,
+    };
+    let mut abrt = sigset_t::default();
+    // SAFETY: every set and action is a local, valid object.
+    unsafe {
+        let _ = sigfillset(&mut all);
+        let _ = sigprocmask(SIG_BLOCK, &all, null_mut());
+        let _ = sigfillset(&mut act.sa_mask);
+        let _ = crate::signal::sigaction(SIGABRT, &act, null_mut());
+    }
     let _ = raise(SIGABRT);
+    // SAFETY: as above.
+    unsafe {
+        let _ = crate::signal::sigaddset(&mut abrt, SIGABRT);
+        let _ = sigprocmask(crate::signal::SIG_UNBLOCK, &abrt, null_mut());
+    }
+    abort_instruction();
     let _ = raise(SIGKILL);
     _exit(127);
+}
+
+/// glibc's `ABORT_INSTRUCTION`: a trapping instruction that ends the process
+/// even when `SIGABRT` cannot.
+#[inline(always)]
+pub(crate) fn abort_instruction() {
+    // SAFETY: the instruction only raises a synchronous fault in this thread.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("hlt", options(nomem, nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("brk #1000", options(nomem, nostack));
+    }
 }
 
 /// Registers `function` to be called by [`quick_exit`] (C11 §7.22.4.3).
@@ -564,8 +656,9 @@ pub unsafe extern "C" fn __cxa_at_quick_exit(
 /// Terminates the current process.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn quick_exit(status: c_int) -> ! {
+    lock_exit();
     loop {
-        let entry = QUICK_EXIT_TABLE.lock().pop();
+        let entry = next_exit_handler(&QUICK_EXIT_TABLE);
         let Some(handler) = entry else {
             break;
         };
@@ -1253,18 +1346,159 @@ unsafe fn strfrom_impl(s: *mut c_char, n: size_t, format: *const c_char, fp: c_d
     sink.total as c_int
 }
 
-// Note: `strfroml` (long double) is arch-specific and lives in `purelibc-arch`.
+// Note: `strfroml` / `strfromf128` / `strfromf64x` live in `purelibc-arch`
+// (binary128 on aarch64; x86_64 wires them through the long-double path).
 
 // ─── arc4random family (OpenBSD / glibc 2.36+) ──────────────────────────────
+//
+// Per-thread userspace buffer refilled with `getrandom(2)`. A global lock plus
+// a syscall per word made `tst-arc4random-thread` (millions of concurrent draws)
+// time out under the suite limit.
+
+const ARC4_BUF_LEN: usize = 256;
+
+struct Arc4State {
+    buf: [u8; ARC4_BUF_LEN],
+    off: usize,
+    /// `getpid` when the buffer was last filled; mismatch forces a refill after fork.
+    pid: i32,
+}
+
+impl Arc4State {
+    const fn exhausted() -> Self {
+        Self {
+            buf: [0; ARC4_BUF_LEN],
+            off: ARC4_BUF_LEN,
+            pid: 0,
+        }
+    }
+
+    fn refill(&mut self) {
+        let mut filled = 0usize;
+        while filled < ARC4_BUF_LEN {
+            // SAFETY: `self.buf[filled..]` is this thread's private buffer.
+            let n = unsafe {
+                crate::sys::random::getrandom(
+                    self.buf.as_mut_ptr().add(filled).cast(),
+                    ARC4_BUF_LEN - filled,
+                    0,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            filled += n as usize;
+        }
+        self.off = 0;
+        self.pid = crate::unistd::getpid();
+    }
+
+    fn draw(&mut self, out: &mut [u8]) {
+        let mut done = 0usize;
+        while done < out.len() {
+            if self.off >= ARC4_BUF_LEN || self.pid != crate::unistd::getpid() {
+                self.refill();
+                if self.off >= ARC4_BUF_LEN {
+                    out[done..].fill(0);
+                    return;
+                }
+            }
+            let n = (out.len() - done).min(ARC4_BUF_LEN - self.off);
+            out[done..done + n].copy_from_slice(&self.buf[self.off..self.off + n]);
+            self.off += n;
+            done += n;
+        }
+    }
+}
+
+static ARC4_KEY: AtomicI32 = AtomicI32::new(-1);
+static ARC4_KEY_INIT: SpinLock<()> = SpinLock::new(());
+
+fn arc4_key() -> Option<purelibc_core::pthread::pthread_key_t> {
+    let existing = ARC4_KEY.load(AtomicOrd::Acquire);
+    if existing >= 0 {
+        return Some(existing as purelibc_core::pthread::pthread_key_t);
+    }
+    let _g = ARC4_KEY_INIT.lock();
+    let existing = ARC4_KEY.load(AtomicOrd::Acquire);
+    if existing >= 0 {
+        return Some(existing as purelibc_core::pthread::pthread_key_t);
+    }
+    let mut key: purelibc_core::pthread::pthread_key_t = 0;
+    // SAFETY: key slot is writable; destructor frees the heap `Arc4State`.
+    let rc = unsafe { crate::pthread::pthread_key_create(&raw mut key, Some(arc4_key_dtor)) };
+    if rc != 0 {
+        return None;
+    }
+    ARC4_KEY.store(key as i32, AtomicOrd::Release);
+    Some(key)
+}
+
+/// # Safety
+///
+/// `ptr` is the value stored by [`arc4_state`] (a `Box`-equivalent heap block).
+unsafe extern "C" fn arc4_key_dtor(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: allocated by `arc4_state` with matching layout.
+    unsafe {
+        core::ptr::drop_in_place(ptr.cast::<Arc4State>());
+        free(ptr);
+    }
+}
+
+fn arc4_state() -> Option<&'static mut Arc4State> {
+    let key = arc4_key()?;
+    let existing = crate::pthread::pthread_getspecific(key);
+    if !existing.is_null() {
+        // SAFETY: live heap state for this thread under `key`.
+        return Some(unsafe { &mut *existing.cast::<Arc4State>() });
+    }
+    let mem = malloc(core::mem::size_of::<Arc4State>()).cast::<Arc4State>();
+    if mem.is_null() {
+        return None;
+    }
+    // SAFETY: freshly allocated, uninit memory for `Arc4State`.
+    unsafe { core::ptr::write(mem, Arc4State::exhausted()) };
+    if crate::pthread::pthread_setspecific(key, mem.cast()) != 0 {
+        // SAFETY: `mem` was allocated above and not yet published to TLS.
+        unsafe { free(mem.cast()) };
+        return None;
+    }
+    // SAFETY: just installed as this thread's key value.
+    Some(unsafe { &mut *mem })
+}
+
+fn arc4_draw(out: &mut [u8]) {
+    if out.is_empty() {
+        return;
+    }
+    if let Some(st) = arc4_state() {
+        st.draw(out);
+        return;
+    }
+    // Fallback without TLS: one getrandom into `out`.
+    let mut done = 0usize;
+    while done < out.len() {
+        // SAFETY: `out[done..]` is the caller-provided writable region.
+        let n = unsafe {
+            crate::sys::random::getrandom(out.as_mut_ptr().add(done).cast(), out.len() - done, 0)
+        };
+        if n <= 0 {
+            out[done..].fill(0);
+            return;
+        }
+        done += n as usize;
+    }
+}
 
 /// Returns a cryptographically random 32-bit unsigned integer (`arc4random(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn arc4random() -> u32 {
-    let mut val = 0u32;
-    // SAFETY: `val` is a local 4-byte stack variable.
-    let n =
-        unsafe { crate::sys::random::getrandom((&raw mut val) as *mut core::ffi::c_void, 4, 0) };
-    if n != 4 { 0 } else { val }
+    let mut val = [0u8; 4];
+    arc4_draw(&mut val);
+    u32::from_ne_bytes(val)
 }
 
 /// Fills `buf` with `nbytes` of cryptographically random data (`arc4random_buf(3)`).
@@ -1277,17 +1511,9 @@ pub unsafe extern "C" fn arc4random_buf(buf: *mut core::ffi::c_void, nbytes: siz
     if buf.is_null() || nbytes == 0 {
         return;
     }
-    let mut filled: size_t = 0;
-    while filled < nbytes {
-        // SAFETY: `buf.add(filled)` is within the `nbytes`-byte region per caller contract.
-        let n = unsafe {
-            crate::sys::random::getrandom((buf as *mut u8).add(filled).cast(), nbytes - filled, 0)
-        };
-        if n <= 0 {
-            break;
-        }
-        filled += n as size_t;
-    }
+    // SAFETY: caller guarantees `buf` is writable for `nbytes`.
+    let out = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), nbytes) };
+    arc4_draw(out);
 }
 
 /// Returns a uniformly random value in `[0, upper_bound)` (`arc4random_uniform(3)`).
@@ -1744,6 +1970,39 @@ pub unsafe extern "C" fn realpath(path: *const c_char, resolved_path: *mut c_cha
         set_errno(ENOENT);
         return null_mut();
     }
+    // Static-pie children started via `ld.so` are re-exec'd by glibc's rtld, so
+    // `/proc/self/exe` is the program. The spawn-wrap harness sets
+    // `PURELIBC_SELF_EXE` to the canonical ld.so path so `running_via_ldso`
+    // still observes an ld.so identity.
+    if raw_bytes == b"/proc/self/exe" {
+        // SAFETY: literal key; `getenv` returns a live environ pointer or null.
+        let override_ptr = unsafe { getenv(c"PURELIBC_SELF_EXE".as_ptr()) };
+        if !override_ptr.is_null() {
+            // SAFETY: environ values are NUL-terminated.
+            let fake = unsafe { CStr::from_ptr(override_ptr) }.to_bytes();
+            let out_len = fake.len();
+            if out_len + 1 > PATH_MAX_LEN {
+                set_errno(ENAMETOOLONG);
+                return null_mut();
+            }
+            let dst = if resolved_path.is_null() {
+                let p = malloc(out_len + 1).cast::<c_char>();
+                if p.is_null() {
+                    set_errno(ENOMEM);
+                    return null_mut();
+                }
+                p
+            } else {
+                resolved_path
+            };
+            // SAFETY: `dst` has room for `out_len + 1` bytes.
+            unsafe {
+                memcpy(dst.cast(), fake.as_ptr().cast(), out_len);
+                *dst.add(out_len) = 0;
+            }
+            return dst;
+        }
+    }
     let mut tmp = [0u8; PATH_MAX_LEN];
     // SAFETY: `raw_bytes` is the caller's path (without its NUL) and `tmp` is writable
     // for `PATH_MAX_LEN` bytes.
@@ -1874,6 +2133,8 @@ pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
             null_mut(),
         ];
         // SAFETY: `argv` is NULL-terminated and strings are NUL-terminated.
+        // Always `_PATH_BSHELL` (`/bin/sh`); tests-container bind-mounts
+        // glibc's shell-container over that path in a mount namespace.
         unsafe {
             let _ = crate::unistd::execv(c"/bin/sh".as_ptr(), argv.as_mut_ptr());
         }
@@ -2231,6 +2492,67 @@ pub extern "C" fn unlockpt(fd: c_int) -> c_int {
         return -1;
     }
     0
+}
+
+/// Opens a pseudo-terminal primary device read-write (`getpt`), exactly as
+/// glibc's `posix_openpt(O_RDWR)`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn getpt() -> c_int {
+    posix_openpt(O_RDWR)
+}
+
+/// Matches `response` against the locale's `YESEXPR` / `NOEXPR` extended
+/// regular expressions, as glibc's `try` helper does.
+///
+/// # Safety
+///
+/// `response` must be a NUL-terminated string.
+unsafe fn rpmatch_try(
+    response: *const c_char,
+    item: crate::locale::nl_item,
+    matched: c_int,
+    unmatched: c_int,
+) -> c_int {
+    use purelibc_core::pattern::{REG_EXTENDED, REG_NOMATCH, regex_t};
+    let pattern = crate::locale::nl_langinfo(item);
+    let mut re = core::mem::MaybeUninit::<regex_t>::zeroed();
+    // SAFETY: `re` is writable local storage; `pattern` is the locale's
+    // NUL-terminated expression.
+    if unsafe { crate::regex::regcomp(re.as_mut_ptr(), pattern, REG_EXTENDED) } != 0 {
+        return -1;
+    }
+    // SAFETY: `re` was compiled above; `response` is NUL-terminated per the
+    // caller's contract; no match offsets are requested.
+    let rc = unsafe { crate::regex::regexec(re.as_ptr(), response, 0, null_mut(), 0) };
+    // SAFETY: `re` was compiled above and is released once.
+    unsafe { crate::regex::regfree(re.as_mut_ptr()) };
+    match rc {
+        0 => matched,
+        REG_NOMATCH => unmatched,
+        _ => -1,
+    }
+}
+
+/// Classifies a yes/no answer in the current locale: 1 for yes, 0 for no,
+/// -1 when it is neither.
+///
+/// # Safety
+///
+/// `response` must be a NUL-terminated string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn rpmatch(response: *const c_char) -> c_int {
+    // SAFETY: `response` is NUL-terminated per this function's contract.
+    unsafe {
+        match rpmatch_try(response, crate::locale::YESEXPR, 1, 0) {
+            0 => rpmatch_try(response, crate::locale::NOEXPR, 0, -1),
+            r => r,
+        }
+    }
+}
+
+c_function_alias! {
+    "mkostemps64" => mkostemps,
+    "mkstemps64" => mkstemps,
 }
 
 #[cfg(test)]

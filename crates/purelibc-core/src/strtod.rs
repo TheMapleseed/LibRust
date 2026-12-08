@@ -235,6 +235,20 @@ fn grouped_int_end(s: &[u8], nf: &NumFormat<'_>) -> (usize, bool) {
     (i, false)
 }
 
+/// Length of the correctly grouped prefix of `s`, a run of ASCII digits and
+/// `nf.thousands` separators (glibc `__correctly_grouped_prefixmb`).
+pub fn grouped_prefix_len(s: &[u8], nf: &NumFormat<'_>) -> usize {
+    // A first group size of 0 or `CHAR_MAX` (or a negative `char`) disables grouping.
+    let no_grouping = nf
+        .grouping
+        .first()
+        .is_none_or(|&g| g == 0 || g >= GROUP_END);
+    if nf.thousands.is_empty() || no_grouping {
+        return s.iter().take_while(|b| b.is_ascii_digit()).count();
+    }
+    grouped_int_end(s, nf).0
+}
+
 /// Scans a decimal mantissa and exponent into a [`Decimal`]; returns
 /// `(decimal, exp10, consumed)`.
 fn scan_decimal<const N: usize>(

@@ -51,9 +51,9 @@ pub enum VISIT {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct hsearch_data {
-    table: *mut c_void,
-    size: c_uint,
-    filled: c_uint,
+    pub(crate) table: *mut c_void,
+    pub(crate) size: c_uint,
+    pub(crate) filled: c_uint,
 }
 
 impl Default for hsearch_data {
@@ -563,6 +563,39 @@ pub unsafe extern "C" fn twalk(
     let Some(act) = action else {
         return;
     };
+    let mut ctx = act;
+    // SAFETY: `ctx` lives for the walk; bridge only reads it.
+    unsafe {
+        twalk_r(root, Some(twalk_bridge), (&raw mut ctx).cast::<c_void>());
+    }
+}
+
+unsafe extern "C" fn twalk_bridge(
+    node: *const c_void,
+    which: VISIT,
+    depth: c_int,
+    closure: *mut c_void,
+) {
+    // SAFETY: `closure` points at the stack `act` in [`twalk`].
+    let act = unsafe { *closure.cast::<unsafe extern "C" fn(*const c_void, VISIT, c_int)>() };
+    // SAFETY: invoking the original `twalk` callback.
+    unsafe { act(node, which, depth) };
+}
+
+/// Traverses binary tree with a caller closure (`twalk_r(3)`).
+///
+/// # Safety
+///
+/// `root` must be null or a valid tree created by [`tsearch`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn twalk_r(
+    root: *const c_void,
+    action: Option<unsafe extern "C" fn(*const c_void, VISIT, c_int, *mut c_void)>,
+    closure: *mut c_void,
+) {
+    let Some(act) = action else {
+        return;
+    };
     if root.is_null() {
         return;
     }
@@ -591,7 +624,7 @@ pub unsafe extern "C" fn twalk(
         let (left, right) = unsafe { ((*node).left, (*node).right) };
         if left.is_null() && right.is_null() {
             // SAFETY: invoking caller callback on leaf.
-            unsafe { act(node.cast(), VISIT::leaf, depth) };
+            unsafe { act(node.cast(), VISIT::leaf, depth, closure) };
             continue;
         }
         if sp + 3 > cap {
@@ -613,7 +646,7 @@ pub unsafe extern "C" fn twalk(
         match phase {
             0 => {
                 // SAFETY: invoking callback in preorder.
-                unsafe { act(node.cast(), VISIT::preorder, depth) };
+                unsafe { act(node.cast(), VISIT::preorder, depth, closure) };
                 // Push postorder + left child.
                 // SAFETY: `sp + 2 <= cap`.
                 unsafe {
@@ -627,7 +660,7 @@ pub unsafe extern "C" fn twalk(
             }
             1 => {
                 // SAFETY: invoking callback in postorder (in-order).
-                unsafe { act(node.cast(), VISIT::postorder, depth) };
+                unsafe { act(node.cast(), VISIT::postorder, depth, closure) };
                 // SAFETY: `sp + 2 <= cap`.
                 unsafe {
                     *stack.add(sp) = (node, 2, depth);
@@ -640,7 +673,7 @@ pub unsafe extern "C" fn twalk(
             }
             _ => {
                 // SAFETY: invoking callback in endorder.
-                unsafe { act(node.cast(), VISIT::endorder, depth) };
+                unsafe { act(node.cast(), VISIT::endorder, depth, closure) };
             }
         }
     }

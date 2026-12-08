@@ -13,10 +13,8 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int};
-use core::panic::PanicInfo;
-
 use purelibc::malloc::Malloc;
-use purelibc::stdlib::{abort, getenv};
+use purelibc::stdlib::getenv;
 use purelibc::string::strlen;
 use purelibc::unistd::{STDERR_FILENO, STDOUT_FILENO, write};
 
@@ -124,8 +122,9 @@ pub unsafe extern "C" fn main(
 }
 
 /// Reports a panic and aborts. Rust requires a panic handler in `no_std` binaries.
+#[cfg(not(test))]
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(_info: &core::panic::PanicInfo) -> ! {
     put(STDERR_FILENO, b"panic: aborting\n");
-    abort()
+    purelibc::stdlib::abort()
 }

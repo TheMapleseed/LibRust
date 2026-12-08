@@ -1,6 +1,7 @@
 //! Berkeley sockets API (`<sys/socket.h>`).
 
 use core::ffi::{c_int, c_uint, c_void};
+use core::ptr::null_mut;
 
 use pure_syscall::{nr, syscall2, syscall3, syscall4, syscall5};
 pub use purelibc_core::net::{
@@ -18,7 +19,58 @@ pub use purelibc_core::net::{
     cmsg_align as CMSG_ALIGN, cmsg_len as CMSG_LEN, cmsg_space as CMSG_SPACE,
 };
 
+use crate::netinet::in_::{sockaddr_in, sockaddr_in6};
 use crate::types::{size_t, socklen_t, ssize_t, timespec};
+
+/// Returns the traditional sockaddr length for `af` (`__libc_sa_len`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn __libc_sa_len(af: c_int) -> c_int {
+    match af {
+        AF_INET => core::mem::size_of::<sockaddr_in>() as c_int,
+        AF_INET6 => core::mem::size_of::<sockaddr_in6>() as c_int,
+        AF_UNIX => 110, // `sizeof(sockaddr_un)` on Linux (`AF_LOCAL` is the same value)
+        AF_NETLINK => 12,
+        AF_PACKET => 20,
+        _ => 0,
+    }
+}
+
+/// Returns the next ancillary header after `cmsg` (`__cmsg_nxthdr` / `CMSG_NXTHDR`).
+///
+/// # Safety
+///
+/// `mhdr` must describe a valid control buffer; `cmsg` must point inside it.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __cmsg_nxthdr(mhdr: *mut msghdr, cmsg: *mut cmsghdr) -> *mut cmsghdr {
+    if mhdr.is_null() || cmsg.is_null() {
+        return null_mut();
+    }
+    let hdr_size = core::mem::size_of::<cmsghdr>();
+    // SAFETY: caller guarantees `cmsg` and `mhdr` are valid for these reads.
+    let (len, ctrl, ctrl_len) = unsafe {
+        (
+            (*cmsg).cmsg_len as size_t,
+            (*mhdr).msg_control.cast::<u8>(),
+            (*mhdr).msg_controllen as size_t,
+        )
+    };
+    if len < hdr_size || ctrl.is_null() {
+        return null_mut();
+    }
+    let cmsg_u = cmsg as usize;
+    let next_u = cmsg_u.wrapping_add(CMSG_ALIGN(len));
+    let end_u = (ctrl as usize).wrapping_add(ctrl_len);
+    if next_u < cmsg_u || next_u.wrapping_add(hdr_size) > end_u {
+        return null_mut();
+    }
+    let next = next_u as *mut cmsghdr;
+    // SAFETY: `next` fits a full `cmsghdr` inside the control buffer.
+    let next_len = unsafe { (*next).cmsg_len as size_t };
+    if next_u.wrapping_add(CMSG_ALIGN(next_len.max(hdr_size))) > end_u {
+        return null_mut();
+    }
+    next
+}
 
 fn to_kernel_msghdr(m: &msghdr) -> KernelMsghdr {
     KernelMsghdr {
@@ -347,8 +399,7 @@ pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int
             let mut off = 0usize;
             while off + core::mem::size_of::<cmsghdr>() <= clen {
                 let hdr = buf_ptr.add(off).cast::<cmsghdr>();
-                let len = (*hdr).cmsg_len as usize;
-                (*hdr).__pad1 = 0;
+                let len = (*hdr).cmsg_len;
                 if len < core::mem::size_of::<cmsghdr>() {
                     break;
                 }
@@ -721,6 +772,26 @@ pub unsafe extern "C" fn getsockopt(
         )
     };
     crate::ret_c_int(raw)
+}
+
+/// Returns 1 if `fd` is of file type `fdtype` (an `S_IF*` value), 0 if not,
+/// or -1 when `fd` cannot be examined. `errno` is preserved.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn isfdtype(fd: c_int, fdtype: c_int) -> c_int {
+    let mut st = crate::sys::stat::stat::default();
+    let saved = crate::errno::get_errno();
+    // SAFETY: `st` is a writable local.
+    let rc = unsafe { crate::sys::stat::fstat(fd, &mut st) };
+    crate::errno::set_errno(saved);
+    if rc != 0 {
+        return rc;
+    }
+    c_int::from(st.st_mode & crate::sys::stat::S_IFMT == fdtype as crate::types::mode_t)
+}
+
+c_function_alias! {
+    "__connect" => connect,
+    "__send" => send,
 }
 
 #[cfg(test)]

@@ -1,45 +1,38 @@
-/* Purelibc declarative C ABI header: <getopt.h> */
+/* Declarations for getopt.
+   Copyright (C) 1989-2026 Free Software Foundation, Inc.
+   This file is part of the GNU C Library.
+   Unlike the bulk of the getopt implementation, this file is NOT part
+   of gnulib; gnulib also has a getopt.h but it is different.
+
+   The GNU C Library is free software; you can redistribute it and/or
+   modify it under the terms of the GNU Lesser General Public
+   License as published by the Free Software Foundation; either
+   version 2.1 of the License, or (at your option) any later version.
+
+   The GNU C Library is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   Lesser General Public License for more details.
+
+   You should have received a copy of the GNU Lesser General Public
+   License along with the GNU C Library; if not, see
+   <https://www.gnu.org/licenses/>.  */
+
 #ifndef _GETOPT_H
-#define _GETOPT_H
+#define _GETOPT_H 1
 
-#ifdef __cplusplus
-extern "C" {
+#include <features.h>
+
+/* The type of the 'argv' argument to getopt_long and getopt_long_only
+   is properly 'char **', since both functions may write to the array
+   (in order to move all the options to the beginning).  However, for
+   compatibility with old versions of LSB, glibc has to use 'char *const *'
+   instead.  */
+#ifndef __getopt_argv_const
+# define __getopt_argv_const const
 #endif
 
-struct option {
-    const char *name;
-    int has_arg;
-    int *flag;
-    int val;
-};
+#include <bits/getopt_core.h>
+#include <bits/getopt_ext.h>
 
-#define no_argument 0
-#define required_argument 1
-#define optional_argument 2
-
-extern char *optarg;
-extern int optind;
-extern int opterr;
-extern int optopt;
-
-int getopt(int argc, char *const argv[], const char *optstring);
-int getopt_long(
-    int argc,
-    char *const argv[],
-    const char *optstring,
-    const struct option *longopts,
-    int *longindex
-);
-int getopt_long_only(
-    int argc,
-    char *const argv[],
-    const char *optstring,
-    const struct option *longopts,
-    int *longindex
-);
-
-#ifdef __cplusplus
-}
-#endif
-
-#endif /* _GETOPT_H */
+#endif /* getopt.h */

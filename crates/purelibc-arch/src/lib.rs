@@ -11,9 +11,13 @@ extern crate std;
 
 #[cfg(feature = "crt")]
 pub mod crt;
+pub mod efgcvt;
 pub mod fenv;
 pub mod ldbl;
 pub mod numfmt;
+pub mod pkey;
+#[cfg(feature = "crt")]
+mod selfreloc;
 pub mod setjmp;
 pub mod sigreturn;
 pub mod syscall_asm;

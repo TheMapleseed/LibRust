@@ -3,6 +3,10 @@
 use core::ffi::c_int;
 
 use crate::errno::{EINVAL, ERANGE};
+use crate::strtod::{NumFormat, grouped_prefix_len};
+
+/// glibc's `CHAR_MAX` grouping terminator.
+const GROUP_END: u8 = 127;
 
 #[inline]
 const fn is_c_space(b: u8) -> bool {
@@ -154,6 +158,100 @@ pub fn parse_u64_slice_ex(
     }
 }
 
+/// [`parse_u64_slice_ex`] with glibc's `group` flag (`__strtol_internal(..., 1)`):
+/// in base 10, the digits may carry `nf.thousands` separators as far as they
+/// are grouped by `nf.grouping`; the separators are skipped. Other bases, and
+/// locales without grouping, parse exactly as without the flag.
+pub fn parse_u64_grouped(
+    bytes: &[u8],
+    base: c_int,
+    signed: bool,
+    allow_binary: bool,
+    nf: &NumFormat<'_>,
+) -> ParsedInt {
+    let grouping_off = nf.thousands.is_empty()
+        || nf
+            .grouping
+            .first()
+            .is_none_or(|&g| g == 0 || g >= GROUP_END);
+    if grouping_off || !(base == 0 || base == 10) {
+        return parse_u64_slice_ex(bytes, base, signed, allow_binary);
+    }
+
+    let mut i = 0usize;
+    while i < bytes.len() && is_c_space(bytes[i]) {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+        neg = bytes[i] == b'-';
+        i += 1;
+    }
+    // Base 0 resolves to 10 only without a `0` prefix (octal, hex, binary).
+    if base == 0 && bytes.get(i) == Some(&b'0') {
+        return parse_u64_slice_ex(bytes, base, signed, allow_binary);
+    }
+
+    let digits = &bytes[i..];
+    let none = ParsedInt {
+        value: 0,
+        consumed: 0,
+        errno: None,
+    };
+    if digits.starts_with(nf.thousands) {
+        return none;
+    }
+    let end = grouped_prefix_len(digits, nf);
+
+    let limit = if !signed {
+        u64::MAX
+    } else if neg {
+        (i64::MAX as u64) + 1
+    } else {
+        i64::MAX as u64
+    };
+    let (cutoff, cutlim) = (limit / 10, limit % 10);
+    let mut acc: u64 = 0;
+    let mut any = false;
+    let mut overflow = false;
+    let mut k = 0usize;
+    while k < end {
+        if digits[k..end].starts_with(nf.thousands) {
+            k += nf.thousands.len();
+            continue;
+        }
+        let d = u64::from(digits[k] - b'0');
+        any = true;
+        if overflow || acc > cutoff || (acc == cutoff && d > cutlim) {
+            overflow = true;
+        } else {
+            acc = acc * 10 + d;
+        }
+        k += 1;
+    }
+    if !any {
+        return none;
+    }
+    let consumed = i + end;
+    if overflow {
+        let value = match (signed, neg) {
+            (false, _) => u64::MAX,
+            (true, true) => i64::MIN as u64,
+            (true, false) => i64::MAX as u64,
+        };
+        return ParsedInt {
+            value,
+            consumed,
+            errno: Some(ERANGE),
+        };
+    }
+    ParsedInt {
+        value: if neg { acc.wrapping_neg() } else { acc },
+        consumed,
+        errno: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +286,34 @@ mod tests {
         let p2 = parse_u64_slice_ex(b"-0B11111", 2, true, true);
         assert_eq!(p2.value as i64, -31);
         assert_eq!(p2.consumed, 8);
+    }
+
+    #[test]
+    fn grouped_parse_follows_the_locale_grouping() {
+        let de = NumFormat {
+            radix: b",",
+            thousands: b".",
+            grouping: &[3, 3],
+        };
+        let p = parse_u64_grouped(b" -1.234.567x", 10, true, false, &de);
+        assert_eq!(
+            (p.value as i64, p.consumed, p.errno),
+            (-1_234_567, 11, None)
+        );
+        // A wrong group ends the number at the separator in front of it.
+        let p = parse_u64_grouped(b"12.34", 10, true, false, &de);
+        assert_eq!((p.value, p.consumed), (12, 2));
+        // A leading separator is no number at all.
+        let p = parse_u64_grouped(b".123", 10, true, false, &de);
+        assert_eq!((p.value, p.consumed), (0, 0));
+        // Other bases, a `0` prefix under base 0, and the C locale ignore it.
+        let p = parse_u64_grouped(b"1.234", 16, true, false, &de);
+        assert_eq!((p.value, p.consumed), (1, 1));
+        let p = parse_u64_grouped(b"01.234", 0, true, false, &de);
+        assert_eq!((p.value, p.consumed), (1, 2));
+        let p = parse_u64_grouped(b"1.234", 10, true, false, &NumFormat::C);
+        assert_eq!((p.value, p.consumed), (1, 1));
+        let p = parse_u64_grouped(b"18.446.744.073.709.551.616", 10, false, false, &de);
+        assert_eq!((p.value, p.errno), (u64::MAX, Some(ERANGE)));
     }
 }

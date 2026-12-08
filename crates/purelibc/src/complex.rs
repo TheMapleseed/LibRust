@@ -59,7 +59,7 @@ pub struct Complex32 {
 
 impl Complex32 {
     #[inline]
-    fn from_parts(re: c_float, im: c_float) -> Self {
+    pub(crate) fn from_parts(re: c_float, im: c_float) -> Self {
         #[cfg(target_arch = "x86_64")]
         {
             Self(c32_to_x86_f64_bits(re, im))
@@ -370,6 +370,100 @@ pub extern "C" fn catanh(z: Complex64) -> Complex64 {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn catanhf(z: Complex32) -> Complex32 {
     Complex32::from_core64(c64_atanh(z.to_core64()))
+}
+
+c_function_alias! {
+    "cabsf32" => crate::complex::cabsf,
+    "cabsf32x" => crate::complex::cabs,
+    "cabsf64" => crate::complex::cabs,
+    "cacosf32" => crate::complex::cacosf,
+    "cacosf32x" => crate::complex::cacos,
+    "cacosf64" => crate::complex::cacos,
+    "cacoshf32" => crate::complex::cacoshf,
+    "cacoshf32x" => crate::complex::cacosh,
+    "cacoshf64" => crate::complex::cacosh,
+    "cargf32" => crate::complex::cargf,
+    "cargf32x" => crate::complex::carg,
+    "cargf64" => crate::complex::carg,
+    "casinf32" => crate::complex::casinf,
+    "casinf32x" => crate::complex::casin,
+    "casinf64" => crate::complex::casin,
+    "casinhf32" => crate::complex::casinhf,
+    "casinhf32x" => crate::complex::casinh,
+    "casinhf64" => crate::complex::casinh,
+    "catanf32" => crate::complex::catanf,
+    "catanf32x" => crate::complex::catan,
+    "catanf64" => crate::complex::catan,
+    "catanhf32" => crate::complex::catanhf,
+    "catanhf32x" => crate::complex::catanh,
+    "catanhf64" => crate::complex::catanh,
+    "ccosf32" => crate::complex::ccosf,
+    "ccosf32x" => crate::complex::ccos,
+    "ccosf64" => crate::complex::ccos,
+    "ccoshf32" => crate::complex::ccoshf,
+    "ccoshf32x" => crate::complex::ccosh,
+    "ccoshf64" => crate::complex::ccosh,
+    "cexpf32" => crate::complex::cexpf,
+    "cexpf32x" => crate::complex::cexp,
+    "cexpf64" => crate::complex::cexp,
+    "cimagf32" => crate::complex::cimagf,
+    "cimagf32x" => crate::complex::cimag,
+    "cimagf64" => crate::complex::cimag,
+    "clogf32" => crate::complex::clogf,
+    "clogf32x" => crate::complex::clog,
+    "clogf64" => crate::complex::clog,
+    "conjf32" => crate::complex::conjf,
+    "conjf32x" => crate::complex::conj,
+    "conjf64" => crate::complex::conj,
+    "cpowf32" => crate::complex::cpowf,
+    "cpowf32x" => crate::complex::cpow,
+    "cpowf64" => crate::complex::cpow,
+    "cprojf32" => crate::complex::cprojf,
+    "cprojf32x" => crate::complex::cproj,
+    "cprojf64" => crate::complex::cproj,
+    "crealf32" => crate::complex::crealf,
+    "crealf32x" => crate::complex::creal,
+    "crealf64" => crate::complex::creal,
+    "csinf32" => crate::complex::csinf,
+    "csinf32x" => crate::complex::csin,
+    "csinf64" => crate::complex::csin,
+    "csinhf32" => crate::complex::csinhf,
+    "csinhf32x" => crate::complex::csinh,
+    "csinhf64" => crate::complex::csinh,
+    "csqrtf32" => crate::complex::csqrtf,
+    "csqrtf32x" => crate::complex::csqrt,
+    "csqrtf64" => crate::complex::csqrt,
+    "ctanf32" => crate::complex::ctanf,
+    "ctanf32x" => crate::complex::ctan,
+    "ctanf64" => crate::complex::ctan,
+    "ctanhf32" => crate::complex::ctanhf,
+    "ctanhf32x" => crate::complex::ctanh,
+    "ctanhf64" => crate::complex::ctanh,
+}
+
+c_function_alias! {
+    "cabsf64x" => cabs,
+    "cacosf64x" => cacos,
+    "cacoshf64x" => cacosh,
+    "cargf64x" => carg,
+    "casinf64x" => casin,
+    "casinhf64x" => casinh,
+    "catanf64x" => catan,
+    "catanhf64x" => catanh,
+    "ccosf64x" => ccos,
+    "ccoshf64x" => ccosh,
+    "cexpf64x" => cexp,
+    "cimagf64x" => cimag,
+    "clogf64x" => clog,
+    "conjf64x" => conj,
+    "cpowf64x" => cpow,
+    "cprojf64x" => cproj,
+    "crealf64x" => creal,
+    "csinf64x" => csin,
+    "csinhf64x" => csinh,
+    "csqrtf64x" => csqrt,
+    "ctanf64x" => ctan,
+    "ctanhf64x" => ctanh,
 }
 
 #[cfg(test)]

@@ -51,6 +51,10 @@ pub unsafe extern "C" fn fstatfs64(fd: c_int, buf: *mut statfs) -> c_int {
     unsafe { fstatfs(fd, buf) }
 }
 
+c_function_alias! {
+    "__statfs" => statfs,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

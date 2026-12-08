@@ -477,6 +477,44 @@ pub unsafe extern "C" fn globfree(pglob: *mut glob_t) {
     let _ = null::<c_void>();
 }
 
+/// Returns nonzero when `pattern` contains unquoted glob metacharacters
+/// (`glob_pattern_p(3)`).
+///
+/// # Safety
+///
+/// `pattern` must be a readable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn glob_pattern_p(pattern: *const c_char, quote: c_int) -> c_int {
+    // SAFETY: `pattern` is a NUL-terminated C string.
+    let Some(bytes) = (unsafe { cstr(pattern) }) else {
+        return 0;
+    };
+    let quote = quote != 0;
+    let mut bracket = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'?' | b'*' => return 1,
+            b'\\' if quote => {
+                if i + 1 < bytes.len() {
+                    i += 1;
+                }
+            }
+            b'[' => bracket = true,
+            b']' if bracket => return 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    0
+}
+
+c_function_alias! {
+    "glob64" => glob,
+    "globfree64" => globfree,
+    "__glob_pattern_p" => glob_pattern_p,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

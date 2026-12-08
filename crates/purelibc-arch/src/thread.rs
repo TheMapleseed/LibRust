@@ -72,6 +72,33 @@ global_asm!(
     "mov rax, -22",
     "ret",
 
+    // glibc `__clone3(cl_args, size, fn, arg)`: the kernel starts the child on
+    // `cl_args->stack + stack_size`; it runs `fn(arg)`, then `exit(2)`s with the result.
+    ".globl purelibc_clone3_fn",
+    ".type purelibc_clone3_fn,@function",
+    "purelibc_clone3_fn:",
+    "test rdi, rdi",
+    "jz 5f",
+    "test rdx, rdx",
+    "jz 5f",
+    "mov r8, rcx",
+    "mov eax, {nr_clone3}",
+    "syscall",
+    "test rax, rax",
+    "jz 6f",
+    "ret",
+    "6:",
+    "xor ebp, ebp",
+    "mov rdi, r8",
+    "call rdx",
+    "mov edi, eax",
+    "mov eax, {nr_exit}",
+    "syscall",
+    "ud2",
+    "5:",
+    "mov rax, -22",
+    "ret",
+
     ".globl purelibc_syscall_cp_asm",
     ".globl __purelibc_cp_begin",
     ".globl __purelibc_cp_after",
@@ -96,6 +123,7 @@ global_asm!(
     "mov rax, -125",
     "ret",
     nr_clone = const pure_syscall::nr::CLONE,
+    nr_clone3 = const pure_syscall::nr::CLONE3,
     nr_exit = const pure_syscall::nr::EXIT,
 );
 
@@ -156,6 +184,31 @@ global_asm!(
     "mov x0, #-22",
     "ret",
 
+    // glibc `__clone3(cl_args, size, fn, arg)`: the kernel starts the child on
+    // `cl_args->stack + stack_size`; it runs `fn(arg)`, then `exit(2)`s with the result.
+    ".globl purelibc_clone3_fn",
+    ".type purelibc_clone3_fn,%function",
+    "purelibc_clone3_fn:",
+    "cbz x0, 5f",
+    "cbz x2, 5f",
+    "mov x10, x2",
+    "mov x11, x3",
+    "mov x8, #{nr_clone3}",
+    "svc #0",
+    "cbz x0, 6f",
+    "ret",
+    "6:",
+    "mov x29, #0",
+    "mov x30, #0",
+    "mov x0, x11",
+    "blr x10",
+    "mov x8, #{nr_exit}",
+    "svc #0",
+    "brk #0",
+    "5:",
+    "mov x0, #-22",
+    "ret",
+
     ".globl purelibc_syscall_cp_asm",
     ".globl __purelibc_cp_begin",
     ".globl __purelibc_cp_after",
@@ -179,6 +232,7 @@ global_asm!(
     "mov x0, #-125",
     "ret",
     nr_clone = const pure_syscall::nr::CLONE,
+    nr_clone3 = const pure_syscall::nr::CLONE3,
     nr_exit = const pure_syscall::nr::EXIT,
 );
 
@@ -216,6 +270,23 @@ unsafe extern "C" {
         ptid: *mut i32,
         tls: *mut c_void,
         ctid: *mut i32,
+    ) -> isize;
+
+    /// Raw `clone3(2)` in glibc's `__clone3` convention: the child starts on the stack
+    /// described by `cl_args`, runs `entry(arg)` and exits (via `exit(2)`) with its
+    /// return value. Returns the child's id, or a negated errno (`-EINVAL` for a null
+    /// `cl_args`/`entry`).
+    ///
+    /// # Safety
+    ///
+    /// `cl_args` must point to `size` readable bytes of a kernel `struct clone_args`
+    /// whose stack stays valid for the child, and whose pointer fields satisfy
+    /// `clone3(2)` for its `flags`.
+    pub fn purelibc_clone3_fn(
+        cl_args: *mut c_void,
+        size: usize,
+        entry: unsafe extern "C" fn(*mut c_void) -> i32,
+        arg: *mut c_void,
     ) -> isize;
 
     /// Executes a Linux syscall with race-free thread cancellation check at `[__purelibc_cp_begin, __purelibc_cp_after]`.

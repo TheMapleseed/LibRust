@@ -1,8 +1,8 @@
 //! Extended attributes (`<sys/xattr.h>`).
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int, c_uint, c_void};
 
-use pure_syscall::{nr, syscall2, syscall3, syscall4, syscall5};
+use pure_syscall::{nr, syscall2, syscall3, syscall4, syscall5, syscall6};
 
 use crate::types::{size_t, ssize_t};
 
@@ -233,4 +233,125 @@ pub unsafe extern "C" fn lremovexattr(path: *const c_char, name: *const c_char) 
 pub unsafe extern "C" fn fremovexattr(fd: c_int, name: *const c_char) -> c_int {
     // SAFETY: kernel validates name.
     crate::ret_c_int(unsafe { syscall2(nr::FREMOVEXATTR, fd as usize, name as usize) })
+}
+
+/// Value buffer description for the `*xattrat` calls (`struct xattr_args`).
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct xattr_args {
+    /// Address of the attribute value buffer.
+    pub value: u64,
+    /// Size of the value (or of the buffer).
+    pub size: u32,
+    /// `XATTR_CREATE` / `XATTR_REPLACE` for `setxattrat`, zero for `getxattrat`.
+    pub flags: u32,
+}
+
+/// Sets an extended attribute relative to `dfd` (`setxattrat(2)`).
+///
+/// # Safety
+///
+/// `path` (unless `AT_EMPTY_PATH` allows null) and `name` must be NUL-terminated;
+/// `args` must point to `size` readable bytes describing a readable value buffer.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn setxattrat(
+    dfd: c_int,
+    path: *const c_char,
+    at_flags: c_uint,
+    name: *const c_char,
+    args: *const xattr_args,
+    size: size_t,
+) -> c_int {
+    // SAFETY: kernel validates every pointer and the sized argument block.
+    crate::ret_c_int(unsafe {
+        syscall6(
+            nr::SETXATTRAT,
+            dfd as usize,
+            path as usize,
+            at_flags as usize,
+            name as usize,
+            args as usize,
+            size,
+        )
+    })
+}
+
+/// Reads an extended attribute relative to `dfd` (`getxattrat(2)`).
+///
+/// # Safety
+///
+/// `path` (unless `AT_EMPTY_PATH` allows null) and `name` must be NUL-terminated;
+/// `args` must point to `size` bytes describing a writable value buffer.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getxattrat(
+    dfd: c_int,
+    path: *const c_char,
+    at_flags: c_uint,
+    name: *const c_char,
+    args: *mut xattr_args,
+    size: size_t,
+) -> ssize_t {
+    // SAFETY: kernel validates every pointer and the sized argument block.
+    crate::ret_ssize(unsafe {
+        syscall6(
+            nr::GETXATTRAT,
+            dfd as usize,
+            path as usize,
+            at_flags as usize,
+            name as usize,
+            args as usize,
+            size,
+        )
+    })
+}
+
+/// Lists extended attribute names relative to `dfd` (`listxattrat(2)`).
+///
+/// # Safety
+///
+/// `path` (unless `AT_EMPTY_PATH` allows null) must be NUL-terminated; `list`
+/// must be writable for `size` bytes when `size > 0`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn listxattrat(
+    dfd: c_int,
+    path: *const c_char,
+    at_flags: c_uint,
+    list: *mut c_char,
+    size: size_t,
+) -> ssize_t {
+    // SAFETY: kernel validates the path and writes at most `size` bytes.
+    crate::ret_ssize(unsafe {
+        syscall5(
+            nr::LISTXATTRAT,
+            dfd as usize,
+            path as usize,
+            at_flags as usize,
+            list as usize,
+            size,
+        )
+    })
+}
+
+/// Removes an extended attribute relative to `dfd` (`removexattrat(2)`).
+///
+/// # Safety
+///
+/// `path` (unless `AT_EMPTY_PATH` allows null) and `name` must be NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn removexattrat(
+    dfd: c_int,
+    path: *const c_char,
+    at_flags: c_uint,
+    name: *const c_char,
+) -> c_int {
+    // SAFETY: kernel validates both C strings.
+    crate::ret_c_int(unsafe {
+        syscall4(
+            nr::REMOVEXATTRAT,
+            dfd as usize,
+            path as usize,
+            at_flags as usize,
+            name as usize,
+        )
+    })
 }

@@ -115,6 +115,63 @@ pub(crate) unsafe fn scrub_environ_if_secure() {
     }
 }
 
+/// Reopens a closed standard descriptor of a secure-execution process on
+/// `/dev/full` (stdin) or `/dev/null`, so a file the program opens later can
+/// never become its stdin, stdout or stderr (glibc
+/// `__libc_check_standard_fds`). If the device is not exactly the expected
+/// one the process stops: no diagnostic can be written safely at this point.
+#[cfg(feature = "crt")]
+pub(crate) fn check_standard_fds() {
+    use purelibc_core::fcntl::{O_NOFOLLOW, O_RDONLY, O_WRONLY};
+    check_one_fd(0, O_WRONLY | O_NOFOLLOW);
+    check_one_fd(1, O_RDONLY | O_NOFOLLOW);
+    check_one_fd(2, O_RDONLY | O_NOFOLLOW);
+}
+
+#[cfg(feature = "crt")]
+fn check_one_fd(fd: c_int, mode: c_int) {
+    use crate::sys::stat::{S_IFCHR, S_IFMT};
+    use pure_syscall::{decode, nr, syscall2, syscall3, syscall4};
+    use purelibc_core::fcntl::{AT_FDCWD, F_GETFD, O_ACCMODE, O_WRONLY};
+
+    /// `makedev(1, 7)` and `makedev(1, 3)`.
+    const DEV_FULL: u64 = 0x107;
+    const DEV_NULL: u64 = 0x103;
+
+    // SAFETY: `F_GETFD` takes no pointer argument.
+    let probe = unsafe { syscall3(nr::FCNTL, fd as usize, F_GETFD as usize, 0) };
+    if decode(probe).err().map(|e| e.0) != Some(crate::errno::EBADF) {
+        return;
+    }
+    let (name, rdev) = if mode & O_ACCMODE == O_WRONLY {
+        (c"/dev/full", DEV_FULL)
+    } else {
+        (c"/dev/null", DEV_NULL)
+    };
+    // SAFETY: `name` is a NUL-terminated path literal.
+    let opened = unsafe {
+        syscall4(
+            nr::OPENAT,
+            AT_FDCWD as isize as usize,
+            name.as_ptr() as usize,
+            mode as usize,
+            0,
+        )
+    };
+    let mut st = crate::types::stat::default();
+    // SAFETY: `st` is a writable `struct stat`.
+    let stat_rc = unsafe { syscall2(nr::FSTAT, fd as usize, (&raw mut st) as usize) };
+    let is_device = opened == fd as isize
+        && stat_rc == 0
+        && st.st_mode & S_IFMT == S_IFCHR
+        && st.st_rdev == rdev;
+    if !is_device {
+        loop {
+            crate::stdlib::abort_instruction();
+        }
+    }
+}
+
 /// `issetugid(3)`: non-zero when the process should not trust the environment.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn issetugid() -> c_int {
@@ -133,4 +190,8 @@ pub unsafe extern "C" fn secure_getenv(name: *const c_char) -> *mut c_char {
     }
     // SAFETY: same contract as `getenv`.
     unsafe { crate::stdlib::getenv(name) }
+}
+
+c_function_alias! {
+    "__secure_getenv" => secure_getenv,
 }

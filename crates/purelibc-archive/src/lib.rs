@@ -32,6 +32,7 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 /// Writes `msg` to standard error, ignoring failures (we are already aborting).
+#[cfg(not(test))]
 fn write_stderr(msg: &[u8]) {
     // SAFETY: `msg` is a valid readable byte slice for its own length.
     let _ = unsafe {

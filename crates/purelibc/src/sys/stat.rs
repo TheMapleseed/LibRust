@@ -7,8 +7,10 @@ use core::ffi::{c_char, c_int, c_uint};
 use pure_syscall::{nr, syscall1, syscall2, syscall3, syscall4, syscall5};
 pub use purelibc_core::types::{stat, utimbuf};
 
-use crate::errno::EFAULT;
-use crate::fcntl::{AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+use purelibc_core::fcntl::FdFilename;
+
+use crate::errno::{EFAULT, EINVAL, ENOENT, ENOSYS, EOPNOTSUPP};
+use crate::fcntl::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_CLOEXEC, O_NOFOLLOW, O_PATH};
 use crate::types::{dev_t, mode_t, timespec};
 
 /// Timestamp used by [`statx`] (`struct statx_timestamp`).
@@ -247,6 +249,135 @@ pub unsafe extern "C" fn lstat64(pathname: *const c_char, buf: *mut stat) -> c_i
     unsafe { lstat(pathname, buf) }
 }
 
+/// Linux `_STAT_VER` for the current `struct stat` layout (x86_64 / aarch64).
+const STAT_VER: c_int = 1;
+
+/// Versioned `stat` used by older glibc headers (`__xstat`).
+///
+/// # Safety
+///
+/// See [`stat`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __xstat(ver: c_int, pathname: *const c_char, buf: *mut stat) -> c_int {
+    if ver != STAT_VER {
+        crate::errno::set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: forwarded under this function's contract.
+    unsafe { stat(pathname, buf) }
+}
+
+/// Versioned `lstat` used by older glibc headers (`__lxstat`).
+///
+/// # Safety
+///
+/// See [`lstat`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __lxstat(ver: c_int, pathname: *const c_char, buf: *mut stat) -> c_int {
+    if ver != STAT_VER {
+        crate::errno::set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: forwarded under this function's contract.
+    unsafe { lstat(pathname, buf) }
+}
+
+/// Versioned `fstat` used by older glibc headers (`__fxstat`).
+///
+/// # Safety
+///
+/// See [`fstat`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __fxstat(ver: c_int, fd: c_int, buf: *mut stat) -> c_int {
+    if ver != STAT_VER {
+        crate::errno::set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: forwarded under this function's contract.
+    unsafe { fstat(fd, buf) }
+}
+
+/// Versioned `fstatat` used by older glibc headers (`__fxstatat`).
+///
+/// # Safety
+///
+/// See [`fstatat`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __fxstatat(
+    ver: c_int,
+    dirfd: c_int,
+    pathname: *const c_char,
+    buf: *mut stat,
+    flags: c_int,
+) -> c_int {
+    if ver != STAT_VER {
+        crate::errno::set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: forwarded under this function's contract.
+    unsafe { fstatat(dirfd, pathname, buf, flags) }
+}
+
+c_function_alias! {
+    "__xstat64" => __xstat,
+    "__lxstat64" => __lxstat,
+    "__fxstat64" => __fxstat,
+    "__fxstatat64" => __fxstatat,
+}
+
+/// Versioned `mknod` used by older glibc headers (`__xmknod`).
+///
+/// # Safety
+///
+/// See [`mknod`]; `dev` must be readable when the mode creates a device node.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __xmknod(
+    ver: c_int,
+    pathname: *const c_char,
+    mode: mode_t,
+    dev: *mut dev_t,
+) -> c_int {
+    if ver != STAT_VER {
+        crate::errno::set_errno(EINVAL);
+        return -1;
+    }
+    let d = if dev.is_null() {
+        0
+    } else {
+        // SAFETY: caller provides a readable device id when required.
+        unsafe { *dev }
+    };
+    // SAFETY: forwarded under this function's contract.
+    unsafe { mknod(pathname, mode, d) }
+}
+
+/// Versioned `mknodat` used by older glibc headers (`__xmknodat`).
+///
+/// # Safety
+///
+/// See [`mknodat`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __xmknodat(
+    ver: c_int,
+    dirfd: c_int,
+    pathname: *const c_char,
+    mode: mode_t,
+    dev: *mut dev_t,
+) -> c_int {
+    if ver != STAT_VER {
+        crate::errno::set_errno(EINVAL);
+        return -1;
+    }
+    let d = if dev.is_null() {
+        0
+    } else {
+        // SAFETY: caller provides a readable device id when required.
+        unsafe { *dev }
+    };
+    // SAFETY: forwarded under this function's contract.
+    unsafe { mknodat(dirfd, pathname, mode, d) }
+}
+
 /// Extended file status query (`statx(2)`).
 ///
 /// # Safety
@@ -379,17 +510,94 @@ pub unsafe extern "C" fn fchmodat(
     mode: mode_t,
     flags: c_int,
 ) -> c_int {
+    if flags == 0 {
+        // SAFETY: kernel validates arguments; `fchmodat(2)` takes no flags.
+        let raw = unsafe {
+            syscall3(
+                nr::FCHMODAT,
+                dirfd as usize,
+                pathname as usize,
+                mode as usize,
+            )
+        };
+        return crate::ret_c_int(raw);
+    }
     // SAFETY: kernel validates arguments.
     let raw = unsafe {
         syscall4(
-            nr::FCHMODAT,
+            nr::FCHMODAT2,
             dirfd as usize,
             pathname as usize,
             mode as usize,
             flags as usize,
         )
     };
-    crate::ret_c_int(raw)
+    if raw != -(ENOSYS as isize) {
+        return crate::ret_c_int(raw);
+    }
+    // SAFETY: forwarded caller contract on `pathname`.
+    unsafe { fchmodat_fallback(dirfd, pathname, mode, flags) }
+}
+
+/// `fchmodat` with `AT_SYMLINK_NOFOLLOW` on kernels without `fchmodat2`:
+/// open the final component with `O_PATH | O_NOFOLLOW` and change its mode
+/// through `/proc/self/fd`. Symbolic links cannot have their mode changed.
+///
+/// # Safety
+///
+/// `pathname` must be a readable NUL-terminated C string.
+unsafe fn fchmodat_fallback(
+    dirfd: c_int,
+    pathname: *const c_char,
+    mode: mode_t,
+    flags: c_int,
+) -> c_int {
+    if flags != AT_SYMLINK_NOFOLLOW {
+        crate::errno::set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: forwarded caller contract on `pathname`; no mode is needed.
+    let pathfd = unsafe { crate::fcntl::openat(dirfd, pathname, O_PATH | O_NOFOLLOW | O_CLOEXEC) };
+    if pathfd < 0 {
+        return pathfd;
+    }
+    let close_pathfd = || {
+        // SAFETY: `pathfd` is a descriptor this function opened; the result
+        // is ignored so `errno` keeps the error being reported.
+        let _ = unsafe { syscall1(nr::CLOSE, pathfd as usize) };
+    };
+    let mut st = stat::default();
+    // SAFETY: `c""` is NUL-terminated and `st` is a writable `stat`.
+    if unsafe { fstatat(pathfd, c"".as_ptr(), &mut st, AT_EMPTY_PATH) } != 0 {
+        close_pathfd();
+        return -1;
+    }
+    if st.st_mode & S_IFMT == S_IFLNK {
+        close_pathfd();
+        crate::errno::set_errno(EOPNOTSUPP);
+        return -1;
+    }
+    let name = FdFilename::new(pathfd as u32);
+    // SAFETY: `name` is a NUL-terminated path.
+    let ret = unsafe { fchmodat(AT_FDCWD, name.as_c_str().as_ptr(), mode, 0) };
+    if ret != 0 && crate::errno::get_errno() == ENOENT {
+        // `/proc` is not mounted, so the O_PATH descriptor cannot be upgraded.
+        crate::errno::set_errno(EOPNOTSUPP);
+    }
+    close_pathfd();
+    ret
+}
+
+/// Changes the permissions of `pathname` without following a final symbolic
+/// link (`lchmod`); fails with `EOPNOTSUPP` when `pathname` is a link.
+///
+/// # Safety
+///
+/// `pathname` must be a readable NUL-terminated C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn lchmod(pathname: *const c_char, mode: mode_t) -> c_int {
+    // SAFETY: forwarded to `fchmodat`.
+    unsafe { fchmodat(AT_FDCWD, pathname, mode, AT_SYMLINK_NOFOLLOW) }
 }
 
 /// Changes permissions of `pathname`.

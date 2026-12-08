@@ -95,3 +95,139 @@ pub(crate) unsafe fn unlock_for_fork() {
     // SAFETY: caller holds lock.
     unsafe { NSS_STATE.unlock_raw() };
 }
+
+use core::ffi::{c_char, c_int, c_void};
+
+use crate::errno::{ENOSYS, set_errno};
+
+/// glibc NSS status codes used by the exported stubs below.
+const NSS_STATUS_TRYAGAIN: c_int = -2;
+const NSS_STATUS_UNAVAIL: c_int = -1;
+const NSS_STATUS_NOTFOUND: c_int = 0;
+
+/// Configures an NSS override lookup (`__nss_configure_lookup`); accepted no-op.
+///
+/// # Safety
+///
+/// `dbname`/`service_line` must be null or NUL-terminated.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __nss_configure_lookup(
+    _dbname: *const c_char,
+    _service_line: *const c_char,
+) -> c_int {
+    0
+}
+
+/// Database lookup stub (`__nss_database_lookup`).
+///
+/// # Safety
+///
+/// Pointers follow the glibc NSS internal contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __nss_database_lookup(
+    _database: *const c_char,
+    _alternative: *const c_char,
+    _default_config: *const c_char,
+    _ni: *mut *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Next NSS module stub (`__nss_next`).
+///
+/// # Safety
+///
+/// Pointers follow the glibc NSS internal contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __nss_next(
+    _ni: *mut *mut c_void,
+    _fct_name: *const c_char,
+    _fctp: *mut *mut c_void,
+    _status: c_int,
+    _all_values: c_int,
+) -> c_int {
+    NSS_STATUS_UNAVAIL
+}
+
+/// Passwd service lookup stub (`__nss_passwd_lookup`).
+///
+/// # Safety
+///
+/// Pointers follow the glibc NSS internal contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __nss_passwd_lookup(
+    _ni: *mut *mut c_void,
+    _fct_name: *const c_char,
+    _fctp: *mut *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Group service lookup stub (`__nss_group_lookup`).
+///
+/// # Safety
+///
+/// Pointers follow the glibc NSS internal contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __nss_group_lookup(
+    _ni: *mut *mut c_void,
+    _fct_name: *const c_char,
+    _fctp: *mut *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Hosts service lookup stub (`__nss_hosts_lookup`).
+///
+/// # Safety
+///
+/// Pointers follow the glibc NSS internal contract.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __nss_hosts_lookup(
+    _ni: *mut *mut c_void,
+    _fct_name: *const c_char,
+    _fctp: *mut *mut c_void,
+) -> c_int {
+    set_errno(ENOSYS);
+    -1
+}
+
+/// Digits-and-dots hostname helper (`__nss_hostname_digits_dots`).
+///
+/// # Safety
+///
+/// `name` must be NUL-terminated when non-null; result pointers optional.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __nss_hostname_digits_dots(
+    name: *const c_char,
+    _res: *mut *mut c_void,
+    _tmpbuf: *mut c_void,
+    _status: *mut c_int,
+    _af: c_int,
+    _h_errnop: *mut c_int,
+) -> c_int {
+    if name.is_null() {
+        return NSS_STATUS_NOTFOUND;
+    }
+    // SAFETY: inspect presentation name.
+    let bytes = unsafe { crate::ffi::cstr(name) }.unwrap_or(b"");
+    if bytes.is_empty() {
+        return NSS_STATUS_NOTFOUND;
+    }
+    let digits_dots = bytes.iter().all(|&b| {
+        b.is_ascii_digit()
+            || b == b'.'
+            || b == b':'
+            || (b'a'..=b'f').contains(&b)
+            || (b'A'..=b'F').contains(&b)
+    });
+    if digits_dots {
+        // Defer numeric-host handling to the caller's normal resolver path.
+        NSS_STATUS_TRYAGAIN
+    } else {
+        NSS_STATUS_NOTFOUND
+    }
+}

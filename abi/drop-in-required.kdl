@@ -216,6 +216,34 @@ required {
     symbol "verr"
     symbol "verrx"
 
+    // error.h (GNU)
+    symbol "error"
+    symbol "error_at_line"
+    symbol "error_message_count"
+    symbol "error_one_per_line"
+    symbol "error_print_progname"
+
+    // fenv.h: C23 / TS 18661-1 and GNU trap control
+    symbol "fesetexcept"
+    symbol "fetestexceptflag"
+    symbol "fegetmode"
+    symbol "fesetmode"
+    symbol "feenableexcept"
+    symbol "fedisableexcept"
+    symbol "fegetexcept"
+
+    // sys/stat.h
+    symbol "lchmod"
+
+    // glibc Linux stubs (<gnu/stubs.h>): present, fail with ENOSYS
+    symbol "chflags"
+    symbol "fchflags"
+    symbol "gtty"
+    symbol "stty"
+    symbol "revoke"
+    symbol "setlogin"
+    symbol "sigreturn"
+
     // Legacy host lookup + admin
     symbol "gethostbyname"
     symbol "gethostbyaddr"
@@ -277,6 +305,15 @@ required {
     symbol "catopen"
     symbol "catgets"
     symbol "catclose"
+    symbol "gettext"
+    symbol "dgettext"
+    symbol "dcgettext"
+    symbol "ngettext"
+    symbol "dngettext"
+    symbol "dcngettext"
+    symbol "textdomain"
+    symbol "bindtextdomain"
+    symbol "bind_textdomain_codeset"
     symbol "iconv_open"
     symbol "iconv"
     symbol "iconv_close"

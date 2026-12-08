@@ -5,7 +5,10 @@ use core::ffi::{VaList, c_char, c_int, c_long, c_longlong, c_short};
 
 use purelibc_arch::ldbl::store_long_double;
 use purelibc_core::ldbl::LongDouble;
-use purelibc_core::scanf::{ScanLen, ScanOut, ScanSource, scanf_core_c23, scanf_core_limited};
+use purelibc_core::math::RoundMode;
+use purelibc_core::scanf::{
+    LocaleDigits, ScanLen, ScanOut, ScanSource, scanf_core_c23, scanf_core_limited,
+};
 
 use crate::errno::{EPERM, set_errno};
 use crate::ffi::cstr;
@@ -15,11 +18,21 @@ use crate::stdio::{EOF, FILE, fgetc_unlocked_inner, stdin};
 pub(crate) struct StrScan<'a> {
     pub(crate) bytes: &'a [u8],
     pub(crate) pos: usize,
+    /// Input is wide text transcoded to UTF-8 (`swscanf`).
+    pub(crate) wide: bool,
 }
 
 impl ScanSource for StrScan<'_> {
     fn numeric(&self) -> purelibc_core::strtod::NumFormat<'static> {
         purelibc_arch::numfmt::current_numeric_format()
+    }
+
+    fn locale_digits(&self) -> LocaleDigits {
+        crate::locale::active().scan_digits(self.wide)
+    }
+
+    fn round_mode(&self) -> RoundMode {
+        purelibc_arch::fenv::current_round_mode()
     }
 
     fn peek(&mut self) -> Option<u8> {
@@ -49,11 +62,21 @@ pub(crate) struct FileScan<'a> {
     /// Push-back queue (index 0 = next byte to read); sized for float/`inf`/`nan` rewind.
     pub(crate) look_buf: [u8; 64],
     pub(crate) look_len: usize,
+    /// The stream is wide-oriented and read as UTF-8 (`fwscanf`).
+    pub(crate) wide: bool,
 }
 
 impl ScanSource for FileScan<'_> {
     fn numeric(&self) -> purelibc_core::strtod::NumFormat<'static> {
         purelibc_arch::numfmt::current_numeric_format()
+    }
+
+    fn locale_digits(&self) -> LocaleDigits {
+        crate::locale::active().scan_digits(self.wide)
+    }
+
+    fn round_mode(&self) -> RoundMode {
+        purelibc_arch::fenv::current_round_mode()
     }
 
     fn peek(&mut self) -> Option<u8> {
@@ -307,7 +330,11 @@ unsafe fn vsscanf_mode(
     let Some(bytes) = (unsafe { cstr(s) }) else {
         return EOF;
     };
-    let mut src = StrScan { bytes, pos: 0 };
+    let mut src = StrScan {
+        bytes,
+        pos: 0,
+        wide: false,
+    };
     // SAFETY: `format` is NUL-terminated.
     unsafe { run_scanf(&mut src, format, ap, c23) }
 }
@@ -361,6 +388,7 @@ unsafe fn vfscanf_mode(
             count: 0,
             look_buf: [0; 64],
             look_len: 0,
+            wide: false,
         };
         let rc = run_scanf(&mut src, format, ap, c23);
         // Push remaining lookahead back so subsequent I/O sees the same bytes.
@@ -449,7 +477,11 @@ pub unsafe extern "C" fn __sscanf_chk(
         }
         core::slice::from_raw_parts(s.cast::<u8>(), n)
     };
-    let mut src = StrScan { bytes, pos: 0 };
+    let mut src = StrScan {
+        bytes,
+        pos: 0,
+        wide: false,
+    };
     let width = if unknown {
         FORTIFY_SCANF_STR_MAX
     } else {
@@ -492,6 +524,7 @@ pub unsafe extern "C" fn __scanf_chk(flag: c_int, format: *const c_char, ap: ...
             count: 0,
             look_buf: [0; 64],
             look_len: 0,
+            wide: false,
         };
         let rc = run_scanf_limited(&mut src, format, ap, width);
         let f = &mut *stdin_ptr;
@@ -536,6 +569,7 @@ pub unsafe extern "C" fn __fscanf_chk(
             count: 0,
             look_buf: [0; 64],
             look_len: 0,
+            wide: false,
         };
         let rc = run_scanf_limited(&mut src, format, ap, width);
         let f = &mut *stream;
@@ -710,6 +744,13 @@ pub unsafe extern "C" fn __isoc23_vfscanf(
 ) -> c_int {
     // SAFETY: same contract as `vfscanf`; C23 mode.
     unsafe { vfscanf_mode(stream, format, ap, true) }
+}
+
+c_function_alias! {
+    "__vfscanf" => vfscanf,
+    "__vsscanf" => vsscanf,
+    "_IO_sscanf" => sscanf,
+    "_IO_vfscanf" => vfscanf,
 }
 
 #[cfg(test)]

@@ -8,8 +8,8 @@ use pure_syscall::{decode, nr, syscall0, syscall1, syscall2, syscall3, syscall4}
 pub use purelibc_arch::syscall_asm::{purelibc_set_errno_neg1, purelibc_syscall, purelibc_vfork};
 
 use crate::errno::{
-    EACCES, EAGAIN, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOSYS, ENOTTY, ERANGE, get_errno,
-    set_errno,
+    EACCES, EAGAIN, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, ENOSYS, ENOTTY, ERANGE,
+    get_errno, set_errno,
 };
 use crate::fcntl::{AT_FDCWD, AT_REMOVEDIR, F_GETLK, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK, fcntl};
 use crate::ffi::{SyncCell, cstr};
@@ -54,6 +54,10 @@ pub const F_TEST: c_int = 3;
 
 /// `confstr`: default `PATH` string.
 pub const _CS_PATH: c_int = 0;
+/// `confstr`: C library name and version (`glibc 2.44`).
+pub const _CS_GNU_LIBC_VERSION: c_int = 2;
+/// `confstr`: threads implementation name and version (`NPTL 2.44`).
+pub const _CS_GNU_LIBPTHREAD_VERSION: c_int = 3;
 /// `confstr`: 32-bit off32 cflags.
 pub const _CS_POSIX_V7_ILP32_OFF32_CFLAGS: c_int = 1116;
 /// `confstr`: 32-bit off32 ldflags.
@@ -378,15 +382,19 @@ pub const _SC_TRACE_USER_EVENT_MAX: c_int = 245;
 pub const _SC_THREAD_ROBUST_PRIO_INHERIT: c_int = 247;
 /// `sysconf`: thread robust prio protect.
 pub const _SC_THREAD_ROBUST_PRIO_PROTECT: c_int = 248;
-/// `sysconf`: X/Open UUCP.
 
-/// Process-wide environment (`environ`).
-///
-/// The C runtime sets this before `main` runs. Environment mutators (`setenv`, `putenv`,
-/// `unsetenv`, `clearenv`) maintain it on the heap once modified.
-#[allow(non_upper_case_globals)]
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub static mut environ: *mut *mut c_char = null_mut();
+c_data_object! {
+    /// Process-wide environment (`environ`).
+    ///
+    /// The C runtime sets this before `main` runs. Environment mutators (`setenv`, `putenv`,
+    /// `unsetenv`, `clearenv`) maintain it on the heap once modified.
+    ///
+    /// Exported as `__environ`, with `environ` and `_environ` naming the same object.
+    #[allow(non_upper_case_globals)]
+    pub static mut environ: *mut *mut c_char = zeroed(null_mut());
+    strong = "__environ";
+    weak = ["environ", "_environ"];
+}
 
 /// `getopt`: current option argument.
 #[allow(non_upper_case_globals)]
@@ -465,15 +473,13 @@ pub use crate::secure::issetugid;
 /// Sets the user ID of the calling process.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setuid(uid: uid_t) -> c_int {
-    // SAFETY: `setuid` takes no pointer arguments.
-    crate::ret_c_int(unsafe { syscall1(nr::SETUID, uid as usize) })
+    crate::pthread::setxid(nr::SETUID, [uid as usize, 0, 0])
 }
 
 /// Sets the group ID of the calling process.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setgid(gid: gid_t) -> c_int {
-    // SAFETY: `setgid` takes no pointer arguments.
-    crate::ret_c_int(unsafe { syscall1(nr::SETGID, gid as usize) })
+    crate::pthread::setxid(nr::SETGID, [gid as usize, 0, 0])
 }
 
 /// Sets the effective user ID of the calling process (`seteuid(3)`).
@@ -483,15 +489,10 @@ pub extern "C" fn seteuid(uid: uid_t) -> c_int {
         set_errno(EINVAL);
         return -1;
     }
-    // SAFETY: `setresuid(-1, uid, -1)` takes no pointer arguments.
-    crate::ret_c_int(unsafe {
-        syscall3(
-            nr::SETRESUID,
-            u32::MAX as usize,
-            uid as usize,
-            u32::MAX as usize,
-        )
-    })
+    crate::pthread::setxid(
+        nr::SETRESUID,
+        [u32::MAX as usize, uid as usize, u32::MAX as usize],
+    )
 }
 
 /// Sets the effective group ID of the calling process (`setegid(3)`).
@@ -501,33 +502,22 @@ pub extern "C" fn setegid(gid: gid_t) -> c_int {
         set_errno(EINVAL);
         return -1;
     }
-    // SAFETY: `setresgid(-1, gid, -1)` takes no pointer arguments.
-    crate::ret_c_int(unsafe {
-        syscall3(
-            nr::SETRESGID,
-            u32::MAX as usize,
-            gid as usize,
-            u32::MAX as usize,
-        )
-    })
+    crate::pthread::setxid(
+        nr::SETRESGID,
+        [u32::MAX as usize, gid as usize, u32::MAX as usize],
+    )
 }
 
 /// Sets real, effective, and saved user IDs (`setresuid(2)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setresuid(ruid: uid_t, euid: uid_t, suid: uid_t) -> c_int {
-    // SAFETY: no pointer arguments.
-    crate::ret_c_int(unsafe {
-        syscall3(nr::SETRESUID, ruid as usize, euid as usize, suid as usize)
-    })
+    crate::pthread::setxid(nr::SETRESUID, [ruid as usize, euid as usize, suid as usize])
 }
 
 /// Sets real, effective, and saved group IDs (`setresgid(2)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setresgid(rgid: gid_t, egid: gid_t, sgid: gid_t) -> c_int {
-    // SAFETY: no pointer arguments.
-    crate::ret_c_int(unsafe {
-        syscall3(nr::SETRESGID, rgid as usize, egid as usize, sgid as usize)
-    })
+    crate::pthread::setxid(nr::SETRESGID, [rgid as usize, egid as usize, sgid as usize])
 }
 
 /// Gets real, effective, and saved user IDs (`getresuid(2)`).
@@ -573,15 +563,13 @@ pub extern "C" fn setns(fd: c_int, nstype: c_int) -> c_int {
 /// Sets real and effective user IDs (`setreuid(2)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setreuid(ruid: uid_t, euid: uid_t) -> c_int {
-    // SAFETY: `setreuid` takes no pointer arguments.
-    crate::ret_c_int(unsafe { syscall2(nr::SETREUID, ruid as usize, euid as usize) })
+    crate::pthread::setxid(nr::SETREUID, [ruid as usize, euid as usize, 0])
 }
 
 /// Sets real and effective group IDs (`setregid(2)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setregid(rgid: gid_t, egid: gid_t) -> c_int {
-    // SAFETY: `setregid` takes no pointer arguments.
-    crate::ret_c_int(unsafe { syscall2(nr::SETREGID, rgid as usize, egid as usize) })
+    crate::pthread::setxid(nr::SETREGID, [rgid as usize, egid as usize, 0])
 }
 
 /// Returns the process group ID of `pid` (`0` for caller).
@@ -596,6 +584,15 @@ pub extern "C" fn getpgid(pid: pid_t) -> pid_t {
 pub extern "C" fn setpgid(pid: pid_t, pgid: pid_t) -> c_int {
     // SAFETY: `setpgid` takes no pointer arguments.
     crate::ret_c_int(unsafe { syscall2(nr::SETPGID, pid as usize, pgid as usize) })
+}
+
+/// BSD `getpgrp` synonym that takes a pid argument (`__bsd_getpgrp`).
+///
+/// On Linux this ignores `pid` and returns the calling process group, matching
+/// glibc's compatibility stub for the old BSD ABI.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn __bsd_getpgrp(_pid: pid_t) -> pid_t {
+    getpgrp()
 }
 
 /// Returns the process group ID of the calling process.
@@ -886,6 +883,35 @@ pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: size_t) -> *mut c_char {
     }
 }
 
+/// `PATH_MAX` from `<linux/limits.h>`.
+const PATH_MAX: usize = 4096;
+
+/// Legacy BSD `getwd`: the working directory is copied to `buf`, which must hold
+/// `PATH_MAX` bytes; on failure an error message (at most 1024 bytes, as in
+/// glibc) is left in `buf` and NULL is returned.
+///
+/// # Safety
+///
+/// `buf` must be null or writable for `PATH_MAX` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getwd(buf: *mut c_char) -> *mut c_char {
+    if buf.is_null() {
+        set_errno(EINVAL);
+        return null_mut();
+    }
+    let mut tmp = [0 as c_char; PATH_MAX];
+    // SAFETY: `tmp` is writable for `PATH_MAX` bytes.
+    if unsafe { getcwd(tmp.as_mut_ptr(), PATH_MAX) }.is_null() {
+        let err = get_errno();
+        // SAFETY: `buf` holds `PATH_MAX >= 1024` bytes per the contract.
+        unsafe { crate::string::__xpg_strerror_r(err, buf, 1024) };
+        set_errno(err);
+        return null_mut();
+    }
+    // SAFETY: the kernel NUL-terminated `tmp` within `PATH_MAX` bytes, which `buf` holds.
+    unsafe { crate::string::strcpy(buf, tmp.as_ptr()) }
+}
+
 /// Changes the current working directory to `path`.
 ///
 /// # Safety
@@ -1161,9 +1187,8 @@ pub extern "C" fn fchown(fd: c_int, owner: uid_t, group: gid_t) -> c_int {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        const AT_EMPTY_PATH: c_int = 0x1000;
         // SAFETY: empty NUL string with `AT_EMPTY_PATH` operates directly on `fd`.
-        unsafe { fchownat(fd, c"".as_ptr(), owner, group, AT_EMPTY_PATH) }
+        unsafe { fchownat(fd, c"".as_ptr(), owner, group, crate::fcntl::AT_EMPTY_PATH) }
     }
 }
 
@@ -1271,29 +1296,31 @@ unsafe fn release_library_locks_before_registry() {
     }
 }
 
-fn block_all_signals_for_fork(old: &mut crate::types::sigset_t) {
-    let mut full = crate::types::sigset_t::default();
-    // SAFETY: `full` / `old` are valid stack `sigset_t`s.
-    unsafe {
-        let _ = crate::signal::sigfillset(&mut full);
-        let _ = crate::signal::sigprocmask(crate::signal::SIG_BLOCK, &full, old);
-    }
+/// Creates the child process (`clone(SIGCHLD)`); returns the raw result.
+/// Callers block every signal first so no handler sees the half-initialised child.
+fn clone_process() -> isize {
+    // SAFETY: creating a child process via `clone(SIGCHLD)` shares no user pointers.
+    unsafe { pure_syscall::syscall5(nr::CLONE, SIGCHLD as usize, 0, 0, 0, 0) }
 }
 
-fn restore_signals_after_fork(old: &crate::types::sigset_t) {
-    // SAFETY: `old` was filled by `block_all_signals_for_fork`.
-    unsafe {
-        let _ = crate::signal::sigprocmask(crate::signal::SIG_SETMASK, old, core::ptr::null_mut());
+/// Forks without running `pthread_atfork` handlers or resetting library
+/// locks (`_Fork`, async-signal-safe). The child starts with no robust
+/// mutexes, as the kernel cleared its robust list.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+#[allow(non_snake_case)]
+pub extern "C" fn _Fork() -> pid_t {
+    let old_mask = crate::signal::block_all_signals_raw();
+    let raw = clone_process();
+    if raw == 0 {
+        crate::pthread::reset_robust_list_after_fork();
     }
+    crate::signal::set_signal_mask_raw(old_mask);
+    crate::ret_c_int(raw)
 }
 
 #[inline(never)]
 fn fork_with_atfork() -> pid_t {
-    let mut handlers = [crate::pthread::AtforkEntry {
-        prepare: None,
-        parent: None,
-        child: None,
-    }; crate::pthread::MAX_ATFORK_HANDLERS];
+    let mut handlers = [crate::pthread::AtforkEntry::EMPTY; crate::pthread::MAX_ATFORK_HANDLERS];
     let n = crate::pthread::snapshot_atfork(&mut handlers);
     for entry in handlers[..n].iter().rev() {
         if let Some(prepare) = entry.prepare {
@@ -1301,8 +1328,7 @@ fn fork_with_atfork() -> pid_t {
             unsafe { prepare() };
         }
     }
-    let mut old_mask = crate::types::sigset_t::default();
-    block_all_signals_for_fork(&mut old_mask);
+    let old_mask = crate::signal::block_all_signals_raw();
     // Hold `ATFORK_HANDLERS` across `clone` so the child never inherits it locked
     // from a concurrent `pthread_atfork` (same bundling rule as every other libc lock).
     crate::pthread::lock_atfork_for_fork();
@@ -1310,8 +1336,7 @@ fn fork_with_atfork() -> pid_t {
     crate::dlfcn::lock_for_fork();
     let mut reg_guard = crate::pthread::lock_registry_for_fork();
     acquire_library_locks_after_registry();
-    // SAFETY: creating a child process via `clone(SIGCHLD)` shares no user pointers.
-    let raw = unsafe { pure_syscall::syscall5(nr::CLONE, SIGCHLD as usize, 0, 0, 0, 0) };
+    let raw = clone_process();
     if raw == 0 {
         reg_guard.reset_child();
         // Unlock reverse of acquire: HEAP → modules → REGISTRY → DL_LOCK → ATFORK.
@@ -1333,7 +1358,7 @@ fn fork_with_atfork() -> pid_t {
                 unsafe { child() };
             }
         }
-        restore_signals_after_fork(&old_mask);
+        crate::signal::set_signal_mask_raw(old_mask);
         return 0;
     }
     // SAFETY: locks acquired above.
@@ -1352,7 +1377,7 @@ fn fork_with_atfork() -> pid_t {
             unsafe { parent() };
         }
     }
-    restore_signals_after_fork(&old_mask);
+    crate::signal::set_signal_mask_raw(old_mask);
     if raw < 0 {
         return crate::ret_c_int(raw);
     }
@@ -1368,6 +1393,10 @@ fn fork_with_atfork() -> pid_t {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fork() -> pid_t {
     fork_with_atfork()
+}
+
+c_function_alias! {
+    "__fork" => fork,
 }
 
 /// Replaces the current process image (`execve(2)`).
@@ -1397,7 +1426,6 @@ pub unsafe extern "C" fn fexecve(
     argv: *const *mut c_char,
     envp: *const *mut c_char,
 ) -> c_int {
-    const AT_EMPTY_PATH: usize = 0x1000;
     // SAFETY: `c""` is a valid empty NUL-terminated string; kernel reads `argv` and `envp`.
     let raw = unsafe {
         pure_syscall::syscall5(
@@ -1406,38 +1434,18 @@ pub unsafe extern "C" fn fexecve(
             c"".as_ptr() as usize,
             argv as usize,
             envp as usize,
-            AT_EMPTY_PATH,
+            crate::fcntl::AT_EMPTY_PATH as usize,
         )
     };
     if let Err(err) = decode(raw) {
         if err.0 == ENOSYS {
-            let mut buf = [0u8; 48];
-            let prefix = b"/proc/self/fd/";
-            buf[..prefix.len()].copy_from_slice(prefix);
-            let mut n = prefix.len();
-            let mut digits = [0u8; 16];
-            let mut dc = 0usize;
             if fd < 0 {
                 set_errno(crate::errno::EBADF);
                 return -1;
             }
-            let mut v = fd as u32;
-            loop {
-                digits[dc] = b'0' + (v % 10) as u8;
-                dc += 1;
-                v /= 10;
-                if v == 0 {
-                    break;
-                }
-            }
-            while dc > 0 {
-                dc -= 1;
-                buf[n] = digits[dc];
-                n += 1;
-            }
-            buf[n] = 0;
-            // SAFETY: `buf` holds NUL-terminated `/proc/self/fd/<fd>`.
-            return unsafe { execve(buf.as_ptr().cast(), argv, envp) };
+            let name = purelibc_core::fcntl::FdFilename::new(fd as u32);
+            // SAFETY: `name` is the NUL-terminated `/proc/self/fd/<fd>`.
+            return unsafe { execve(name.as_c_str().as_ptr(), argv, envp) };
         }
         set_errno(err.0);
     }
@@ -1470,69 +1478,154 @@ pub unsafe extern "C" fn execvpe(
         set_errno(EINVAL);
         return -1;
     }
-    // SAFETY: `file` is a readable NUL-terminated string.
-    let name = unsafe { CStr::from_ptr(file) }.to_bytes();
-    if name.is_empty() {
-        set_errno(ENOENT);
-        return -1;
-    }
-    if name.contains(&b'/') {
-        // SAFETY: forwarded directly when path has a slash.
-        return unsafe { execve(file, argv, envp) };
-    }
-
-    // Ignore attacker-controlled `PATH` under secure execution (setuid/AT_SECURE).
-    let secure = crate::secure::is_secure_execution();
-    let path_bytes: &[u8] = if secure {
-        b"/bin:/usr/bin"
-    } else {
-        // SAFETY: literal is NUL-terminated.
-        let path_ptr = unsafe { crate::stdlib::getenv(c"PATH".as_ptr()) };
-        if path_ptr.is_null() {
-            b"/bin:/usr/bin"
-        } else {
-            // SAFETY: `getenv` returns a NUL-terminated value.
-            unsafe { CStr::from_ptr(path_ptr) }.to_bytes()
-        }
-    };
-
-    let mut buf = [0u8; 4096];
-    let mut saw_eacces = false;
-
-    for dir in path_bytes.split(|&b| b == b':') {
-        // Empty `PATH` components mean cwd; never honor that under secure execution.
-        let dir = if dir.is_empty() {
-            if secure {
-                continue;
-            }
-            b".".as_slice()
-        } else {
-            dir
-        };
-        let need = dir.len() + 1 + name.len() + 1;
-        if need > buf.len() {
-            set_errno(ENAMETOOLONG);
-            continue;
-        }
-        buf[..dir.len()].copy_from_slice(dir);
-        buf[dir.len()] = b'/';
-        buf[dir.len() + 1..dir.len() + 1 + name.len()].copy_from_slice(name);
-        buf[dir.len() + 1 + name.len()] = 0;
-        // SAFETY: `buf` holds a NUL-terminated candidate path.
-        unsafe { execve(buf.as_ptr().cast(), argv, envp) };
-        let err = crate::errno::get_errno();
-        if err == crate::errno::EACCES {
-            saw_eacces = true;
-        } else if err != ENOENT && err != crate::errno::ENOTDIR {
-            return -1;
-        }
-    }
-    if saw_eacces {
-        set_errno(crate::errno::EACCES);
-    } else {
-        set_errno(ENOENT);
+    // SAFETY: nothing replaces `PATH` while this thread searches it, and the
+    // remaining pointers are valid per the caller's contract.
+    if let Some(err) = unsafe { execvpe_raw(file, argv, envp, exec_search_path(), true) } {
+        set_errno(err);
     }
     -1
+}
+
+/// The `PATH` search list for `execvp`-style calls: `$PATH`, or `_CS_PATH` when
+/// it is unset. Under secure execution (setuid, `AT_SECURE`) the caller's
+/// `PATH` is ignored in favour of `_CS_PATH`.
+///
+/// # Safety
+///
+/// `PATH` must not be replaced (`setenv`, `putenv`, `unsetenv`, `clearenv`)
+/// while the returned slice is in use.
+pub(crate) unsafe fn exec_search_path<'a>() -> &'a [u8] {
+    if crate::secure::is_secure_execution() {
+        return purelibc_core::exec::CS_PATH;
+    }
+    // SAFETY: the literal is NUL-terminated.
+    let path = unsafe { crate::stdlib::getenv(c"PATH".as_ptr()) };
+    if path.is_null() {
+        purelibc_core::exec::CS_PATH
+    } else {
+        // SAFETY: `getenv` returns a NUL-terminated value that stays live per
+        // this function's contract.
+        unsafe { CStr::from_ptr(path) }.to_bytes()
+    }
+}
+
+/// Raw `execve(2)`: returns the error it failed with and never touches `errno`.
+///
+/// # Safety
+///
+/// As for [`execve`].
+pub(crate) unsafe fn execve_raw(
+    path: *const c_char,
+    argv: *const *mut c_char,
+    envp: *const *mut c_char,
+) -> c_int {
+    // SAFETY: the kernel reads `path`, `argv`, and `envp` per the caller's contract.
+    let raw = unsafe { syscall3(nr::EXECVE, path as usize, argv as usize, envp as usize) };
+    decode(raw).map_or_else(|e| e.0, |_| 0)
+}
+
+/// glibc's `maybe_script_execute`: runs `file` with `_PATH_BSHELL`, handing it
+/// `argv[1..]`. Returns the error the shell's `execve` failed with, or `E2BIG`
+/// for an argument count of `INT_MAX - 1` or more. Never touches `errno`.
+///
+/// # Safety
+///
+/// `file` must be NUL-terminated and `argv`/`envp` valid for `execve`.
+unsafe fn script_execute_raw(
+    file: *const c_char,
+    argv: *const *mut c_char,
+    envp: *const *mut c_char,
+) -> c_int {
+    const LOCAL_SLOTS: usize = 256;
+    let mut argc = 0usize;
+    // SAFETY: `argv` is NULL-terminated.
+    while !unsafe { *argv.add(argc) }.is_null() {
+        if argc == c_int::MAX as usize - 1 {
+            return crate::errno::E2BIG;
+        }
+        argc += 1;
+    }
+    let len = if argc > 1 { argc + 2 } else { 3 };
+    let mut local = [null_mut::<c_char>(); LOCAL_SLOTS];
+    let bytes = len * core::mem::size_of::<*mut c_char>();
+    let (slots, mapped) = if len <= LOCAL_SLOTS {
+        (local.as_mut_ptr(), false)
+    } else {
+        // SAFETY: anonymous private mapping; no user pointers are passed.
+        let raw = unsafe {
+            pure_syscall::syscall6(
+                nr::MMAP,
+                0,
+                bytes,
+                (crate::sys::mman::PROT_READ | crate::sys::mman::PROT_WRITE) as usize,
+                (crate::sys::mman::MAP_PRIVATE | crate::sys::mman::MAP_ANONYMOUS) as usize,
+                usize::MAX,
+                0,
+            )
+        };
+        match decode(raw) {
+            Ok(addr) => (core::ptr::with_exposed_provenance_mut(addr), true),
+            Err(e) => return e.0,
+        }
+    };
+    // SAFETY: `slots` is writable for `len` pointers and nothing else aliases it.
+    let new_argv = unsafe { core::slice::from_raw_parts_mut(slots, len) };
+    new_argv[0] = c"/bin/sh".as_ptr().cast_mut();
+    new_argv[1] = file.cast_mut();
+    if argc > 1 {
+        for (i, slot) in new_argv[2..].iter_mut().enumerate() {
+            // SAFETY: `argv[1..=argc]` is readable (its last entry is the NULL).
+            *slot = unsafe { *argv.add(i + 1) };
+        }
+    } else {
+        new_argv[2] = null_mut();
+    }
+    // SAFETY: `new_argv` is NULL-terminated; `envp` per the caller's contract.
+    let err = unsafe { execve_raw(new_argv[0], new_argv.as_ptr(), envp) };
+    if mapped {
+        // SAFETY: unmaps exactly the mapping created above, no longer referenced.
+        let _ = unsafe { syscall2(nr::MUNMAP, slots as usize, bytes) };
+    }
+    err
+}
+
+/// glibc's `__execvpe_common` without `errno`: runs `file` directly when it
+/// contains a `/`, otherwise searches `path` for it; with `exec_script`, a
+/// candidate the kernel rejects with `ENOEXEC` is run as a shell script.
+/// Returns the error to report, or `None` when nothing could be tried.
+///
+/// # Safety
+///
+/// `file` must be NUL-terminated and `argv`/`envp` valid for `execve`.
+pub(crate) unsafe fn execvpe_raw(
+    file: *const c_char,
+    argv: *const *mut c_char,
+    envp: *const *mut c_char,
+    path: &[u8],
+    exec_script: bool,
+) -> Option<c_int> {
+    // SAFETY: `file` is NUL-terminated.
+    let name = unsafe { CStr::from_ptr(file) }.to_bytes();
+    if name.is_empty() {
+        return Some(ENOENT);
+    }
+    let try_exec = |candidate: *const c_char| {
+        // SAFETY: `candidate` is NUL-terminated; `argv`/`envp` per the caller.
+        let err = unsafe { execve_raw(candidate, argv, envp) };
+        if err == crate::errno::ENOEXEC && exec_script {
+            // SAFETY: as above.
+            unsafe { script_execute_raw(candidate, argv, envp) }
+        } else {
+            err
+        }
+    };
+    if name.contains(&b'/') {
+        return Some(try_exec(file));
+    }
+    let mut buf = [0u8; purelibc_core::exec::SEARCH_BUFFER_LEN];
+    purelibc_core::exec::search_path(name, path, &mut buf, |candidate| {
+        try_exec(candidate.as_ptr().cast())
+    })
 }
 
 /// Executes `file` (searching `PATH`) with `argv` and `environ`.
@@ -2045,6 +2138,8 @@ pub extern "C" fn fpathconf(fd: c_int, name: c_int) -> c_long {
 pub unsafe extern "C" fn confstr(name: c_int, buf: *mut c_char, len: size_t) -> size_t {
     let val: &[u8] = match name {
         _CS_PATH => b"/bin:/usr/bin",
+        _CS_GNU_LIBC_VERSION => b"glibc 2.44",
+        _CS_GNU_LIBPTHREAD_VERSION => b"NPTL 2.44",
         _CS_V7_ENV => b"POSIXLY_CORRECT=1",
         _CS_POSIX_V7_ILP32_OFF32_CFLAGS
         | _CS_POSIX_V7_ILP32_OFF32_LDFLAGS
@@ -2181,34 +2276,14 @@ pub unsafe extern "C" fn ttyname_r(fd: c_int, buf: *mut c_char, buflen: size_t) 
     if isatty(fd) == 0 {
         return crate::errno::get_errno();
     }
-    let mut proc_path = [0u8; 48];
-    let prefix = b"/proc/self/fd/";
-    proc_path[..prefix.len()].copy_from_slice(prefix);
-    let mut n = prefix.len();
-    let mut digits = [0u8; 16];
-    let mut dc = 0usize;
-    let mut v = fd as u32;
-    loop {
-        digits[dc] = b'0' + (v % 10) as u8;
-        dc += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    while dc > 0 {
-        dc -= 1;
-        proc_path[n] = digits[dc];
-        n += 1;
-    }
-    proc_path[n] = 0;
+    let proc_path = purelibc_core::fcntl::FdFilename::new(fd as u32);
 
     let mut tmp = [0u8; 4096];
     let saved = crate::errno::get_errno();
     // SAFETY: `proc_path` is NUL-terminated and `tmp` has 4096 bytes.
     let rlen = unsafe {
         readlink(
-            proc_path.as_ptr().cast(),
+            proc_path.as_c_str().as_ptr(),
             tmp.as_mut_ptr().cast(),
             tmp.len() - 1,
         )
@@ -2250,8 +2325,9 @@ pub extern "C" fn ttyname(fd: c_int) -> *mut c_char {
 /// `list` must be readable for `size` `gid_t` entries when `size > 0`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn setgroups(size: size_t, list: *const gid_t) -> c_int {
-    // SAFETY: kernel reads `size` `gid_t` values from `list`.
-    crate::ret_c_int(unsafe { syscall2(nr::SETGROUPS, size, list as usize) })
+    // Every thread reads `list` while this call is in progress, so the
+    // caller's guarantee covers each of them.
+    crate::pthread::setxid(nr::SETGROUPS, [size, list as usize, 0])
 }
 
 /// Gets supplementary group IDs (`getgroups(2)`).
@@ -2366,6 +2442,34 @@ pub extern "C" fn gethostid() -> c_long {
     }
     set_errno(saved);
     0x7f01_0001
+}
+
+/// Sets the host identifier (`sethostid(3)`).
+///
+/// Purelibc accepts the call when privileged enough to open `/etc/hostid` for write.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn sethostid(hostid: c_long) -> c_int {
+    let raw = (hostid as i32).to_ne_bytes();
+    // SAFETY: path is a static C string.
+    let fd = unsafe {
+        crate::fcntl::openat_raw(
+            AT_FDCWD,
+            c"/etc/hostid".as_ptr(),
+            crate::fcntl::O_WRONLY
+                | crate::fcntl::O_CREAT
+                | crate::fcntl::O_TRUNC
+                | crate::fcntl::O_CLOEXEC,
+            0o644,
+        )
+    };
+    if fd < 0 {
+        return -1;
+    }
+    // SAFETY: write 4 hostid bytes.
+    let n = unsafe { write(fd, raw.as_ptr().cast(), 4) };
+    // SAFETY: `fd` opened above.
+    let _ = unsafe { close(fd) };
+    if n == 4 { 0 } else { -1 }
 }
 
 /// Stores the login name of the calling user in `buf` (`getlogin_r(3)`).
@@ -2886,6 +2990,399 @@ pub extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
         }
     }
     0
+}
+
+/// Returns 1 if `gid` is among the caller's supplementary groups, else 0.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn group_member(gid: gid_t) -> c_int {
+    let mut small = [0 as gid_t; 64];
+    loop {
+        // SAFETY: a zero size asks only for the count.
+        let count = unsafe { getgroups(0, null_mut()) };
+        let Ok(len) = usize::try_from(count) else {
+            return 0;
+        };
+        let (buf, heap) = if len <= small.len() {
+            (small.as_mut_ptr(), false)
+        } else {
+            let p = crate::malloc::malloc(len * size_of::<gid_t>()).cast::<gid_t>();
+            if p.is_null() {
+                return 0;
+            }
+            (p, true)
+        };
+        let capacity = if heap { count } else { small.len() as c_int };
+        // SAFETY: `buf` holds `capacity` group IDs.
+        let got = unsafe { getgroups(capacity, buf) };
+        let found = usize::try_from(got).is_ok_and(|n| {
+            // SAFETY: the kernel filled the first `n` entries.
+            unsafe { core::slice::from_raw_parts(buf, n) }.contains(&gid)
+        });
+        if heap {
+            // SAFETY: `buf` came from `malloc` above.
+            unsafe { crate::malloc::free(buf.cast()) };
+        }
+        // The group list can grow between the two calls; retry on EINVAL.
+        if got >= 0 || get_errno() != EINVAL {
+            return c_int::from(found);
+        }
+    }
+}
+
+/// Makes the caller the leader of a new process group (`setpgid(0, 0)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn setpgrp() -> c_int {
+    setpgid(0, 0)
+}
+
+/// Simulates a hangup on the controlling terminal.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn vhangup() -> c_int {
+    // SAFETY: `vhangup` takes no arguments.
+    crate::ret_c_int(unsafe { syscall0(nr::VHANGUP) })
+}
+
+/// The soft `RLIMIT_NOFILE` limit, or 256 when it cannot be read.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn getdtablesize() -> c_int {
+    let mut limit = crate::types::rlimit::default();
+    // SAFETY: `limit` is a writable local.
+    if unsafe { crate::sys::resource::getrlimit(crate::sys::resource::RLIMIT_NOFILE, &mut limit) }
+        < 0
+    {
+        return 256;
+    }
+    limit.rlim_cur as c_int
+}
+
+/// Checks `mode` access to `path` with the effective rather than the real
+/// user and group IDs (glibc's POSIX `euidaccess`).
+///
+/// # Safety
+///
+/// `path` must be a NUL-terminated string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn euidaccess(path: *const c_char, mode: c_int) -> c_int {
+    const R_W_X: c_int = 0o7;
+    let mut st = crate::sys::stat::stat::default();
+    // SAFETY: `path` is NUL-terminated per the contract; `st` is a local.
+    if unsafe { stat(path, &mut st) } != 0 {
+        return -1;
+    }
+    let mode = mode & R_W_X;
+    if mode == 0 {
+        return 0;
+    }
+    let euid = geteuid();
+    let egid = getegid();
+    if getuid() == euid && getgid() == egid {
+        // SAFETY: forwarded under this function's contract.
+        return unsafe { access(path, mode) };
+    }
+    let st_mode = st.st_mode as c_int;
+    if euid == 0 && (mode & 0o1 == 0 || st_mode & 0o111 != 0) {
+        return 0;
+    }
+    let granted = if euid == st.st_uid {
+        (st_mode & (mode << 6)) >> 6
+    } else if egid == st.st_gid || group_member(st.st_gid) != 0 {
+        (st_mode & (mode << 3)) >> 3
+    } else {
+        st_mode & mode
+    };
+    if granted == mode {
+        return 0;
+    }
+    set_errno(EACCES);
+    -1
+}
+
+/// The current directory as a `malloc`ed string, preferring `$PWD` when it
+/// names the same directory as `.`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn get_current_dir_name() -> *mut c_char {
+    // SAFETY: the name is a NUL-terminated literal.
+    let pwd = unsafe { crate::stdlib::getenv(c"PWD".as_ptr()) };
+    if !pwd.is_null() {
+        let mut dot = crate::sys::stat::stat::default();
+        let mut named = crate::sys::stat::stat::default();
+        // SAFETY: both paths are NUL-terminated; both buffers are locals.
+        let same = unsafe { stat(c".".as_ptr(), &mut dot) == 0 && stat(pwd, &mut named) == 0 }
+            && dot.st_dev == named.st_dev
+            && dot.st_ino == named.st_ino;
+        if same {
+            // SAFETY: `pwd` is a NUL-terminated environment string.
+            return unsafe { crate::string::strdup(pwd) };
+        }
+    }
+    // SAFETY: a null buffer asks `getcwd` to allocate.
+    unsafe { getcwd(null_mut(), 0) }
+}
+
+/// Executes the program named by `path` relative to `dirfd` (`execveat(2)`).
+///
+/// # Safety
+///
+/// `path` must be NUL-terminated; `argv` and `envp` must be null-terminated
+/// arrays of NUL-terminated strings.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn execveat(
+    dirfd: c_int,
+    path: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+    flags: c_int,
+) -> c_int {
+    // SAFETY: the kernel validates every pointer and returns on failure only.
+    crate::ret_c_int(unsafe {
+        pure_syscall::syscall5(
+            nr::EXECVEAT,
+            dirfd as usize,
+            path as usize,
+            argv as usize,
+            envp as usize,
+            flags as usize,
+        )
+    })
+}
+
+/// Closes (or with `CLOSE_RANGE_CLOEXEC` marks) descriptors `first..=last`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn close_range(first: c_uint, last: c_uint, flags: c_int) -> c_int {
+    // SAFETY: `close_range` takes no pointer arguments.
+    crate::ret_c_int(unsafe {
+        syscall3(
+            nr::CLOSE_RANGE,
+            first as usize,
+            last as usize,
+            flags as usize,
+        )
+    })
+}
+
+/// Closes every descriptor from `lowfd` up. Aborts, as glibc does, when some
+/// descriptor cannot be closed.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn closefrom(lowfd: c_int) {
+    let from = lowfd.max(0);
+    if close_range(from as c_uint, c_uint::MAX, 0) == 0 {
+        return;
+    }
+    if closefrom_fallback(from, true).is_err() {
+        crate::fortify::fortify_fail(b"closefrom failed to close a file descriptor");
+    }
+}
+
+/// glibc's `__closefrom_fallback`: closes every descriptor at or above `from`
+/// listed in `/proc/self/fd`. With `dirfd_fallback`, a listing that cannot be
+/// opened for lack of descriptors frees one by closing upward from `from` and
+/// is tried again.
+///
+/// Uses only raw, non-cancellable system calls and never touches `errno`, so
+/// a `CLONE_VM` spawn child may call it; returns the error that stopped it.
+pub(crate) fn closefrom_fallback(from: c_int, dirfd_fallback: bool) -> Result<(), c_int> {
+    use crate::fcntl::{O_CLOEXEC, O_DIRECTORY, O_RDONLY};
+    let open_listing = || {
+        // SAFETY: the path is a NUL-terminated literal.
+        decode(unsafe {
+            syscall4(
+                nr::OPENAT,
+                AT_FDCWD as usize,
+                c"/proc/self/fd/".as_ptr() as usize,
+                (O_RDONLY | O_DIRECTORY | O_CLOEXEC) as usize,
+                0,
+            )
+        })
+        .map(|fd| fd as c_int)
+        .map_err(|e| e.0)
+    };
+    let close_raw = |fd: c_int| {
+        // SAFETY: `close` takes no pointer arguments.
+        decode(unsafe { syscall1(nr::CLOSE, fd as usize) })
+    };
+    let dirfd = match open_listing() {
+        Ok(fd) => fd,
+        Err(err) => {
+            if (err != crate::errno::EMFILE
+                && err != crate::errno::ENFILE
+                && err != crate::errno::ENOMEM)
+                || !dirfd_fallback
+            {
+                return Err(err);
+            }
+            for fd in from..c_int::MAX {
+                match close_raw(fd) {
+                    Err(e) if e.0 == crate::errno::EBADF => continue,
+                    _ => break,
+                }
+            }
+            open_listing()?
+        }
+    };
+    let mut buf = [0u8; 1024];
+    let result = loop {
+        // SAFETY: `buf` is writable for its full length.
+        let n = match decode(unsafe {
+            syscall3(
+                nr::GETDENTS64,
+                dirfd as usize,
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+            )
+        }) {
+            Ok(0) => break Ok(()),
+            Ok(n) => n,
+            Err(e) => break Err(e.0),
+        };
+        let mut closed = false;
+        let mut off = 0;
+        while off + 19 < n {
+            let reclen = usize::from(u16::from_ne_bytes([buf[off + 16], buf[off + 17]]));
+            if reclen == 0 || off + reclen > n {
+                break;
+            }
+            let name = &buf[off + 19..off + reclen];
+            off += reclen;
+            if name.first() == Some(&b'.') {
+                continue;
+            }
+            let fd = name
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .fold(0i64, |acc, b| {
+                    (acc * 10 + i64::from(b - b'0')).min(i64::from(c_int::MAX))
+                });
+            let fd = fd as c_int;
+            if fd == dirfd || fd < from {
+                continue;
+            }
+            let _ = close_raw(fd);
+            closed = true;
+        }
+        if closed {
+            // SAFETY: `lseek` takes no pointer arguments.
+            let raw = unsafe { syscall3(nr::LSEEK, dirfd as usize, 0, SEEK_SET as usize) };
+            if let Err(e) = decode(raw) {
+                break Err(e.0);
+            }
+        }
+    };
+    let _ = close_raw(dirfd);
+    result
+}
+
+/// The current program break as last reported by the kernel (`__curbrk`).
+/// Null until the first `brk`/`sbrk` call.
+#[allow(non_upper_case_globals)]
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub static mut __curbrk: *mut c_void = null_mut();
+
+fn curbrk() -> &'static core::sync::atomic::AtomicPtr<c_void> {
+    // SAFETY: `__curbrk` is a static, suitably aligned pointer that is only
+    // accessed atomically here; `AtomicPtr<T>` has the layout of `*mut T`.
+    unsafe { core::sync::atomic::AtomicPtr::from_ptr(&raw mut __curbrk) }
+}
+
+/// Sets the program break to `addr` (`brk(2)`).
+///
+/// # Safety
+///
+/// Shrinking the break invalidates memory beyond the new end; nothing may
+/// still use it.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn brk(addr: *mut c_void) -> c_int {
+    // SAFETY: the kernel never fails `brk`; it returns the resulting break.
+    let current = unsafe { syscall1(nr::BRK, addr as usize) } as usize;
+    curbrk().store(
+        core::ptr::with_exposed_provenance_mut(current),
+        Ordering::Relaxed,
+    );
+    if current < addr as usize {
+        set_errno(ENOMEM);
+        return -1;
+    }
+    0
+}
+
+/// Moves the program break by `increment` bytes and returns the previous
+/// break, or `(void *) -1` with `errno` set (`sbrk(2)`).
+///
+/// # Safety
+///
+/// A negative `increment` invalidates memory beyond the new end; nothing may
+/// still use it.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn sbrk(increment: isize) -> *mut c_void {
+    let failed = core::ptr::without_provenance_mut(usize::MAX);
+    // SAFETY: querying the break with a null address never moves it.
+    if curbrk().load(Ordering::Relaxed).is_null() && unsafe { brk(null_mut()) } < 0 {
+        return failed;
+    }
+    let old = curbrk().load(Ordering::Relaxed);
+    if increment == 0 {
+        return old;
+    }
+    let old_addr = old as usize;
+    let overflow = if increment > 0 {
+        old_addr.checked_add(increment.unsigned_abs()).is_none()
+    } else {
+        old_addr < increment.unsigned_abs()
+    };
+    if overflow {
+        set_errno(ENOMEM);
+        return failed;
+    }
+    // SAFETY: forwarded under the caller's contract.
+    if unsafe { brk(old.wrapping_byte_offset(increment)) } < 0 {
+        return failed;
+    }
+    old
+}
+
+/// Obsolete BSD stack-growth call; always fails with `ENOSYS` (`sstk`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn sstk(_increment: c_int) -> *mut c_void {
+    set_errno(ENOSYS);
+    core::ptr::without_provenance_mut(usize::MAX)
+}
+
+/// Enables process accounting into `filename`, or disables it when null (`acct(2)`).
+///
+/// # Safety
+///
+/// `filename` must be null or a NUL-terminated path.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn acct(filename: *const c_char) -> c_int {
+    // SAFETY: kernel validates the optional path.
+    crate::ret_c_int(unsafe { syscall1(nr::ACCT, filename as usize) })
+}
+
+/// Changes the root directory to the directory open on `fd` (`fchroot(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn fchroot(fd: c_int, flags: c_uint) -> c_int {
+    // SAFETY: `fchroot` takes no pointer arguments.
+    crate::ret_c_int(unsafe { syscall2(nr::FCHROOT, fd as usize, flags as usize) })
+}
+
+c_function_alias! {
+    "__sbrk" => sbrk,
+    "eaccess" => euidaccess,
+    "__close" => close,
+    "__dup2" => dup2,
+    "__getpagesize" => getpagesize,
+    "__getpgid" => getpgid,
+    "__getpid" => getpid,
+    "__lseek" => lseek,
+    "__pipe" => pipe,
+    "__pread64" => pread64,
+    "__pwrite64" => pwrite64,
+    "__read" => read,
+    "__write" => write,
+    "__posix_getopt" => getopt,
+    "__setpgid" => setpgid,
+    "__sysconf" => sysconf,
+    "llseek" => lseek,
+    "lockf64" => lockf,
 }
 
 #[cfg(test)]

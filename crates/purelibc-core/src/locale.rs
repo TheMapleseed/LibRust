@@ -231,6 +231,8 @@ pub enum Codeset {
     EucJp,
     /// EUC-TW (Traditional Chinese; `MB_CUR_MAX` = 4).
     EucTw,
+    /// BIG5-HKSCS (Hong Kong Traditional Chinese; `MB_CUR_MAX` = 2, stateful).
+    Big5Hkscs,
 }
 
 impl Codeset {
@@ -247,6 +249,7 @@ impl Codeset {
             Codeset::Utf8 => 4,
             Codeset::EucJp => 3,
             Codeset::EucTw => 4,
+            Codeset::Big5Hkscs => 2,
             _ => 1,
         }
     }
@@ -599,6 +602,7 @@ fn parse_codeset_part(raw: &[u8]) -> Option<Codeset> {
         b"ISO88599" | b"LATIN5" | b"L5" => Codeset::Iso8859_9,
         b"EUCJP" | b"UJIS" => Codeset::EucJp,
         b"EUCTW" => Codeset::EucTw,
+        b"BIG5HKSCS" => Codeset::Big5Hkscs,
         _ => return None,
     })
 }
@@ -687,6 +691,7 @@ pub fn langinfo_cstr_spec(item: nl_item, spec: LocaleSpec) -> &'static core::ffi
             Codeset::Iso8859_9 => c"ISO-8859-9",
             Codeset::EucJp => c"EUC-JP",
             Codeset::EucTw => c"EUC-TW",
+            Codeset::Big5Hkscs => c"BIG5-HKSCS",
         };
     }
     langinfo_cstr(item, spec.codeset.is_utf8())

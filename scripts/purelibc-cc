@@ -43,6 +43,12 @@ has_inputs=0
 skip_next=0
 query_only=0
 shared=0
+# Executable layout, as a hardened (default-PIE) GCC chooses it: `-static-pie`
+# or a final `-pie` gives a static PIE, a final `-no-pie` or a bare `-static`
+# a fixed-address executable, and no request the hardened default (PIE).
+pie_request=""
+static_pie=0
+static=0
 
 for arg in "$@"; do
     if [ "$skip_next" -eq 1 ]; then
@@ -58,6 +64,18 @@ for arg in "$@"; do
             ;;
         -shared)
             shared=1
+            ;;
+        -pie)
+            pie_request="pie"
+            ;;
+        -no-pie)
+            pie_request="no-pie"
+            ;;
+        -static-pie)
+            static_pie=1
+            ;;
+        -static)
+            static=1
             ;;
         --version|-dumpversion|-dumpmachine|-dumpfullversion|-print-*)
             query_only=1
@@ -104,7 +122,7 @@ while [ "$i" -lt "$n" ]; do
                 set -- "$@" "$arg"
             fi
             ;;
-        -pie)
+        -pie|-no-pie|-static|-static-pie)
             if [ "$mode" = "compile" ] || [ "$shared" -eq 1 ]; then
                 set -- "$@" "$arg"
             fi
@@ -165,9 +183,100 @@ tls_dialect_flags() {
     esac
 }
 
+# The compiler's own headers (<stdalign.h>, <arm_neon.h>, <cpuid.h>, ...),
+# searched after purelibc's: GCC and Clang install them beside every libc.
+compiler_include_dir() {
+    cc_base="$(basename "$CC_BIN")"
+    case "$cc_base" in
+        clang*) dir="$("$CC_BIN" -print-resource-dir 2>/dev/null || true)/include" ;;
+        *) dir="$("$CC_BIN" -print-file-name=include 2>/dev/null || true)" ;;
+    esac
+    if [ -n "$dir" ] && [ -d "$dir" ]; then
+        printf '%s\n' "$dir"
+    fi
+}
+
+# The Linux kernel's userspace API headers (<linux/*.h>, <asm/*.h>, ...), which
+# a libc's headers and programs include but no libc provides. Only the
+# kernel-owned trees are exposed, through a directory of symbolic links, so no
+# header of the build host's C library can be found. PURELIBC_KERNEL_HEADERS
+# names a prepared directory instead.
+KERNEL_TREES="linux asm-generic drm misc mtd rdma sound video xen"
+kernel_include_dir() {
+    if [ -n "${PURELIBC_KERNEL_HEADERS:-}" ]; then
+        printf '%s\n' "$PURELIBC_KERNEL_HEADERS"
+        return
+    fi
+    src=/usr/include
+    [ -f "$src/linux/version.h" ] || return 0
+    machine="$("$CC_BIN" -dumpmachine 2>/dev/null || true)"
+    asm_dir="$src/$machine/asm"
+    [ -d "$asm_dir" ] || asm_dir="$src/asm"
+    [ -d "$asm_dir" ] || return 0
+    stage="$TARGET_DIR/purelibc-kernel-headers/${machine:-default}"
+    if [ ! -d "$stage" ]; then
+        mkdir -p "$(dirname "$stage")"
+        tmp="$(mktemp -d "$(dirname "$stage")/.stage.XXXXXX")"
+        ln -s "$asm_dir" "$tmp/asm"
+        for tree in $KERNEL_TREES; do
+            if [ -d "$src/$tree" ]; then
+                ln -s "$src/$tree" "$tmp/$tree"
+            fi
+        done
+        # Another compiler process may have published the directory first.
+        mv -T "$tmp" "$stage" 2>/dev/null || rm -rf "$tmp"
+    fi
+    printf '%s\n' "$stage"
+}
+
+# purelibc's headers are glibc's installed headers; the ones that differ
+# between architectures live in include/arch/<arch>.
+arch_include_dir() {
+    machine="$("$CC_BIN" -dumpmachine 2>/dev/null || true)"
+    case "$machine" in
+        aarch64*|arm64*) arch=aarch64 ;;
+        x86_64*|amd64*) arch=x86_64 ;;
+        *)
+            echo "purelibc-cc: unsupported target '$machine'" >&2
+            exit 1
+            ;;
+    esac
+    printf '%s\n' "$INCLUDE_DIR/arch/$arch"
+}
+
+# Header search order of a glibc system: the compiler's headers (whose
+# <limits.h> and <stdint.h> #include_next the C library's), then the C
+# library's, then the kernel's (after every -I and -idirafter of the caller).
+system_include_flags() {
+    printf '%s\n' -nostdinc
+    dir="$(compiler_include_dir)"
+    if [ -n "$dir" ]; then
+        printf '%s\n' -isystem "$dir"
+    fi
+    printf '%s\n' -isystem "$(arch_include_dir)" -isystem "$INCLUDE_DIR"
+}
+kernel_include_flags() {
+    dir="$(kernel_include_dir)"
+    if [ -n "$dir" ]; then
+        printf '%s\n' -idirafter "$dir"
+    fi
+}
+
+# The compiler's runtime library (libgcc, or compiler-rt builtins for Clang):
+# helpers such as outline atomics (`__aarch64_ldadd4_*`), 128-bit integer and
+# `long double` arithmetic that compiled code calls. glibc links every program
+# and module with it (`-lgcc`, `-static-libgcc`); `-nostdlib` would drop it.
+compiler_rt() {
+    lib="$("$CC_BIN" -print-libgcc-file-name 2>/dev/null || true)"
+    if [ -n "$lib" ] && [ -f "$lib" ]; then
+        printf '%s\n' "$lib"
+    fi
+}
+
 if [ "$mode" = "compile" ]; then
     # shellcheck disable=SC2046
-    exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" $(clang_cflags) $(tls_dialect_flags) "$@"
+    exec "$CC_BIN" $(system_include_flags) $(clang_cflags) $(tls_dialect_flags) "$@" \
+        $(kernel_include_flags)
 fi
 
 # Shared objects used by libc-test are self-contained (TLS/globals only). Do not
@@ -182,8 +291,9 @@ if [ "$shared" -eq 1 ]; then
         'void *__dso_handle __attribute__((visibility("hidden"))) = &__dso_handle;' |
         "$CC_BIN" -x c -fPIC -c -o "$dso_tmp/dso_handle.o" -
     # shellcheck disable=SC2046
-    "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib \
-        $(clang_cflags) $(tls_dialect_flags) "$dso_tmp/dso_handle.o" "$@"
+    "$CC_BIN" $(system_include_flags) -nostdlib \
+        $(clang_cflags) $(tls_dialect_flags) "$dso_tmp/dso_handle.o" "$@" \
+        $(kernel_include_flags) $(compiler_rt)
     exit $?
 fi
 
@@ -199,16 +309,30 @@ fi
 # definition and discards the archive's duplicate.
 INTERPOSE_LDFLAGS="-Wl,--allow-multiple-definition"
 
-# Clang warns on `-no-pie` as unused in some modes; keep it for GCC static PIE off.
+# Every executable is hardened as glibc's `--enable-bind-now` build links it:
+# RELRO, resolved at startup, and made read-only by `_start` (purelibc-arch
+# `selfreloc`) once relocation is complete.
+HARDEN_LDFLAGS="-Wl,-z,relro -Wl,-z,now"
+
+if [ "$static_pie" -eq 1 ] || [ "$pie_request" = "pie" ] ||
+    { [ -z "$pie_request" ] && [ "$static" -eq 0 ]; }; then
+    LAYOUT_LDFLAGS="-static-pie"
+else
+    LAYOUT_LDFLAGS="-static -no-pie"
+fi
+
 cc_base="$(basename "$CC_BIN")"
 case "$cc_base" in
     clang*)
-        # shellcheck disable=SC2046
-        exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib -static \
-            $(clang_cflags) -Wl,--export-dynamic -Wl,-no-pie $INTERPOSE_LDFLAGS "$@" -x none "$ARCHIVE"
+        # shellcheck disable=SC2046,SC2086
+        exec "$CC_BIN" $(system_include_flags) -nostdlib $LAYOUT_LDFLAGS \
+            $(clang_cflags) -Wl,--export-dynamic $HARDEN_LDFLAGS $INTERPOSE_LDFLAGS "$@" \
+            $(kernel_include_flags) -x none "$ARCHIVE" $(compiler_rt)
         ;;
     *)
-        exec "$CC_BIN" -nostdinc -isystem "$INCLUDE_DIR" -nostdlib -static -no-pie \
-            -Wl,--export-dynamic $INTERPOSE_LDFLAGS "$@" -x none "$ARCHIVE"
+        # shellcheck disable=SC2046,SC2086
+        exec "$CC_BIN" $(system_include_flags) -nostdlib $LAYOUT_LDFLAGS \
+            -Wl,--export-dynamic $HARDEN_LDFLAGS $INTERPOSE_LDFLAGS "$@" \
+            $(kernel_include_flags) -x none "$ARCHIVE" $(compiler_rt)
         ;;
 esac

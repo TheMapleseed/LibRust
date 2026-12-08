@@ -18,10 +18,13 @@ use purelibc_core::types::sigset_t;
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct jmp_buf {
-    regs: [u64; 8],
-    mask_was_saved: i32,
+    /// Callee-saved registers, stack pointer and return address (`__jmpbuf`).
+    pub regs: [u64; 8],
+    /// Nonzero when `saved_mask` holds the signal mask (`__mask_was_saved`).
+    pub mask_was_saved: i32,
     _pad: i32,
-    saved_mask: sigset_t,
+    /// Signal mask saved by `sigsetjmp` (`__saved_mask`).
+    pub saved_mask: sigset_t,
 }
 
 /// Saved execution context for `setjmp`/`longjmp` on `aarch64`.
@@ -29,10 +32,13 @@ pub struct jmp_buf {
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct jmp_buf {
-    regs: [u64; 22],
-    mask_was_saved: i32,
+    /// Callee-saved registers, stack pointer and return address (`__jmpbuf`).
+    pub regs: [u64; 22],
+    /// Nonzero when `saved_mask` holds the signal mask (`__mask_was_saved`).
+    pub mask_was_saved: i32,
     _pad: i32,
-    saved_mask: sigset_t,
+    /// Signal mask saved by `sigsetjmp` (`__saved_mask`).
+    pub saved_mask: sigset_t,
 }
 
 /// Signal-preserving jump buffer (`sigjmp_buf`).
@@ -338,6 +344,44 @@ unsafe extern "C" fn sigsetjmp_restore_mask(env: *const jmp_buf) {
     }
 }
 
+/// The stack pointer recorded in `env`, with glibc's `PTR_MANGLE` undone
+/// (`JB_FRAME_ADDRESS`).
+#[cfg(target_arch = "x86_64")]
+pub fn jmp_buf_sp(env: &jmp_buf) -> usize {
+    let guard: usize;
+    // SAFETY: `%fs:0x30` is the thread's TCB pointer-guard word, the same value
+    // `purelibc_setjmp` mangled with; the load has no other effect.
+    unsafe {
+        core::arch::asm!(
+            "mov {}, qword ptr fs:[0x30]",
+            out(reg) guard,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    (env.regs[6] as usize).rotate_right(0x11) ^ guard
+}
+
+/// The stack pointer recorded in `env`, with glibc's `PTR_MANGLE` undone
+/// (`JB_FRAME_ADDRESS`).
+#[cfg(target_arch = "aarch64")]
+pub fn jmp_buf_sp(env: &jmp_buf) -> usize {
+    (env.regs[12] as usize).rotate_right(47) ^ crate::tls::pointer_guard()
+}
+
+/// The caller's current stack pointer.
+#[inline(always)]
+pub fn current_sp() -> usize {
+    let sp: usize;
+    // SAFETY: copying the stack pointer into a register has no side effects.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+    }
+    sp
+}
+
 unsafe extern "C" {
     /// Saves non-local jump context (`setjmp`).
     pub fn purelibc_setjmp(env: *mut jmp_buf) -> c_int;
@@ -362,8 +406,8 @@ global_asm!(
     ".set _setjmp, purelibc_setjmp",
     ".set sigsetjmp, purelibc_sigsetjmp",
     ".set __sigsetjmp, purelibc_sigsetjmp",
-    ".set longjmp, purelibc_longjmp",
-    ".set _longjmp, purelibc_longjmp",
+    ".set longjmp, purelibc_siglongjmp",
+    ".set _longjmp, purelibc_siglongjmp",
     ".set siglongjmp, purelibc_siglongjmp",
 );
 
@@ -380,8 +424,8 @@ global_asm!(
     ".set _setjmp, purelibc_setjmp",
     ".set sigsetjmp, purelibc_sigsetjmp",
     ".set __sigsetjmp, purelibc_sigsetjmp",
-    ".set longjmp, purelibc_longjmp",
-    ".set _longjmp, purelibc_longjmp",
+    ".set longjmp, purelibc_siglongjmp",
+    ".set _longjmp, purelibc_siglongjmp",
     ".set siglongjmp, purelibc_siglongjmp",
 );
 

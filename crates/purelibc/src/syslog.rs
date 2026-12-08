@@ -7,7 +7,7 @@ use purelibc_alloc::sync::Mutex;
 
 use crate::errno::{get_errno, set_errno};
 use crate::fcntl::{O_CLOEXEC, O_NOCTTY, O_WRONLY, open};
-use crate::stdio::printf::vsnprintf;
+use crate::stdio::printf::vsnprintf_mode;
 use crate::sys::socket::{AF_UNIX, MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_DGRAM, connect, send, socket};
 use crate::sys::un::sockaddr_un;
 use crate::types::{socklen_t, time_t, tm};
@@ -165,6 +165,22 @@ pub extern "C" fn setlogmask(mask: c_int) -> c_int {
 /// `format` must be a valid NUL-terminated format string matching `ap`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn vsyslog(priority: c_int, format: *const c_char, ap: VaList<'_>) {
+    // SAFETY: forwarded caller contract.
+    unsafe { vsyslog_mode(priority, format, ap, false) }
+}
+
+/// [`vsyslog`] with glibc's `PRINTF_FORTIFY` checks on `format` when `fortify`
+/// is set (`__vsyslog_chk`).
+///
+/// # Safety
+///
+/// See [`vsyslog`].
+pub(crate) unsafe fn vsyslog_mode(
+    priority: c_int,
+    format: *const c_char,
+    ap: VaList<'_>,
+    fortify: bool,
+) {
     if format.is_null() {
         return;
     }
@@ -187,7 +203,15 @@ pub unsafe extern "C" fn vsyslog(priority: c_int, format: *const c_char, ap: VaL
 
     let mut msg_buf = [0u8; 768];
     // SAFETY: `format` is NUL-terminated and matches `ap`.
-    let mlen_raw = unsafe { vsnprintf(msg_buf.as_mut_ptr().cast(), msg_buf.len(), format, ap) };
+    let mlen_raw = unsafe {
+        vsnprintf_mode(
+            msg_buf.as_mut_ptr().cast(),
+            msg_buf.len(),
+            format,
+            ap,
+            fortify,
+        )
+    };
     let mlen = if mlen_raw < 0 {
         0
     } else {

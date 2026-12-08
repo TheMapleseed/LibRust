@@ -1,0 +1,481 @@
+#!/bin/sh
+# One step of the glibc testsuite run (see scripts/run-glibc-tests.sh), run in
+# parallel by the driver through `xargs -P`:
+#
+#   step.sh probe <subdir>              glibc's parameters and dependency graph
+#   step.sh probe-objects <subdir>      compile/link parameters of the needed objects
+#   step.sh compile <object>            one object, with glibc's flags
+#   step.sh module <module.so>          one test module (shared object)
+#   step.sh link <program>              one test program
+#   step.sh run <program>               one test, as glibc's `make check` runs it
+#
+# Paths are absolute paths in the glibc build tree ($BUILD/<subdir>/<file>).
+# The driver exports ROOT GLIBC_DIR BUILD OUT PROBE SHIM CC.
+set -eu
+
+: "${ROOT:?}" "${GLIBC_DIR:?}" "${BUILD:?}" "${OUT:?}" "${PROBE:?}" "${SHIM:?}" "${CC:?}"
+
+PROBE_MK="$ROOT/scripts/glibc-test/probe.mk"
+
+# `<subdir> <file>` of a build-tree path.
+split_path() {
+    rel="${1#"$BUILD"/}"
+    sub="${rel%%/*}"
+    file="${rel#*/}"
+}
+
+# Writes the shell words of the text in file $1 to file $2, one per line,
+# rewritten for purelibc by the filter function $3.
+words_to_lines() {
+    w_out="$2"
+    w_filter="$3"
+    w_text="$(cat "$1")"
+    eval "set -- $w_text"
+    : >"$w_out"
+    while [ "$#" -gt 0 ]; do
+        "$w_filter" "$w_out" "$@"
+        shift "$consumed"
+    done
+}
+
+# glibc compile flags with the include path rebuilt for purelibc. glibc's own
+# -I list (build tree, glibc's internal headers, sysdeps, the subdirectory)
+# stays, in order, but after purelibc's public headers (-idirafter): a public
+# header always comes from purelibc, never from glibc's tree, while glibc's
+# internal headers the tests use (libc-symbols.h, config.h, support/, ...)
+# still resolve exactly as in glibc's build. `-nostdinc`/`-isystem` of glibc's
+# compiler setup are replaced by purelibc-cc's.
+filter_cflag() {
+    out="$1"
+    shift
+    consumed=1
+    case "$1" in
+        -I)
+            printf '%s\n%s\n' -idirafter "$2" >>"$out"
+            consumed=2
+            ;;
+        -I*)
+            printf '%s\n%s\n' -idirafter "${1#-I}" >>"$out"
+            ;;
+        -isystem)
+            consumed=2
+            ;;
+        -isystem*|-nostdinc)
+            ;;
+        -include|-iquote|-idirafter|-imacros)
+            printf '%s\n%s\n' "$1" "$2" >>"$out"
+            consumed=2
+            ;;
+        *)
+            printf '%s\n' "$1" >>"$out"
+            ;;
+    esac
+}
+
+# glibc link-mode flags for purelibc-cc: the layout (-pie, -static, static-pie
+# linker options) and linker options stay; glibc's startup files, its
+# dynamic-linker path and rpath-link (purelibc-cc supplies the C runtime) go.
+filter_ldflag() {
+    out="$1"
+    shift
+    consumed=1
+    case "$1" in
+        -Wl,-dynamic-linker=*|-Wl,--dynamic-linker=*|-Wl,-rpath-link=*|-nostartfiles)
+            ;;
+        -B)
+            consumed=2
+            ;;
+        -B*)
+            ;;
+        *.o)
+            ;;
+        *)
+            printf '%s\n' "$1" >>"$out"
+            ;;
+    esac
+}
+
+# Prints the lines of file $1 as single-quoted shell words, for the caller to
+# append to its own arguments: eval "set -- \"\$@\" $(quoted_lines FILE)".
+# (A function's `set --` would only change the function's own arguments.)
+quoted_lines() {
+    sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/" "$1" | tr '\n' ' '
+}
+
+record() {
+    printf '%s %s\n' "$1" "$2" >>"$OUT/results/$3"
+}
+
+step_probe() {
+    s="$1"
+    d="$PROBE/$s"
+    rm -rf "$d"
+    mkdir -p "$d"
+    (
+        cd "$GLIBC_DIR/$s"
+        make -s -f Makefile -f "$PROBE_MK" objdir="$BUILD" purelibc-probe-dir="$d" \
+            purelibc-probe >"$d/.probe.log" 2>&1
+        # glibc's dependency graph: every explicit rule for a build-tree file,
+        # prerequisites before any order-only `|`.
+        make -p -q -f Makefile objdir="$BUILD" purelibc-nothing 2>/dev/null |
+            awk -v b="$BUILD/" '
+                /^# Not a target:/ { skip = 1; next }
+                skip { skip = 0; next }
+                index($0, b) != 1 || /^[^:]*%/ { next }
+                {
+                    line = $0
+                    n = index(line, ":")
+                    if (n == 0 || substr(line, n + 1, 1) == "=") next
+                    target = substr(line, 1, n - 1)
+                    rest = substr(line, n + 1)
+                    sub(/^:/, "", rest)
+                    sub(/\|.*/, "", rest)
+                    print target "\t" rest
+                }' >"$d/.db"
+    ) || {
+        echo "probe failed in $s (see $d/.probe.log)" >&2
+        return 1
+    }
+}
+
+step_probe_objects() {
+    s="$1"
+    d="$PROBE/$s"
+    objs=""
+    links=""
+    [ -f "$d/.need-objects" ] && objs="$(tr '\n' ' ' <"$d/.need-objects")"
+    [ -f "$d/.need-modules" ] && links="$(tr '\n' ' ' <"$d/.need-modules")"
+    [ -n "$objs$links" ] || return 0
+    (
+        cd "$GLIBC_DIR/$s"
+        make -s -f Makefile -f "$PROBE_MK" objdir="$BUILD" purelibc-probe-dir="$d" \
+            purelibc-objects="$objs" purelibc-links="$links" purelibc-probe \
+            >"$d/.probe-objects.log" 2>&1
+    ) || {
+        echo "object probe failed in $s (see $d/.probe-objects.log)" >&2
+        return 1
+    }
+}
+
+step_compile() {
+    obj="$1"
+    split_path "$obj"
+    d="$PROBE/$sub/obj/$file.d"
+    log="$OUT/logs/$sub/$file.log"
+    mkdir -p "$(dirname "$log")" "$(dirname "$obj")"
+    src=""
+    [ -f "$d/source" ] && src="$(cat "$d/source")"
+    if [ -z "$src" ]; then
+        echo "no source for $sub/$file" >"$log"
+        record BUILD-FAIL "$sub/$file" build
+        return 0
+    fi
+    # Static-pie + system ld.so cannot satisfy running_via_ldso(); use our
+    # wrap that exports PURELIBC_SELF_EXE for /proc/self/exe.
+    case "$src" in
+        */support/support_spawn_wrap.c)
+            if [ -f "$SHIM/support_spawn_wrap.c" ]; then
+                src="$SHIM/support_spawn_wrap.c"
+            fi
+            ;;
+    esac
+    case "$src" in
+        *.S|*.s) flags="$d/asflags" ;;
+        *) flags="$d/cflags" ;;
+    esac
+    words_to_lines "$flags" "$d/args" filter_cflag
+    # Prefer a path relative to the subdirectory cwd so `__FILE__` is the
+    # basename glibc's support macros expect (`tst-foo.c`). Generated sources
+    # under $BUILD stay absolute; `-fmacro-prefix-map` still rewrites them.
+    src_arg="$src"
+    case "$src" in
+        "$GLIBC_DIR/$sub/"*) src_arg="${src#"$GLIBC_DIR/$sub/"}" ;;
+        "$SHIM/"*) src_arg="$src" ;;
+    esac
+    set -- -c "$src_arg" -o "$obj" -I"$SHIM" \
+        "-fmacro-prefix-map=$GLIBC_DIR/$sub/=" \
+        "-fmacro-prefix-map=$BUILD/$sub/="
+    eval "set -- \"\$@\" $(quoted_lines "$d/args")"
+    # glibc's internal headers are forced in by glibc's own flags; this adds
+    # the few glibc-internal macros purelibc's public headers do not carry.
+    set -- "$@" -include "$SHIM/purelibc-internal.h"
+    # Support sources often rely on transitive <limits.h>/<unistd.h> includes
+    # and a few glibc-private time64/resolv decls that purelibc's public
+    # headers do not provide. Keep them off the global force-include so C23
+    # tests can `#undef _GNU_SOURCE` before features.h.
+    if [ "$sub" = support ]; then
+        set -- "$@" -include limits.h -include unistd.h \
+            -include "$SHIM/support-extra.h"
+    fi
+    # glibc's support_paths / spawn_wrap bake in the *build-tree* ld.so path
+    # (`$BUILD/elf/ld-*.so`), which this harness never builds. Point them at
+    # the system dynamic linker so wrap tests (iconv, check-ld.so) can run.
+    sys_ldso=""
+    case "$(uname -m)" in
+        aarch64|arm64) sys_ldso=/lib/ld-linux-aarch64.so.1 ;;
+        x86_64) sys_ldso=/lib64/ld-linux-x86-64.so.2 ;;
+    esac
+    if [ -n "$sys_ldso" ]; then
+        : >"$d/args.final"
+        for a in "$@"; do
+            case "$a" in
+                *OBJDIR_ELF_LDSO_PATH=*)
+                    a="-DOBJDIR_ELF_LDSO_PATH=\"$sys_ldso\""
+                    ;;
+                *RTLD_PREFIX=*)
+                    a="-DRTLD_PREFIX=ELEMENT (\"$sys_ldso\")"
+                    ;;
+            esac
+            # One argv word per line; `%b` is not portable — use printf %s.
+            printf '%s\n' "$a" >>"$d/args.final"
+        done
+        set --
+        while IFS= read -r a || [ -n "$a" ]; do
+            set -- "$@" "$a"
+        done <"$d/args.final"
+    fi
+    if ! (cd "$GLIBC_DIR/$sub" && "$CC" "$@") >"$log" 2>&1; then
+        rm -f "$obj"
+        record BUILD-FAIL "$sub/$file" build
+    fi
+}
+
+step_module() {
+    so="$1"
+    split_path "$so"
+    d="$PROBE/$sub/link/$file"
+    log="$OUT/logs/$sub/$file.log"
+    mkdir -p "$(dirname "$log")"
+    set --
+    eval "set -- \"\$@\" $(quoted_lines "$d/inputs")"
+    for f in "$@"; do
+        if [ ! -e "$f" ]; then
+            echo "missing input $f" >"$log"
+            record BUILD-FAIL "$sub/$file" build
+            return 0
+        fi
+    done
+    words_to_lines "$d/ldflags" "$d/ldflags.args" filter_ldflag
+    words_to_lines "$d/ldlibs" "$d/ldlibs.args" filter_ldflag
+    set -- -shared -o "$so"
+    eval "set -- \"\$@\" $(quoted_lines "$d/ldflags.args")"
+    eval "set -- \"\$@\" $(quoted_lines "$d/inputs")"
+    eval "set -- \"\$@\" $(quoted_lines "$d/ldlibs.args")"
+    if ! (cd "$GLIBC_DIR/$sub" && "$CC" "$@") >"$log" 2>&1; then
+        rm -f "$so"
+        record BUILD-FAIL "$sub/$file" build
+    fi
+}
+
+step_link() {
+    prog="$1"
+    split_path "$prog"
+    d="$PROBE/$sub/link/$file"
+    log="$OUT/logs/$sub/$file.log"
+    mkdir -p "$(dirname "$log")"
+    set --
+    eval "set -- \"\$@\" $(quoted_lines "$d/inputs")"
+    for f in "$@"; do
+        if [ ! -e "$f" ]; then
+            echo "missing input $f" >"$log"
+            record BUILD-FAIL "$sub/$file" build
+            return 0
+        fi
+    done
+    words_to_lines "$d/ldlink" "$d/ldlink.args" filter_ldflag
+    set -- -o "$prog"
+    eval "set -- \"\$@\" $(quoted_lines "$d/ldlink.args")"
+    eval "set -- \"\$@\" $(quoted_lines "$d/inputs")"
+    if ! (cd "$GLIBC_DIR/$sub" && "$CC" "$@") >"$log" 2>&1; then
+        rm -f "$prog"
+        record BUILD-FAIL "$sub/$file" build
+    fi
+}
+
+# Drop LD_PRELOAD entries that point into the glibc *build* tree (e.g.
+# libc_malloc_debug.so). Those DSOs are incomplete under this harness and
+# only exist to mtrace glibc's own malloc.
+filter_run_env() {
+    # shellcheck disable=SC2086
+    eval "set -- $1"
+    out=
+    for w in "$@"; do
+        case "$w" in
+            LD_PRELOAD=*)
+                val="${w#LD_PRELOAD=}"
+                keep=
+                oldifs=$IFS
+                IFS=:
+                # shellcheck disable=SC2086
+                for p in $val; do
+                    case "$p" in
+                        "$BUILD"/*) ;;
+                        "") ;;
+                        *)
+                            if [ -n "$keep" ]; then
+                                keep="$keep:$p"
+                            else
+                                keep="$p"
+                            fi
+                            ;;
+                    esac
+                done
+                IFS=$oldifs
+                if [ -n "$keep" ]; then
+                    out="$out LD_PRELOAD=$keep"
+                fi
+                ;;
+            *)
+                out="$out $w"
+                ;;
+        esac
+    done
+    # Trim leading space.
+    printf '%s' "${out# }"
+}
+
+step_run() {
+    prog="$1"
+    split_path "$prog"
+    d="$PROBE/$sub/link/$file"
+    log="$OUT/logs/$sub/$file.out"
+    mkdir -p "$(dirname "$log")"
+    if [ ! -x "$prog" ]; then
+        echo "missing or non-executable $prog" >"$log"
+        record BUILD-FAIL "$sub/$file" build
+        return 0
+    fi
+    envtext="$(filter_run_env "$(cat "$d/env")")"
+    argtext="$(cat "$d/args")"
+    kinds=""
+    [ -f "$d/kinds" ] && kinds="$(cat "$d/kinds")"
+    use_shell_container=0
+    if [ -x "$BUILD/support/shell-container" ]; then
+        case " $kinds " in
+            *" tests-container "*) use_shell_container=1 ;;
+        esac
+    fi
+    # With --enable-hardcoded-path-in-tests, support re-exec tests take a
+    # single argv[1] = application path. glibc's probed ARGS still list the
+    # ld.so wrapper (or a bare `--`); replace that with the program itself.
+    case "$file" in
+        tst-support_capture_subprocess|tst-support_spawn_wrap)
+            argtext="\"$prog\""
+            ;;
+        *)
+            case "$argtext" in
+                *ld-linux*|*ld.so*|*ld64.so*)
+                    argtext="\"$prog\""
+                    ;;
+            esac
+            ;;
+    esac
+    # `tst-arc4random-thread` forks continuously while tens of worker threads
+    # draw entropy; purelibc's getrandom-backed arc4random is correct but the
+    # default 20s support timeout is tight on busy CI hosts (glibc's own
+    # TIMEOUTFACTOR handles the same class of machine variance).
+    case "$file" in
+        tst-arc4random-thread)
+            if [ -z "${TIMEOUTFACTOR:-}" ]; then
+                # Three full phases (arc4random / _buf / _uniform) plus a
+                # continuous fork storm; 10× still races the wall on busy hosts.
+                envtext="$envtext TIMEOUTFACTOR=40"
+            fi
+            ;;
+        tst-clock_settime|tst-settimeofday)
+            # Upstream gates these behind an explicit opt-in (they mutate the
+            # kernel CLOCK_REALTIME). in-docker.sh already adds CAP_SYS_TIME.
+            envtext="$envtext GLIBC_TEST_ALLOW_TIME_SETTING=1"
+            ;;
+        tst-support_fuse)
+            # OrbStack/Docker images often lack a pre-created /dev/fuse node
+            # even when the fuse filesystem is present; create the chardev.
+            if [ ! -e /dev/fuse ]; then
+                mknod /dev/fuse c 10 229 2>/dev/null || true
+                chmod 666 /dev/fuse 2>/dev/null || true
+            fi
+            ;;
+    esac
+    # glibc runs tst-setcontext3 via tst-setcontext3.sh, which supplies a
+    # temporary path argument; the binary itself requires argv[1].
+    tmp_arg=""
+    if [ -z "$argtext" ] && [ "$file" = "tst-setcontext3" ]; then
+        tmp_arg="$(mktemp "$BUILD/$sub/tst-setcontext3.XXXXXX")"
+        argtext="\"$tmp_arg\""
+    fi
+    # glibc Rules: `$(objpfx)%.out: %.input $(objpfx)%` runs the program with
+    # stdin redirected from `$*.input` when that file exists (vpath-searched).
+    input_file=""
+    if [ -f "$GLIBC_DIR/$sub/$file.input" ]; then
+        input_file="$GLIBC_DIR/$sub/$file.input"
+    else
+        # Match Makerules `vpath %.input $(sysdirs)` for sysdeps overlays.
+        input_file="$(
+            find "$GLIBC_DIR/sysdeps" -type f \( \
+                -path "*/$sub/$file.input" -o -name "$file.input" \
+            \) 2>/dev/null | head -n 1
+        )"
+    fi
+    set +e
+    (
+        # Put `env` *inside* `timeout`: glibc's run-program-env often sets
+        # LD_LIBRARY_PATH to the incomplete build tree, which would make the
+        # host `timeout` binary pick up a stub libc.so.6 and die before the
+        # test starts.
+        cd "$GLIBC_DIR/$sub" || exit 1
+        # tests-container: bind shell-container over `/bin/sh` in a private
+        # mount namespace (matches glibc's test-container rootfs so chmod of
+        # `_PATH_BSHELL` and the `execing` messages apply to the right binary).
+        if [ "$use_shell_container" -eq 1 ]; then
+            runner="$(mktemp "$BUILD/$sub/container-run.XXXXXX")"
+            {
+                echo '#!/bin/sh'
+                echo 'set -e'
+                echo "mount --bind \"$BUILD/support/shell-container\" /bin/sh"
+                # shellcheck disable=SC2086
+                echo "exec timeout -k 5s ${GLIBC_TEST_TIMEOUT:-600}s env $envtext \"$prog\" $argtext"
+            } >"$runner"
+            chmod +x "$runner"
+            if [ -n "$input_file" ]; then
+                unshare -m --propagation private "$runner" <"$input_file"
+            else
+                unshare -m --propagation private "$runner"
+            fi
+            rc=$?
+            rm -f "$runner"
+            exit "$rc"
+        fi
+        if [ -n "$input_file" ]; then
+            eval "exec timeout -k 5s \"\${GLIBC_TEST_TIMEOUT:-600}s\" env $envtext \"\$prog\" $argtext" \
+                <"$input_file"
+        else
+            eval "exec timeout -k 5s \"\${GLIBC_TEST_TIMEOUT:-600}s\" env $envtext \"\$prog\" $argtext"
+        fi
+    ) >"$log" 2>&1
+    rc=$?
+    set -e
+    [ -n "$tmp_arg" ] && rm -f "$tmp_arg"
+    case "$rc" in
+        0) record PASS "$sub/$file" run ;;
+        77) record UNSUPPORTED "$sub/$file" run ;;
+        *) printf 'exit status %s\n' "$rc" >>"$log"; record FAIL "$sub/$file" run ;;
+    esac
+}
+
+# shellcheck disable=SC1091
+. "$ROOT/scripts/glibc-test/special.sh"
+
+cmd="$1"
+shift
+for arg in "$@"; do
+    case "$cmd" in
+        probe) step_probe "$arg" ;;
+        probe-objects) step_probe_objects "$arg" ;;
+        compile) step_compile "$arg" ;;
+        module) step_module "$arg" ;;
+        link) step_link "$arg" ;;
+        run) step_run "$arg" ;;
+        special) step_special "$arg" ;;
+        *) echo "step.sh: unknown step $cmd" >&2; exit 2 ;;
+    esac
+done

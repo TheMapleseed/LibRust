@@ -470,3 +470,8 @@ pub unsafe extern "C" fn ftw(path: *const c_char, fn_: FtwCallback, fd_limit: c_
         Err(e) => e,
     }
 }
+
+c_function_alias! {
+    "ftw64" => ftw,
+    "nftw64" => nftw,
+}

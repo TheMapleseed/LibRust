@@ -269,8 +269,8 @@ pub struct in_addr {
     pub s_addr: in_addr_t,
 }
 
-/// IPv6 address (`struct in6_addr`).
-#[repr(C)]
+/// IPv6 address (`struct in6_addr`, aligned as its `uint32_t` view).
+#[repr(C, align(4))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct in6_addr {
     /// 16 address bytes in network byte order.
@@ -427,9 +427,7 @@ pub struct KernelMmsghdr {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct cmsghdr {
     /// Length of this ancillary object including header.
-    pub cmsg_len: socklen_t,
-    /// LP64 padding matching kernel `size_t` `cmsg_len`.
-    pub __pad1: c_int,
+    pub cmsg_len: usize,
     /// Originating protocol (`SOL_SOCKET`, ...).
     pub cmsg_level: c_int,
     /// Protocol-specific message type (`SCM_RIGHTS`, ...).

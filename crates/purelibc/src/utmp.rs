@@ -9,7 +9,7 @@ use crate::types::timeval;
 use crate::unistd::{close, getpid, write};
 use crate::utmpx::{
     DEAD_PROCESS, USER_PROCESS, endutxent, getutxent, getutxid, getutxline, pututxline, setutxent,
-    utmpx, utmpxname,
+    ut_timeval, ut_timeval_from, utmpx, utmpxname,
 };
 
 /// Accounting record type (legacy alias of [`utmpx`]).
@@ -27,14 +27,14 @@ fn copy_field(dst: &mut [c_char], src: &[u8]) {
     }
 }
 
-fn now_tv() -> timeval {
+fn now_tv() -> ut_timeval {
     let mut tv = timeval {
         tv_sec: 0,
         tv_usec: 0,
     };
     // SAFETY: `tv` is a writable `timeval`; timezone ignored.
     let _ = unsafe { crate::time::gettimeofday(&mut tv, null_mut()) };
-    tv
+    ut_timeval_from(tv)
 }
 
 /// Appends `ut` to a wtmp-style file (`updwtmp(3)`).
@@ -288,4 +288,38 @@ pub unsafe extern "C" fn getutline_r(
     // SAFETY: forwarded with caller guarantees.
     let src = unsafe { getutline(line) };
     copy_result(src, buffer, result)
+}
+
+/// Copies a Linux `utmpx` record into a legacy `utmp` (`getutmp(3)`).
+///
+/// On this platform the layouts are identical.
+///
+/// # Safety
+///
+/// `ux` and `u` must be valid for read/write of one record.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getutmp(ux: *const utmpx, u: *mut utmp) {
+    if ux.is_null() || u.is_null() {
+        return;
+    }
+    // SAFETY: identical Linux layouts; both pointers are valid.
+    unsafe {
+        copy_nonoverlapping(ux, u, 1);
+    }
+}
+
+/// Copies a legacy `utmp` record into a `utmpx` (`getutmpx(3)`).
+///
+/// # Safety
+///
+/// `u` and `ux` must be valid for read/write of one record.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getutmpx(u: *const utmp, ux: *mut utmpx) {
+    if u.is_null() || ux.is_null() {
+        return;
+    }
+    // SAFETY: identical Linux layouts; both pointers are valid.
+    unsafe {
+        copy_nonoverlapping(u, ux, 1);
+    }
 }

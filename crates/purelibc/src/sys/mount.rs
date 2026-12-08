@@ -1,8 +1,10 @@
 //! Filesystem mount operations (`<sys/mount.h>`).
 
-use core::ffi::{c_char, c_int, c_ulong, c_void};
+use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 
-use pure_syscall::{nr, syscall2, syscall5};
+use pure_syscall::{nr, syscall2, syscall3, syscall5};
+
+use crate::types::size_t;
 
 /// Mount read-only (`MS_RDONLY`).
 pub const MS_RDONLY: c_ulong = 1;
@@ -120,4 +122,171 @@ pub unsafe extern "C" fn umount2(target: *const c_char, flags: c_int) -> c_int {
 pub unsafe extern "C" fn pivot_root(new_root: *const c_char, put_old: *const c_char) -> c_int {
     // SAFETY: kernel validates both directory paths.
     crate::ret_c_int(unsafe { syscall2(nr::PIVOT_ROOT, new_root as usize, put_old as usize) })
+}
+
+/// Mount attribute change set for `mount_setattr` / `open_tree_attr` (`struct mount_attr`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct mount_attr {
+    /// `MOUNT_ATTR_*` bits to set.
+    pub attr_set: u64,
+    /// `MOUNT_ATTR_*` bits to clear.
+    pub attr_clr: u64,
+    /// Mount propagation type (`MS_SHARED`, `MS_SLAVE`, ...).
+    pub propagation: u64,
+    /// User namespace file descriptor for `MOUNT_ATTR_IDMAP`.
+    pub userns_fd: u64,
+}
+
+/// Opens a filesystem context for the new mount API (`fsopen(2)`).
+///
+/// # Safety
+///
+/// `fs_name` must be a NUL-terminated filesystem type name.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fsopen(fs_name: *const c_char, flags: c_uint) -> c_int {
+    // SAFETY: kernel validates the C string and flags.
+    crate::ret_c_int(unsafe { syscall2(nr::FSOPEN, fs_name as usize, flags as usize) })
+}
+
+/// Creates a detached mount from a configured filesystem context (`fsmount(2)`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn fsmount(fd: c_int, flags: c_uint, ms_flags: c_uint) -> c_int {
+    // SAFETY: `fsmount` takes no pointer arguments.
+    crate::ret_c_int(unsafe {
+        syscall3(nr::FSMOUNT, fd as usize, flags as usize, ms_flags as usize)
+    })
+}
+
+/// Moves a mount between locations (`move_mount(2)`).
+///
+/// # Safety
+///
+/// Both paths must be NUL-terminated (possibly empty with `MOVE_MOUNT_*_EMPTY_PATH`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn move_mount(
+    from_dfd: c_int,
+    from_pathname: *const c_char,
+    to_dfd: c_int,
+    to_pathname: *const c_char,
+    flags: c_uint,
+) -> c_int {
+    // SAFETY: kernel validates both C strings and flags.
+    crate::ret_c_int(unsafe {
+        syscall5(
+            nr::MOVE_MOUNT,
+            from_dfd as usize,
+            from_pathname as usize,
+            to_dfd as usize,
+            to_pathname as usize,
+            flags as usize,
+        )
+    })
+}
+
+/// Configures a filesystem context created by `fsopen`/`fspick` (`fsconfig(2)`).
+///
+/// # Safety
+///
+/// `key` and `value` must satisfy the contract of the selected `FSCONFIG_*` command.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fsconfig(
+    fd: c_int,
+    cmd: c_uint,
+    key: *const c_char,
+    value: *const c_void,
+    aux: c_int,
+) -> c_int {
+    // SAFETY: kernel validates pointers against `cmd`.
+    crate::ret_c_int(unsafe {
+        syscall5(
+            nr::FSCONFIG,
+            fd as usize,
+            cmd as usize,
+            key as usize,
+            value as usize,
+            aux as usize,
+        )
+    })
+}
+
+/// Opens a filesystem context for an existing mount (`fspick(2)`).
+///
+/// # Safety
+///
+/// `path` must be a NUL-terminated path.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn fspick(dfd: c_int, path: *const c_char, flags: c_uint) -> c_int {
+    // SAFETY: kernel validates the path and flags.
+    crate::ret_c_int(unsafe { syscall3(nr::FSPICK, dfd as usize, path as usize, flags as usize) })
+}
+
+/// Opens a mount or clones a mount tree (`open_tree(2)`).
+///
+/// # Safety
+///
+/// `filename` must be a NUL-terminated path.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn open_tree(dfd: c_int, filename: *const c_char, flags: c_uint) -> c_int {
+    // SAFETY: kernel validates the path and flags.
+    crate::ret_c_int(unsafe {
+        syscall3(
+            nr::OPEN_TREE,
+            dfd as usize,
+            filename as usize,
+            flags as usize,
+        )
+    })
+}
+
+/// Changes mount properties of a mount or mount tree (`mount_setattr(2)`).
+///
+/// # Safety
+///
+/// `path` must be NUL-terminated; `uattr` must point to `attr_size` readable bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn mount_setattr(
+    dfd: c_int,
+    path: *const c_char,
+    flags: c_uint,
+    uattr: *mut mount_attr,
+    attr_size: size_t,
+) -> c_int {
+    // SAFETY: kernel validates the path and the sized attribute buffer.
+    crate::ret_c_int(unsafe {
+        syscall5(
+            nr::MOUNT_SETATTR,
+            dfd as usize,
+            path as usize,
+            flags as usize,
+            uattr as usize,
+            attr_size,
+        )
+    })
+}
+
+/// Opens or clones a mount tree and applies mount attributes (`open_tree_attr(2)`).
+///
+/// # Safety
+///
+/// `filename` must be NUL-terminated; a non-null `uattr` must point to `attr_size` readable bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn open_tree_attr(
+    dfd: c_int,
+    filename: *const c_char,
+    flags: c_uint,
+    uattr: *mut mount_attr,
+    attr_size: size_t,
+) -> c_int {
+    // SAFETY: kernel validates the path and the sized attribute buffer.
+    crate::ret_c_int(unsafe {
+        syscall5(
+            nr::OPEN_TREE_ATTR,
+            dfd as usize,
+            filename as usize,
+            flags as usize,
+            uattr as usize,
+            attr_size,
+        )
+    })
 }

@@ -1,6 +1,6 @@
 //! User password database access (`<pwd.h>`).
 
-use core::ffi::{c_char, c_int};
+use core::ffi::{CStr, c_char, c_int};
 use core::ptr::null_mut;
 
 pub use purelibc_core::pwd_grp::passwd;
@@ -236,6 +236,100 @@ pub extern "C" fn getpwuid(uid: uid_t) -> *mut passwd {
     res
 }
 
+/// Writes a traditional passwd line for `uid` into `buf` (`getpw(3)`).
+///
+/// # Safety
+///
+/// `buf` must be writable for a formatted passwd line (glibc uses ≥ NSS_BUFLEN_PASSWD).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getpw(uid: uid_t, buf: *mut c_char) -> c_int {
+    if buf.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    let mut pwd = passwd {
+        pw_name: null_mut(),
+        pw_passwd: null_mut(),
+        pw_uid: 0,
+        pw_gid: 0,
+        pw_gecos: null_mut(),
+        pw_dir: null_mut(),
+        pw_shell: null_mut(),
+    };
+    let mut tmp = [0u8; 2048];
+    let mut res: *mut passwd = null_mut();
+    // SAFETY: stack buffers are writable for the lookup.
+    let rc = unsafe { getpwuid_r(uid, &mut pwd, tmp.as_mut_ptr().cast(), tmp.len(), &mut res) };
+    if rc != 0 || res.is_null() {
+        if rc != 0 {
+            set_errno(rc);
+        }
+        return -1;
+    }
+    // SAFETY: `pwd` string fields are NUL-terminated inside `tmp`.
+    unsafe {
+        let name = CStr::from_ptr(pwd.pw_name).to_bytes();
+        let pass = CStr::from_ptr(pwd.pw_passwd).to_bytes();
+        let gecos = CStr::from_ptr(pwd.pw_gecos).to_bytes();
+        let dir = CStr::from_ptr(pwd.pw_dir).to_bytes();
+        let shell = CStr::from_ptr(pwd.pw_shell).to_bytes();
+        let mut out = [0u8; 2048];
+        let mut n = 0usize;
+        let push = |out: &mut [u8], n: &mut usize, part: &[u8]| {
+            if *n + part.len() + 1 > out.len() {
+                return false;
+            }
+            out[*n..*n + part.len()].copy_from_slice(part);
+            *n += part.len();
+            true
+        };
+        if !(push(&mut out, &mut n, name)
+            && push(&mut out, &mut n, b":")
+            && push(&mut out, &mut n, pass)
+            && push(&mut out, &mut n, b":"))
+        {
+            set_errno(ERANGE);
+            return -1;
+        }
+        let mut num = [0u8; 32];
+        let uid_s = write_uint(&mut num, pwd.pw_uid as u64);
+        if !(push(&mut out, &mut n, uid_s) && push(&mut out, &mut n, b":")) {
+            set_errno(ERANGE);
+            return -1;
+        }
+        let gid_s = write_uint(&mut num, pwd.pw_gid as u64);
+        if !(push(&mut out, &mut n, gid_s)
+            && push(&mut out, &mut n, b":")
+            && push(&mut out, &mut n, gecos)
+            && push(&mut out, &mut n, b":")
+            && push(&mut out, &mut n, dir)
+            && push(&mut out, &mut n, b":")
+            && push(&mut out, &mut n, shell)
+            && push(&mut out, &mut n, b"\n"))
+        {
+            set_errno(ERANGE);
+            return -1;
+        }
+        out[n] = 0;
+        core::ptr::copy_nonoverlapping(out.as_ptr(), buf.cast::<u8>(), n + 1);
+    }
+    0
+}
+
+fn write_uint(buf: &mut [u8], mut v: u64) -> &[u8] {
+    if v == 0 {
+        buf[0] = b'0';
+        return &buf[..1];
+    }
+    let mut i = buf.len();
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    &buf[i..]
+}
+
 /// Rewinds the `/etc/passwd` enumeration cursor (`setpwent(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setpwent() {
@@ -451,6 +545,59 @@ pub unsafe extern "C" fn putpwent(p: *const passwd, stream: *mut FILE) -> c_int 
         )
     };
     if n < 0 { -1 } else { 0 }
+}
+
+/// `L_cuserid` from `<stdio.h>`.
+const L_CUSERID: usize = 9;
+static CUSERID_NAME: SyncCell<[c_char; L_CUSERID]> = SyncCell::new([0; L_CUSERID]);
+
+/// Obsolete `cuserid`: the name of the effective user, copied into `s` (at
+/// least `L_cuserid` bytes) or a static buffer when `s` is null. When the
+/// user has no entry, `s` is emptied and returned (null stays null).
+///
+/// # Safety
+///
+/// `s` must be null or writable for `L_cuserid` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn cuserid(s: *mut c_char) -> *mut c_char {
+    let mut entry = passwd {
+        pw_name: null_mut(),
+        pw_passwd: null_mut(),
+        pw_uid: 0,
+        pw_gid: 0,
+        pw_gecos: null_mut(),
+        pw_dir: null_mut(),
+        pw_shell: null_mut(),
+    };
+    let mut buf = [0 as c_char; 1024];
+    let mut found: *mut passwd = null_mut();
+    // SAFETY: every out-parameter is a local of the stated size.
+    let rc = unsafe {
+        getpwuid_r(
+            crate::unistd::geteuid(),
+            &mut entry,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    if rc != 0 || found.is_null() {
+        if !s.is_null() {
+            // SAFETY: `s` is writable per the contract.
+            unsafe { s.write(0) };
+        }
+        return s;
+    }
+    let out = if s.is_null() {
+        CUSERID_NAME.as_ptr().cast::<c_char>()
+    } else {
+        s
+    };
+    // SAFETY: `out` holds `L_CUSERID` bytes; `pw_name` is NUL-terminated.
+    unsafe {
+        out.add(L_CUSERID - 1).write(0);
+        crate::string::strncpy(out, entry.pw_name, L_CUSERID - 1)
+    }
 }
 
 #[cfg(test)]

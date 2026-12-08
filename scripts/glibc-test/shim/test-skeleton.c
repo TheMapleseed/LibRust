@@ -24,6 +24,7 @@
 #include <sys/param.h>
 #include <time.h>
 
+#include <support/temp_file.h>
 #include <support/test-driver.h>
 
 #ifndef TEST_FUNCTION_ARGV

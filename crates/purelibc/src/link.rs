@@ -126,16 +126,16 @@ pub(crate) fn main_load_bias_and_execfn() -> (usize, *const c_char) {
             },
         );
     }
-    let phdrs = phdr_addr as *const Elf64_Phdr;
-    let mut load_bias = 0usize;
-    for i in 0..phnum {
-        // SAFETY: kernel mapped `phnum` `Elf64_Phdr` entries starting at `AT_PHDR`.
-        let ph = unsafe { *phdrs.add(i) };
-        if ph.p_type == PT_PHDR {
-            load_bias = phdr_addr.wrapping_sub(ph.p_vaddr as usize);
-            break;
-        }
-    }
+    // A static PIE need not have `PT_PHDR`; purelibc's `_start` records the
+    // bias it relocated the executable with.
+    let load_bias = purelibc_arch::tls::main_load_bias().unwrap_or_else(|| {
+        let phdrs = phdr_addr as *const Elf64_Phdr;
+        (0..phnum)
+            // SAFETY: kernel mapped `phnum` `Elf64_Phdr` entries starting at `AT_PHDR`.
+            .map(|i| unsafe { *phdrs.add(i) })
+            .find(|ph| ph.p_type == PT_PHDR)
+            .map_or(0, |ph| phdr_addr.wrapping_sub(ph.p_vaddr as usize))
+    });
     let name_ptr = if execfn != 0 {
         execfn as *const c_char
     } else {

@@ -374,6 +374,109 @@ pub unsafe extern "C" fn atoll(nptr: *const c_char) -> c_longlong {
     unsafe { strtoll(nptr, core::ptr::null_mut(), 10) }
 }
 
+/// Parses with glibc's `group` flag: thousands grouping of the current
+/// `LC_NUMERIC` in base 10 when `group` is non-zero.
+///
+/// # Safety
+///
+/// `nptr` must be null or NUL-terminated; `endptr` must be null or writable.
+unsafe fn parse_internal(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    base: c_int,
+    group: c_int,
+    signed: bool,
+) -> u64 {
+    if group == 0 {
+        // SAFETY: forwarded with the caller's contract.
+        return unsafe { parse_u64_core(nptr, endptr, base, signed, false) };
+    }
+    // SAFETY: `nptr` is null or NUL-terminated per the caller's contract.
+    let Some(bytes) = (unsafe { cstr(nptr) }) else {
+        set_errno(EINVAL);
+        return 0;
+    };
+    let nf = purelibc_arch::numfmt::current_numeric_format();
+    let parsed = purelibc_core::strtol::parse_u64_grouped(bytes, base, signed, false, &nf);
+    // SAFETY: `parsed.consumed <= bytes.len()` and `endptr` is null or writable.
+    unsafe { write_out(endptr, nptr.add(parsed.consumed).cast_mut()) };
+    if let Some(err) = parsed.errno {
+        set_errno(err);
+    }
+    parsed.value
+}
+
+/// glibc-internal `__strtol_internal`: `strtol` with a locale-grouping flag.
+///
+/// # Safety
+///
+/// See [`strtol`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strtol_internal(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    base: c_int,
+    group: c_int,
+) -> c_long {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { parse_internal(nptr, endptr, base, group, true) as c_long }
+}
+
+/// glibc-internal `__strtoul_internal`: `strtoul` with a locale-grouping flag.
+///
+/// # Safety
+///
+/// See [`strtol`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strtoul_internal(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    base: c_int,
+    group: c_int,
+) -> c_ulong {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { parse_internal(nptr, endptr, base, group, false) as c_ulong }
+}
+
+/// glibc-internal `__strtoll_internal`: `strtoll` with a locale-grouping flag.
+///
+/// # Safety
+///
+/// See [`strtol`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strtoll_internal(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    base: c_int,
+    group: c_int,
+) -> c_longlong {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { parse_internal(nptr, endptr, base, group, true) as c_longlong }
+}
+
+/// glibc-internal `__strtoull_internal`: `strtoull` with a locale-grouping flag.
+///
+/// # Safety
+///
+/// See [`strtol`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __strtoull_internal(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    base: c_int,
+    group: c_int,
+) -> c_ulonglong {
+    // SAFETY: forwarded with the caller's contract.
+    unsafe { parse_internal(nptr, endptr, base, group, false) as c_ulonglong }
+}
+
+c_function_alias! {
+    "__strtol_l" => strtol_l,
+    "__strtoul_l" => strtoul_l,
+    "__strtoll_l" => strtoll_l,
+    "__strtoull_l" => strtoull_l,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

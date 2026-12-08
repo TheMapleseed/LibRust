@@ -8,6 +8,7 @@
 #ifndef PURELIBC_TEST_PTHREADP_H
 #define PURELIBC_TEST_PTHREADP_H 1
 
+#include <stdint.h>
 #include <pthread.h>
 
 #endif /* PURELIBC_TEST_PTHREADP_H */

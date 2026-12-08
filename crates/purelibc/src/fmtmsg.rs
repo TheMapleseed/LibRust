@@ -440,8 +440,11 @@ pub unsafe extern "C" fn fmtmsg(
 ) -> c_int {
     // SAFETY: each pointer is null or NUL-terminated per caller contract.
     let label_bytes = unsafe { cstr(label) };
+    // SAFETY: as above.
     let text_bytes = unsafe { cstr(text) };
+    // SAFETY: as above.
     let action_bytes = unsafe { cstr(action) };
+    // SAFETY: as above.
     let tag_bytes = unsafe { cstr(tag) };
 
     if let Some(l) = label_bytes {
@@ -486,10 +489,17 @@ pub unsafe extern "C" fn fmtmsg(
     let tag_sel = selected(print, TAG_MASK, tag_bytes);
 
     if classification & MM_PRINT != 0 {
-        let mut ok = true;
-        for_each_piece(label_sel, sev_sel, text_sel, action_sel, tag_sel, |p| {
-            ok &= write_all(2, p);
-        });
+        // Use `fileno(stderr)` so `fclose(stderr); stderr = stdout;` (see
+        // glibc `bug-fmtmsg1`) redirects fmtmsg with the FILE* identity,
+        // not the original fd 2.
+        // SAFETY: `stderr` is the process stdio stream; fileno is defined on it.
+        let fd = unsafe { crate::stdio::fileno(crate::stdio::stderr) };
+        let mut ok = fd >= 0;
+        if ok {
+            for_each_piece(label_sel, sev_sel, text_sel, action_sel, tag_sel, |p| {
+                ok &= write_all(fd, p);
+            });
+        }
         if !ok {
             result = MM_NOMSG;
         }

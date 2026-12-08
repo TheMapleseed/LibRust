@@ -3,13 +3,17 @@
 use core::arch::global_asm;
 use core::ffi::{c_int, c_long};
 
-use purelibc_core::errno::set_errno;
+use pure_syscall::{nr, syscall0};
+use purelibc_core::errno::set_errno_for;
 use purelibc_core::types::pid_t;
 
-/// Returns `-1` after storing `err` in `errno`. Called by `purelibc_vfork` and `purelibc_syscall`.
+/// Returns `-1` after storing `err` in the calling thread's `errno`. Called by
+/// `purelibc_vfork` and `purelibc_syscall`.
 #[unsafe(no_mangle)]
 pub extern "C" fn purelibc_set_errno_neg1(err: c_int) -> c_long {
-    set_errno(err);
+    // SAFETY: `gettid` takes no arguments and cannot fail.
+    let tid = unsafe { syscall0(nr::GETTID) } as pid_t;
+    set_errno_for(tid, err);
     -1
 }
 
@@ -95,8 +99,10 @@ global_asm!(
 #[cfg(feature = "export-symbols")]
 global_asm!(
     ".globl vfork",
+    ".globl __vfork",
     ".globl syscall",
     ".set vfork, purelibc_vfork",
+    ".set __vfork, purelibc_vfork",
     ".set syscall, purelibc_syscall",
 );
 

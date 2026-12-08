@@ -1,7 +1,7 @@
 //! Time functions (`<time.h>` and `<sys/time.h>`), delegating pure calendar,
 //! formatting, and parsing logic to [`purelibc_core::time`].
 
-use core::ffi::{CStr, c_char, c_int, c_long, c_void};
+use core::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
@@ -72,26 +72,38 @@ static STATIC_ASCTIME: SyncCell<[c_char; 32]> = SyncCell::new([0; 32]);
 static TZNAME_STD_BUF: SyncCell<[u8; 16]> = SyncCell::new(*b"UTC\0\0\0\0\0\0\0\0\0\0\0\0\0");
 static TZNAME_DST_BUF: SyncCell<[u8; 16]> = SyncCell::new(*b"UTC\0\0\0\0\0\0\0\0\0\0\0\0\0");
 
-/// Current timezone names (`tzname[0]`, `tzname[1]`).
-///
-/// Pointers always address [`TZNAME_STD_BUF`] / [`TZNAME_DST_BUF`]; `tzset` only
-/// rewrites those buffers under `TZ_STATE` so the published pointers stay valid.
-#[allow(non_upper_case_globals)]
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub static mut tzname: [*mut c_char; 2] = [
-    TZNAME_STD_BUF.as_ptr().cast::<c_char>(),
-    TZNAME_DST_BUF.as_ptr().cast::<c_char>(),
-];
+c_data_object! {
+    /// Current timezone names (`tzname[0]`, `tzname[1]`), exported as
+    /// `__tzname` with `tzname` naming the same array.
+    ///
+    /// Pointers always address [`TZNAME_STD_BUF`] / [`TZNAME_DST_BUF`]; `tzset` only
+    /// rewrites those buffers under `TZ_STATE` so the published pointers stay valid.
+    #[allow(non_upper_case_globals)]
+    pub static mut tzname: [*mut c_char; 2] = data([
+        TZNAME_STD_BUF.as_ptr().cast::<c_char>(),
+        TZNAME_DST_BUF.as_ptr().cast::<c_char>(),
+    ]) [".quad {std}", ".quad {dst}"], std = sym TZNAME_STD_BUF, dst = sym TZNAME_DST_BUF;
+    strong = "__tzname";
+    weak = ["tzname"];
+}
 
-/// Seconds west of UTC (`timezone`).
-#[allow(non_upper_case_globals)]
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub static mut timezone: c_long = 0;
+c_data_object! {
+    /// Seconds west of UTC (`timezone`), exported as `__timezone` with
+    /// `timezone` naming the same object.
+    #[allow(non_upper_case_globals)]
+    pub static mut timezone: c_long = zeroed(0);
+    strong = "__timezone";
+    weak = ["timezone"];
+}
 
-/// Nonzero if daylight saving time is active (`daylight`).
-#[allow(non_upper_case_globals)]
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub static mut daylight: c_int = 0;
+c_data_object! {
+    /// Nonzero if daylight saving time is active (`daylight`), exported as
+    /// `__daylight` with `daylight` naming the same object.
+    #[allow(non_upper_case_globals)]
+    pub static mut daylight: c_int = zeroed(0);
+    strong = "__daylight";
+    weak = ["daylight"];
+}
 
 /// glibc `getdate_r(3)`: parses `string` with `getdate` and copies the result
 /// into the caller's `resbufp`.
@@ -1067,6 +1079,21 @@ pub unsafe extern "C" fn clock_settime(clk_id: clockid_t, tp: *const timespec) -
     crate::ret_c_int(raw)
 }
 
+/// Sets the system clock to `*when` seconds since the Epoch (`stime(2)`,
+/// obsolete; use `clock_settime`).
+///
+/// # Safety
+///
+/// `when` must point to a readable `time_t`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn stime(when: *const time_t) -> c_int {
+    // SAFETY: the caller guarantees `when` is readable.
+    let tv_sec = unsafe { *when };
+    let ts = timespec { tv_sec, tv_nsec: 0 };
+    // SAFETY: `ts` is a readable `struct timespec`.
+    unsafe { clock_settime(CLOCK_REALTIME, &raw const ts) }
+}
+
 /// Reads the clock `clk_id` into `tp`.
 ///
 /// # Safety
@@ -1226,6 +1253,39 @@ pub unsafe extern "C" fn setitimer(
     crate::ret_c_int(raw)
 }
 
+/// Raises `SIGALRM` after `value` microseconds and then every `interval`
+/// microseconds; returns the microseconds that were left on the previous
+/// timer, or `(useconds_t)-1` on error.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn ualarm(value: c_uint, interval: c_uint) -> c_uint {
+    let new = itimerval {
+        it_interval: timeval {
+            tv_sec: 0,
+            tv_usec: interval.into(),
+        },
+        it_value: timeval {
+            tv_sec: 0,
+            tv_usec: value.into(),
+        },
+    };
+    let mut old = itimerval::default();
+    // SAFETY: both structs are locals.
+    if unsafe { setitimer(ITIMER_REAL, &new, &mut old) } < 0 {
+        return c_uint::MAX;
+    }
+    (old.it_value.tv_sec * 1_000_000 + old.it_value.tv_usec) as c_uint
+}
+
+/// Number of days in `year` (obsolete BSD `dysize`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn dysize(year: c_int) -> c_int {
+    if purelibc_core::time::is_leap(year.into()) {
+        366
+    } else {
+        365
+    }
+}
+
 /// Reads wall-clock time with microsecond resolution (`gettimeofday(2)`).
 ///
 /// # Safety
@@ -1299,6 +1359,60 @@ pub unsafe extern "C" fn utimes(filename: *const c_char, times: *const timeval) 
         set_errno(EFAULT);
         return -1;
     }
+    // SAFETY: forwarded under this function's contract.
+    unsafe { utimes_at(AT_FDCWD, filename, times, 0) }
+}
+
+/// Sets the timestamps of open descriptor `fd` with microsecond precision.
+///
+/// # Safety
+///
+/// `times`, if non-null, must point to two `timeval` entries.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn futimes(fd: c_int, times: *const timeval) -> c_int {
+    // SAFETY: a null path makes `utimensat` act on `fd` itself.
+    unsafe { utimes_at(fd, core::ptr::null(), times, 0) }
+}
+
+/// Like [`utimes`], but changes a symbolic link itself rather than its target.
+///
+/// # Safety
+///
+/// As for [`utimes`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn lutimes(filename: *const c_char, times: *const timeval) -> c_int {
+    // SAFETY: forwarded under this function's contract.
+    unsafe { utimes_at(AT_FDCWD, filename, times, crate::fcntl::AT_SYMLINK_NOFOLLOW) }
+}
+
+/// Like [`utimes`] with `filename` relative to directory `fd` (or `fd` itself
+/// when `filename` is null).
+///
+/// # Safety
+///
+/// `filename` must be null or NUL-terminated; `times` as for [`utimes`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn futimesat(
+    fd: c_int,
+    filename: *const c_char,
+    times: *const timeval,
+) -> c_int {
+    // SAFETY: forwarded under this function's contract.
+    unsafe { utimes_at(fd, filename, times, 0) }
+}
+
+/// `utimensat` with `timeval` timestamps, as glibc's `utimes` family does.
+///
+/// # Safety
+///
+/// `filename` must be null or NUL-terminated; `times`, if non-null, must
+/// point to two `timeval` entries.
+unsafe fn utimes_at(
+    dirfd: c_int,
+    filename: *const c_char,
+    times: *const timeval,
+    flags: c_int,
+) -> c_int {
     let ts_pair_storage;
     let ts_ptr = if times.is_null() {
         0
@@ -1323,14 +1437,15 @@ pub unsafe extern "C" fn utimes(filename: *const c_char, times: *const timeval) 
         ];
         (&raw const ts_pair_storage) as usize
     };
-    // SAFETY: `filename` is NUL-terminated and `ts_ptr` is 0 or 2 valid `timespec`s.
+    // SAFETY: `filename` is null or NUL-terminated and `ts_ptr` is 0 or two
+    // valid `timespec`s; the kernel validates `dirfd` and `flags`.
     let raw = unsafe {
         syscall4(
             nr::UTIMENSAT,
-            AT_FDCWD as usize,
+            dirfd as usize,
             filename as usize,
             ts_ptr,
-            0,
+            flags as usize,
         )
     };
     crate::ret_c_int(raw)
@@ -1340,7 +1455,9 @@ pub unsafe extern "C" fn utimes(filename: *const c_char, times: *const timeval) 
 // POSIX per-process timers (`timer_create`, `timer_settime`, ...)
 // ---------------------------------------------------------------------------
 
-const SIGTIMER: c_int = 34;
+/// `SIGEV_THREAD` timers signal the helper thread with the cancellation signal,
+/// which it keeps blocked and waits for, as glibc's `SIGTIMER`.
+const SIGTIMER: c_int = purelibc_core::signal::SIGCANCEL;
 const SIGEV_THREAD_ID: c_int = 4;
 
 #[repr(C)]
@@ -1385,7 +1502,7 @@ unsafe extern "C" fn timer_helper_entry(raw: *mut c_void) -> *mut c_void {
     // SAFETY: `obj_ptr` remains valid until this thread sees `deleted == true` and frees it.
     let obj = unsafe { &*obj_ptr };
 
-    // Block internal `SIGTIMER` (`34`) on this helper thread before publishing `helper_tid`.
+    // Block internal `SIGTIMER` on this helper thread before publishing `helper_tid`.
     let sigtimer_mask: u64 = 1u64 << ((SIGTIMER - 1) as u32);
     // SAFETY: 8-byte stack kernel sigset mask.
     let _ = unsafe {
@@ -1421,7 +1538,7 @@ unsafe extern "C" fn timer_helper_entry(raw: *mut c_void) -> *mut c_void {
         if obj.deleted.load(Ordering::Acquire) {
             break;
         }
-        if r == SIGTIMER as isize {
+        if r == SIGTIMER as isize && si.si_code == purelibc_core::signal::SI_TIMER {
             // SAFETY: user-supplied `sigev_notify_function` and `sigev_value`.
             unsafe { (obj.func)(obj.val) };
         }
@@ -1934,6 +2051,10 @@ pub unsafe extern "C" fn timespec_getres(res: *mut timespec, base: c_int) -> c_i
 
 /// Formats `tm` as `"Www Mmm dd hh:mm:ss yyyy\n"`.
 ///
+/// The result must fit in the historical 26-byte `asctime` buffer (including the
+/// trailing newline and NUL). Years outside 0..9999 make that impossible, so this
+/// returns null and sets `EOVERFLOW` without writing past 26 bytes (glibc).
+///
 /// # Safety
 ///
 /// `tm_ptr` must be readable and `buf` must have room for at least 26 bytes.
@@ -1943,9 +2064,17 @@ pub unsafe extern "C" fn asctime_r(tm_ptr: *const tm, buf: *mut c_char) -> *mut 
         set_errno(EINVAL);
         return null_mut();
     }
+    // SAFETY: `tm_ptr` is a readable `struct tm`.
+    let year = unsafe { (*tm_ptr).tm_year } as i64 + 1900;
+    if !(0..=9999).contains(&year) {
+        set_errno(EOVERFLOW);
+        return null_mut();
+    }
     // SAFETY: `tm_ptr` is valid; format string is exact POSIX `%a %b %e %H:%M:%S %Y\n`.
-    let n = unsafe { strftime(buf, 32, c"%a %b %e %H:%M:%S %Y\n".as_ptr(), tm_ptr) };
+    // Cap at 26 so we never touch `buf[26]` (see glibc `bug-asctime_r`).
+    let n = unsafe { strftime(buf, 26, c"%a %b %e %H:%M:%S %Y\n".as_ptr(), tm_ptr) };
     if n == 0 {
+        set_errno(EOVERFLOW);
         return null_mut();
     }
     buf
@@ -2087,6 +2216,8 @@ pub unsafe extern "C" fn strftime_l(
     }) else {
         return 0;
     };
+    // SAFETY: `tm_ptr` is non-null (checked above) and points to a `tm` per the
+    // `strftime` contract.
     let t = unsafe { *tm_ptr };
     let mut zone_tmp = [0u8; 64];
     // Like `strftime`: `tm_zone` is read only when the format contains `%Z`.
@@ -2380,6 +2511,13 @@ pub unsafe extern "C" fn getdate(string: *const c_char) -> *mut tm {
         unsafe { getdate_err = if invalid_spec { 8 } else { 7 } };
         null_mut()
     }
+}
+
+c_function_alias! {
+    "__gettimeofday" => gettimeofday,
+    "__gmtime_r" => gmtime_r,
+    "__nanosleep" => nanosleep,
+    "__strftime_l" => strftime_l,
 }
 
 #[cfg(test)]

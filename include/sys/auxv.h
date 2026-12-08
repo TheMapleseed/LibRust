@@ -1,34 +1,36 @@
-/* Purelibc declarative C ABI header: <sys/auxv.h> */
+/* Access to the auxiliary vector.
+   Copyright (C) 2012-2026 Free Software Foundation, Inc.
+   This file is part of the GNU C Library.
+
+   The GNU C Library is free software; you can redistribute it and/or
+   modify it under the terms of the GNU Lesser General Public
+   License as published by the Free Software Foundation; either
+   version 2.1 of the License, or (at your option) any later version.
+
+   The GNU C Library is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   Lesser General Public License for more details.
+
+   You should have received a copy of the GNU Lesser General Public
+   License along with the GNU C Library; if not, see
+   <https://www.gnu.org/licenses/>.  */
+
 #ifndef _SYS_AUXV_H
-#define _SYS_AUXV_H
+#define _SYS_AUXV_H 1
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+#include <elf.h>
+#include <sys/cdefs.h>
+#include <bits/hwcap.h>
 
-#define AT_NULL 0UL
-#define AT_PHDR 3UL
-#define AT_PHENT 4UL
-#define AT_PHNUM 5UL
-#define AT_PAGESZ 6UL
-#define AT_BASE 7UL
-#define AT_FLAGS 8UL
-#define AT_ENTRY 9UL
-#define AT_UID 11UL
-#define AT_EUID 12UL
-#define AT_GID 13UL
-#define AT_EGID 14UL
-#define AT_HWCAP 16UL
-#define AT_CLKTCK 17UL
-#define AT_SECURE 23UL
-#define AT_RANDOM 25UL
-#define AT_HWCAP2 26UL
-#define AT_EXECFN 31UL
+__BEGIN_DECLS
 
-unsigned long getauxval(unsigned long type);
+/* Return the value associated with an Elf*_auxv_t type from the auxv list
+   passed to the program on startup.  If TYPE was not present in the auxv
+   list, returns zero and sets errno to ENOENT.  */
+extern unsigned long int getauxval (unsigned long int __type)
+  __THROW;
 
-#ifdef __cplusplus
-}
-#endif
+__END_DECLS
 
-#endif /* _SYS_AUXV_H */
+#endif /* sys/auxv.h */

@@ -1466,6 +1466,22 @@ pub const NO_ADDRESS: c_int = NO_DATA;
 
 static H_ERRNO: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 
+c_data_object! {
+    /// Historical host-error count (`h_nerr`).
+    #[allow(non_upper_case_globals)]
+    pub static mut h_nerr: c_int = data(5) [".long 5"];
+    strong = "h_nerr";
+    weak = [];
+}
+
+c_data_object! {
+    /// Historical host-error string table (`h_errlist`); entries left null.
+    #[allow(non_upper_case_globals)]
+    pub static mut h_errlist: [*const c_char; 5] = zeroed([core::ptr::null(); 5]);
+    strong = "h_errlist";
+    weak = [];
+}
+
 /// Returns a pointer to the process-global `h_errno` (`__h_errno_location`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn __h_errno_location() -> *mut c_int {
@@ -1476,21 +1492,20 @@ fn set_h_errno(v: c_int) {
     H_ERRNO.store(v, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Resolves `name` via `getaddrinfo` into a static `hostent` (`gethostbyname(3)`).
+/// Resolves `name` for address family `af` (`gethostbyname2(3)`).
 ///
 /// # Safety
 ///
 /// `name` must be a valid NUL-terminated string.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn gethostbyname(name: *const c_char) -> *mut hostent {
-    if name.is_null() {
+pub unsafe extern "C" fn gethostbyname2(name: *const c_char, af: c_int) -> *mut hostent {
+    if name.is_null() || (af != AF_INET && af != AF_INET6) {
         set_h_errno(HOST_NOT_FOUND);
         return null_mut();
     }
-    // POSIX/glibc `gethostbyname` is IPv4-only; never return AF_INET6 (overflow hazard).
     let hints = addrinfo {
         ai_flags: AI_ADDRCONFIG,
-        ai_family: AF_INET,
+        ai_family: af,
         ai_socktype: SOCK_STREAM,
         ai_protocol: 0,
         ai_addrlen: 0,
@@ -1516,7 +1531,7 @@ pub unsafe extern "C" fn gethostbyname(name: *const c_char) -> *mut hostent {
     while !ai.is_null() {
         // SAFETY: linked list from getaddrinfo.
         let fam = unsafe { (*ai).ai_family };
-        if fam == AF_INET {
+        if fam == af {
             chosen = ai;
             break;
         }
@@ -1531,21 +1546,26 @@ pub unsafe extern "C" fn gethostbyname(name: *const c_char) -> *mut hostent {
     }
     // SAFETY: static POSIX hostent buffer.
     let hb = unsafe { &mut *HOST_BUF.as_ptr() };
-    // SAFETY: chosen entry valid until freeaddrinfo; AF_INET only.
-    let (raw_addr, cname) = unsafe {
+    // SAFETY: chosen entry valid until freeaddrinfo.
+    let (raw_addr, cname, alen) = unsafe {
         let addr = (*chosen).ai_addr;
         let mut raw = [0u8; 16];
-        let sin = addr.cast::<sockaddr_in>();
-        raw[..4].copy_from_slice(&(*sin).sin_addr.s_addr.to_ne_bytes());
+        let alen = if af == AF_INET {
+            let sin = addr.cast::<sockaddr_in>();
+            raw[..4].copy_from_slice(&(*sin).sin_addr.s_addr.to_ne_bytes());
+            4
+        } else {
+            let sin6 = addr.cast::<sockaddr_in6>();
+            raw.copy_from_slice(&(*sin6).sin6_addr.s6_addr);
+            16
+        };
         let cname = if !(*chosen).ai_canonname.is_null() {
             (*chosen).ai_canonname
         } else {
             name
         };
-        (raw, cname)
+        (raw, cname, alen)
     };
-    let atype = AF_INET;
-    let alen = 4;
     // SAFETY: copy C string into static buffer.
     let cname_bytes = unsafe { CStr::from_ptr(cname) }.to_bytes();
     hb.addr_bytes = raw_addr;
@@ -1554,13 +1574,25 @@ pub unsafe extern "C" fn gethostbyname(name: *const c_char) -> *mut hostent {
     hb.ent.h_name = copy_cstr_buf(&mut hb.name, cname_bytes);
     hb.aliases_ptrs[0] = null_mut();
     hb.ent.h_aliases = hb.aliases_ptrs.as_mut_ptr();
-    hb.ent.h_addrtype = atype;
+    hb.ent.h_addrtype = af;
     hb.ent.h_length = alen;
     hb.ent.h_addr_list = hb.addr_list.as_mut_ptr();
     // SAFETY: free temporary list after copying into static buffer.
     unsafe { freeaddrinfo(res) };
     set_h_errno(0);
     &raw mut hb.ent
+}
+
+/// Resolves `name` via `getaddrinfo` into a static `hostent` (`gethostbyname(3)`).
+///
+/// # Safety
+///
+/// `name` must be a valid NUL-terminated string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn gethostbyname(name: *const c_char) -> *mut hostent {
+    // POSIX/glibc `gethostbyname` is IPv4-only.
+    // SAFETY: forwarded to `gethostbyname2`.
+    unsafe { gethostbyname2(name, AF_INET) }
 }
 
 /// Resolves address `addr` of length `len` / type `type_` (`gethostbyaddr(3)`).
@@ -1635,18 +1667,19 @@ pub unsafe extern "C" fn gethostbyaddr(
     unsafe { gethostbyname(host_buf.as_ptr().cast()) }
 }
 
-fn pack_hostent_ipv4(
+fn pack_hostent_addr(
     ret: &mut hostent,
     buf: &mut [u8],
     name_bytes: &[u8],
-    addr4: [u8; 4],
+    addr: &[u8],
+    af: c_int,
 ) -> Result<(), c_int> {
     let ptr_size = core::mem::size_of::<*mut c_char>();
     let base_addr = buf.as_ptr() as usize;
     let align = (ptr_size - (base_addr % ptr_size)) % ptr_size;
-    // Layout: [align][aliases:1null][addr_list:2ptrs][addr4][name]
+    // Layout: [align][aliases:1null][addr_list:2ptrs][addr][name]
     let need_ptrs = align + ptr_size + 2 * ptr_size;
-    let need_total = need_ptrs + 4 + name_bytes.len() + 1;
+    let need_total = need_ptrs + addr.len() + name_bytes.len() + 1;
     if need_total > buf.len() {
         return Err(ERANGE);
     }
@@ -1656,33 +1689,34 @@ fn pack_hostent_ipv4(
     // SAFETY: second pointer array immediately after aliases (1 slot).
     let addr_list = unsafe { base.add(align + ptr_size).cast::<*mut c_char>() };
     let addr_off = align + ptr_size + 2 * ptr_size;
-    let name_off = addr_off + 4;
+    let name_off = addr_off + addr.len();
     // SAFETY: offsets computed to fit in `buf`.
     unsafe {
         *aliases = null_mut();
-        core::ptr::copy_nonoverlapping(addr4.as_ptr(), base.add(addr_off), 4);
+        core::ptr::copy_nonoverlapping(addr.as_ptr(), base.add(addr_off), addr.len());
         *addr_list = base.add(addr_off).cast();
         *addr_list.add(1) = null_mut();
         core::ptr::copy_nonoverlapping(name_bytes.as_ptr(), base.add(name_off), name_bytes.len());
         *base.add(name_off + name_bytes.len()) = 0;
         ret.h_name = base.add(name_off).cast();
         ret.h_aliases = aliases;
-        ret.h_addrtype = AF_INET;
-        ret.h_length = 4;
+        ret.h_addrtype = af;
+        ret.h_length = addr.len() as c_int;
         ret.h_addr_list = addr_list;
     }
     Ok(())
 }
 
-/// Reentrant IPv4 host lookup (`gethostbyname_r(3)`).
+/// Reentrant host lookup for address family `af` (`gethostbyname2_r(3)`).
 ///
 /// # Safety
 ///
 /// `name` must be NUL-terminated; `ret`, `buf` (`buflen` bytes), `result`, and `h_errnop`
 /// must be writable.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn gethostbyname_r(
+pub unsafe extern "C" fn gethostbyname2_r(
     name: *const c_char,
+    af: c_int,
     ret: *mut hostent,
     buf: *mut c_char,
     buflen: size_t,
@@ -1691,6 +1725,14 @@ pub unsafe extern "C" fn gethostbyname_r(
 ) -> c_int {
     if ret.is_null() || buf.is_null() || result.is_null() || h_errnop.is_null() {
         return EINVAL;
+    }
+    if af != AF_INET && af != AF_INET6 {
+        // SAFETY: writable out-params.
+        unsafe {
+            *result = null_mut();
+            *h_errnop = HOST_NOT_FOUND;
+        }
+        return 0;
     }
     // SAFETY: out-params are writable.
     unsafe {
@@ -1702,7 +1744,7 @@ pub unsafe extern "C" fn gethostbyname_r(
     }
     let hints = addrinfo {
         ai_flags: AI_ADDRCONFIG,
-        ai_family: AF_INET,
+        ai_family: af,
         ai_socktype: SOCK_STREAM,
         ai_protocol: 0,
         ai_addrlen: 0,
@@ -1729,7 +1771,7 @@ pub unsafe extern "C" fn gethostbyname_r(
     let mut chosen: *mut addrinfo = null_mut();
     while !ai.is_null() {
         // SAFETY: linked list from getaddrinfo.
-        if unsafe { (*ai).ai_family } == AF_INET {
+        if unsafe { (*ai).ai_family } == af {
             chosen = ai;
             break;
         }
@@ -1743,22 +1785,30 @@ pub unsafe extern "C" fn gethostbyname_r(
         unsafe { *h_errnop = NO_DATA };
         return 0;
     }
-    // SAFETY: chosen AF_INET entry valid until freeaddrinfo.
-    let (addr4, cname_bytes) = unsafe {
-        let sin = (*chosen).ai_addr.cast::<sockaddr_in>();
-        let a = (*sin).sin_addr.s_addr.to_ne_bytes();
+    // SAFETY: chosen entry valid until freeaddrinfo.
+    let (addr_bytes, cname_bytes, alen) = unsafe {
         let cname = if !(*chosen).ai_canonname.is_null() {
             CStr::from_ptr((*chosen).ai_canonname).to_bytes()
         } else {
             CStr::from_ptr(name).to_bytes()
         };
-        (a, cname)
+        let mut raw = [0u8; 16];
+        let alen = if af == AF_INET {
+            let sin = (*chosen).ai_addr.cast::<sockaddr_in>();
+            raw[..4].copy_from_slice(&(*sin).sin_addr.s_addr.to_ne_bytes());
+            4
+        } else {
+            let sin6 = (*chosen).ai_addr.cast::<sockaddr_in6>();
+            raw.copy_from_slice(&(*sin6).sin6_addr.s6_addr);
+            16
+        };
+        (raw, cname, alen)
     };
     // SAFETY: `buf` writable for `buflen`.
     let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
     // SAFETY: `ret` writable.
     let ret_ref = unsafe { &mut *ret };
-    if let Err(err) = pack_hostent_ipv4(ret_ref, slice, cname_bytes, addr4) {
+    if let Err(err) = pack_hostent_addr(ret_ref, slice, cname_bytes, &addr_bytes[..alen], af) {
         // SAFETY: free temporary list.
         unsafe { freeaddrinfo(res) };
         // SAFETY: writable.
@@ -1773,6 +1823,24 @@ pub unsafe extern "C" fn gethostbyname_r(
         *result = ret;
     }
     0
+}
+
+/// Reentrant IPv4 host lookup (`gethostbyname_r(3)`).
+///
+/// # Safety
+///
+/// See [`gethostbyname2_r`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn gethostbyname_r(
+    name: *const c_char,
+    ret: *mut hostent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut hostent,
+    h_errnop: *mut c_int,
+) -> c_int {
+    // SAFETY: IPv4-only wrapper around `gethostbyname2_r`.
+    unsafe { gethostbyname2_r(name, AF_INET, ret, buf, buflen, result, h_errnop) }
 }
 
 /// Reentrant reverse host lookup (`gethostbyaddr_r(3)`).
@@ -2877,6 +2945,434 @@ pub unsafe extern "C" fn getservbyport_r(
         buflen,
         result,
     )
+}
+
+/// Reentrant next hosts entry (`gethostent_r(3)`).
+///
+/// # Safety
+///
+/// Buffers must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn gethostent_r(
+    result_buf: *mut hostent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut hostent,
+    h_errnop: *mut c_int,
+) -> c_int {
+    if result_buf.is_null() || buf.is_null() || result.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: writable.
+    unsafe { *result = null_mut() };
+    let ent = gethostent();
+    if ent.is_null() {
+        if !h_errnop.is_null() {
+            // SAFETY: writable.
+            unsafe { *h_errnop = HOST_NOT_FOUND };
+        }
+        return ENOENT;
+    }
+    // SAFETY: static `HOST_BUF.ent`.
+    let e = unsafe { &*ent };
+    // SAFETY: NUL-terminated name.
+    let name = unsafe { CStr::from_ptr(e.h_name) }.to_bytes();
+    let addr_bytes = if e.h_length > 0 && !e.h_addr_list.is_null() {
+        // SAFETY: first address pointer for a valid entry.
+        let p = unsafe { *e.h_addr_list };
+        if p.is_null() {
+            &[][..]
+        } else {
+            // SAFETY: `h_length` bytes of address data.
+            unsafe { core::slice::from_raw_parts(p.cast::<u8>(), e.h_length as usize) }
+        }
+    } else {
+        &[][..]
+    };
+    // SAFETY: caller buffer.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+    // SAFETY: writable.
+    let ret = unsafe { &mut *result_buf };
+    match pack_hostent_addr(ret, slice, name, addr_bytes, e.h_addrtype) {
+        Ok(()) => {
+            // SAFETY: writable.
+            unsafe { *result = result_buf };
+            0
+        }
+        Err(err) => {
+            if !h_errnop.is_null() {
+                // SAFETY: writable.
+                unsafe { *h_errnop = NO_RECOVERY };
+            }
+            err
+        }
+    }
+}
+
+fn pack_netent(
+    ret: &mut netent,
+    buf: &mut [u8],
+    name: &[u8],
+    aliases: &[&[u8]],
+    addrtype: c_int,
+    net: u32,
+) -> Result<(), c_int> {
+    let ptr_size = core::mem::size_of::<*mut c_char>();
+    let base_addr = buf.as_ptr() as usize;
+    let align = (ptr_size - (base_addr % ptr_size)) % ptr_size;
+    let alias_bytes = (aliases.len() + 1) * ptr_size;
+    if align + alias_bytes > buf.len() {
+        return Err(ERANGE);
+    }
+    let mut off = align + alias_bytes;
+    let name_off = {
+        let start = off;
+        if start + name.len() + 1 > buf.len() {
+            return Err(ERANGE);
+        }
+        buf[start..start + name.len()].copy_from_slice(name);
+        buf[start + name.len()] = 0;
+        off = start + name.len() + 1;
+        start
+    };
+    let mut alias_offs = [0usize; 8];
+    if aliases.len() > alias_offs.len() {
+        return Err(ERANGE);
+    }
+    for (i, al) in aliases.iter().enumerate() {
+        let start = off;
+        if start + al.len() + 1 > buf.len() {
+            return Err(ERANGE);
+        }
+        buf[start..start + al.len()].copy_from_slice(al);
+        buf[start + al.len()] = 0;
+        off = start + al.len() + 1;
+        alias_offs[i] = start;
+    }
+    let base = buf.as_mut_ptr();
+    // SAFETY: aligned alias table.
+    let alias_ptrs = unsafe { base.add(align).cast::<*mut c_char>() };
+    for (i, &aoff) in alias_offs.iter().enumerate().take(aliases.len()) {
+        // SAFETY: offsets inside `buf`.
+        unsafe { *alias_ptrs.add(i) = base.add(aoff).cast() };
+    }
+    // SAFETY: terminating NULL.
+    unsafe { *alias_ptrs.add(aliases.len()) = null_mut() };
+    // SAFETY: name offset inside `buf`.
+    unsafe {
+        ret.n_name = base.add(name_off).cast();
+        ret.n_aliases = alias_ptrs;
+        ret.n_addrtype = addrtype;
+        ret.n_net = net;
+    }
+    Ok(())
+}
+
+fn copy_netent_to_buf(
+    e: &netent,
+    result_buf: *mut netent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut netent,
+) -> c_int {
+    if result_buf.is_null() || buf.is_null() || result.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: writable.
+    unsafe { *result = null_mut() };
+    // SAFETY: NUL-terminated.
+    let name = unsafe { CStr::from_ptr(e.n_name) }.to_bytes();
+    let mut aliases = [b"".as_slice(); 8];
+    let mut acnt = 0usize;
+    let mut idx = 0isize;
+    loop {
+        // SAFETY: NULL-terminated.
+        let al = unsafe { *e.n_aliases.offset(idx) };
+        if al.is_null() || acnt >= aliases.len() {
+            break;
+        }
+        // SAFETY: NUL-terminated.
+        aliases[acnt] = unsafe { CStr::from_ptr(al) }.to_bytes();
+        acnt += 1;
+        idx += 1;
+    }
+    // SAFETY: caller buffer.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+    // SAFETY: writable.
+    let ret = unsafe { &mut *result_buf };
+    match pack_netent(ret, slice, name, &aliases[..acnt], e.n_addrtype, e.n_net) {
+        Ok(()) => {
+            // SAFETY: writable.
+            unsafe { *result = result_buf };
+            0
+        }
+        Err(err) => err,
+    }
+}
+
+/// Reentrant next networks entry (`getnetent_r(3)`).
+///
+/// # Safety
+///
+/// Buffers must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getnetent_r(
+    result_buf: *mut netent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut netent,
+) -> c_int {
+    let ent = getnetent();
+    if ent.is_null() {
+        if !result.is_null() {
+            // SAFETY: writable.
+            unsafe { *result = null_mut() };
+        }
+        return 0;
+    }
+    // SAFETY: static netent.
+    let e = unsafe { &*ent };
+    copy_netent_to_buf(e, result_buf, buf, buflen, result)
+}
+
+/// Reentrant network lookup by address (`getnetbyaddr_r(3)`).
+///
+/// # Safety
+///
+/// Buffers must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getnetbyaddr_r(
+    net: u32,
+    type_: c_int,
+    result_buf: *mut netent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut netent,
+) -> c_int {
+    let ent = getnetbyaddr(net, type_);
+    if ent.is_null() {
+        if !result.is_null() {
+            // SAFETY: writable.
+            unsafe { *result = null_mut() };
+        }
+        return 0;
+    }
+    // SAFETY: static netent.
+    let e = unsafe { &*ent };
+    copy_netent_to_buf(e, result_buf, buf, buflen, result)
+}
+
+/// Reentrant network lookup by name (`getnetbyname_r(3)`).
+///
+/// # Safety
+///
+/// `name` NUL-terminated; buffers writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getnetbyname_r(
+    name: *const c_char,
+    result_buf: *mut netent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut netent,
+) -> c_int {
+    // SAFETY: `name` per caller.
+    let ent = unsafe { getnetbyname(name) };
+    if ent.is_null() {
+        if !result.is_null() {
+            // SAFETY: writable.
+            unsafe { *result = null_mut() };
+        }
+        return 0;
+    }
+    // SAFETY: static netent.
+    let e = unsafe { &*ent };
+    copy_netent_to_buf(e, result_buf, buf, buflen, result)
+}
+
+/// Reentrant next services entry (`getservent_r(3)`).
+///
+/// # Safety
+///
+/// Buffers must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getservent_r(
+    result_buf: *mut servent,
+    buf: *mut c_char,
+    buflen: size_t,
+    result: *mut *mut servent,
+) -> c_int {
+    if result_buf.is_null() || buf.is_null() || result.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: writable.
+    unsafe { *result = null_mut() };
+    let ent = getservent();
+    if ent.is_null() {
+        return 0;
+    }
+    // SAFETY: static servent.
+    let e = unsafe { &*ent };
+    // SAFETY: NUL-terminated.
+    let name = unsafe { CStr::from_ptr(e.s_name) }.to_bytes();
+    // SAFETY: NUL-terminated.
+    let proto = unsafe { CStr::from_ptr(e.s_proto) }.to_bytes();
+    let mut aliases = [b"".as_slice(); 8];
+    let mut acnt = 0usize;
+    let mut idx = 0isize;
+    loop {
+        // SAFETY: NULL-terminated.
+        let al = unsafe { *e.s_aliases.offset(idx) };
+        if al.is_null() || acnt >= aliases.len() {
+            break;
+        }
+        // SAFETY: NUL-terminated.
+        aliases[acnt] = unsafe { CStr::from_ptr(al) }.to_bytes();
+        acnt += 1;
+        idx += 1;
+    }
+    // SAFETY: caller buffer.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), buflen) };
+    // SAFETY: writable.
+    let ret = unsafe { &mut *result_buf };
+    match pack_servent(ret, slice, name, proto, e.s_port, &aliases[..acnt]) {
+        Ok(()) => {
+            // SAFETY: writable.
+            unsafe { *result = result_buf };
+            0
+        }
+        Err(err) => err,
+    }
+}
+
+/// Asynchronous getaddrinfo control block (`struct gaicb`).
+#[repr(C)]
+pub struct gaicb {
+    /// Name to look up.
+    pub ar_name: *const c_char,
+    /// Service name.
+    pub ar_service: *const c_char,
+    /// Request hints.
+    pub ar_request: *const addrinfo,
+    /// Result list.
+    pub ar_result: *mut addrinfo,
+    /// Internal return code.
+    pub __return: c_int,
+    /// Reserved.
+    pub __glibc_reserved: [c_int; 5],
+}
+
+/// Wait for all requests (`GAI_WAIT`).
+pub const GAI_WAIT: c_int = 0;
+/// Return after queueing (`GAI_NOWAIT`).
+pub const GAI_NOWAIT: c_int = 1;
+/// Request still in progress.
+pub const EAI_INPROGRESS: c_int = -100;
+/// Request canceled.
+pub const EAI_CANCELED: c_int = -101;
+/// Not canceled.
+pub const EAI_NOTCANCELED: c_int = -102;
+/// All requests done.
+pub const EAI_ALLDONE: c_int = -103;
+
+fn run_gaicb(req: *mut gaicb) {
+    if req.is_null() {
+        return;
+    }
+    // SAFETY: `req` writable control block.
+    let cb = unsafe { &mut *req };
+    if !cb.ar_result.is_null() {
+        // SAFETY: previous result from `getaddrinfo`.
+        unsafe { freeaddrinfo(cb.ar_result) };
+        cb.ar_result = null_mut();
+    }
+    // SAFETY: name/service/request pointers per caller; result slot writable.
+    cb.__return =
+        unsafe { getaddrinfo(cb.ar_name, cb.ar_service, cb.ar_request, &mut cb.ar_result) };
+}
+
+/// Queues asynchronous `getaddrinfo` requests (`getaddrinfo_a(3)`).
+///
+/// # Safety
+///
+/// `list` holds `ent` writable `gaicb` pointers; `sig` may be null.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn getaddrinfo_a(
+    mode: c_int,
+    list: *mut *mut gaicb,
+    ent: c_int,
+    sig: *mut crate::types::sigevent,
+) -> c_int {
+    if list.is_null() || ent < 0 {
+        return EAI_SYSTEM;
+    }
+    for i in 0..ent as isize {
+        // SAFETY: `list` has `ent` entries.
+        let req = unsafe { *list.offset(i) };
+        run_gaicb(req);
+    }
+    if mode == GAI_NOWAIT && !sig.is_null() {
+        // SAFETY: `sig` readable sigevent.
+        let sev = unsafe { &*sig };
+        crate::aio::deliver_sigevent(sev);
+    }
+    0
+}
+
+/// Waits for asynchronous lookups (`gai_suspend(3)`).
+///
+/// # Safety
+///
+/// `list` readable for `ent` entries; `timeout` may be null.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn gai_suspend(
+    list: *const *const gaicb,
+    ent: c_int,
+    _timeout: *const crate::types::timespec,
+) -> c_int {
+    if list.is_null() || ent <= 0 {
+        return EAI_ALLDONE;
+    }
+    for i in 0..ent as isize {
+        // SAFETY: `list` has `ent` entries.
+        let req = unsafe { *list.offset(i) };
+        if req.is_null() {
+            continue;
+        }
+        // SAFETY: readable control block.
+        if unsafe { (*req).__return } == EAI_INPROGRESS {
+            return 0;
+        }
+    }
+    EAI_ALLDONE
+}
+
+/// Returns the status of an async request (`gai_error(3)`).
+///
+/// # Safety
+///
+/// `req` must be a valid `gaicb`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn gai_error(req: *mut gaicb) -> c_int {
+    if req.is_null() {
+        return EAI_SYSTEM;
+    }
+    // SAFETY: readable.
+    unsafe { (*req).__return }
+}
+
+/// Cancels an async request (`gai_cancel(3)`).
+///
+/// # Safety
+///
+/// `gaicbp` may be null (cancel all — treated as success here).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn gai_cancel(gaicbp: *mut gaicb) -> c_int {
+    if gaicbp.is_null() {
+        return 0;
+    }
+    // SAFETY: writable.
+    unsafe { (*gaicbp).__return = EAI_CANCELED };
+    0
 }
 
 #[cfg(test)]

@@ -208,17 +208,49 @@ impl PrintSink for AllocSink {
     }
 }
 
+/// glibc's `PRINTF_FORTIFY` mode of one formatting call (`__*printf_chk` with
+/// `flag > 0`): `%n` must come from a read-only format and a positional format
+/// must use every argument up to its highest index.
+#[derive(Clone, Copy)]
+pub(crate) struct Fortify {
+    /// The caller's format string as passed in (narrow or wide).
+    format: *const u8,
+    /// Size of the format in bytes, including its terminator.
+    size: usize,
+    /// Whether the read-only check already passed.
+    checked: bool,
+}
+
+impl Fortify {
+    /// Fortify state for a format of `size` bytes (terminator included) at `format`,
+    /// or `None` when `enabled` is false.
+    pub(crate) fn new(enabled: bool, format: *const u8, size: usize) -> Option<Self> {
+        enabled.then_some(Self {
+            format,
+            size,
+            checked: false,
+        })
+    }
+}
+
 pub(crate) struct VaPrintArgs<'v> {
     pub(crate) ap: VaList<'v>,
     /// Copy of the `va_list` as it was before any argument was read; positional
     /// (`N$`) conversions re-seek from here.
     pub(crate) orig: VaList<'v>,
     pub(crate) wide_target: bool,
+    pub(crate) fortify: Option<Fortify>,
 }
 
 impl PrintArgs for VaPrintArgs<'_> {
     fn wide_target(&self) -> bool {
         self.wide_target
+    }
+
+    fn positional_kinds(&mut self, kinds: &[ArgKind]) {
+        if self.fortify.is_some() && kinds.contains(&ArgKind::None) {
+            crate::fortify::invalid_positional();
+        }
     }
 
     fn select_arg(&mut self, index: usize, kinds: &[ArgKind]) -> bool {
@@ -455,6 +487,12 @@ impl PrintArgs for VaPrintArgs<'_> {
     }
 
     fn write_count(&mut self, len: LenMod, count: usize) {
+        if let Some(f) = &mut self.fortify
+            && !f.checked
+        {
+            crate::fortify::check_percent_n_format(f.format, f.size);
+            f.checked = true;
+        }
         // SAFETY: `%n` writes byte count into caller-supplied pointer matching `len`.
         unsafe {
             match len {
@@ -500,7 +538,14 @@ impl PrintArgs for VaPrintArgs<'_> {
     }
 }
 
-unsafe fn run_printf(sink: &mut dyn PrintSink, format: *const c_char, ap: VaList<'_>) -> c_int {
+/// Formats `format` with `ap` into `sink`; `fortify` selects glibc's
+/// `PRINTF_FORTIFY` checks.
+pub(crate) unsafe fn run_printf(
+    sink: &mut dyn PrintSink,
+    format: *const c_char,
+    ap: VaList<'_>,
+    fortify: bool,
+) -> c_int {
     // SAFETY: `format` is null or NUL-terminated per caller's contract.
     let Some(fmt) = (unsafe { cstr(format) }) else {
         return -1;
@@ -509,6 +554,7 @@ unsafe fn run_printf(sink: &mut dyn PrintSink, format: *const c_char, ap: VaList
         orig: ap.clone(),
         ap,
         wide_target: false,
+        fortify: Fortify::new(fortify, fmt.as_ptr(), fmt.len() + 1),
     };
     let res = printf_core(sink, fmt, &mut args, &mut |emit| {
         let err = get_errno();
@@ -538,13 +584,29 @@ pub unsafe extern "C" fn vsnprintf(
     format: *const c_char,
     ap: VaList<'_>,
 ) -> c_int {
+    // SAFETY: forwarded caller contract.
+    unsafe { vsnprintf_mode(s, n, format, ap, false) }
+}
+
+/// [`vsnprintf`] with glibc's `PRINTF_FORTIFY` checks when `fortify` is set.
+///
+/// # Safety
+///
+/// See [`vsnprintf`].
+pub(crate) unsafe fn vsnprintf_mode(
+    s: *mut c_char,
+    n: size_t,
+    format: *const c_char,
+    ap: VaList<'_>,
+    fortify: bool,
+) -> c_int {
     let mut sink = BufSink {
         dst: s.cast::<u8>(),
         cap: n,
         total: 0,
     };
     // SAFETY: `format` is NUL-terminated.
-    let rc = unsafe { run_printf(&mut sink, format, ap) };
+    let rc = unsafe { run_printf(&mut sink, format, ap, fortify) };
     if !s.is_null() && n > 0 {
         let nul_pos = sink.total.min(n - 1);
         // SAFETY: `nul_pos < n`, within caller's buffer.
@@ -581,7 +643,7 @@ pub unsafe extern "C" fn vsprintf(s: *mut c_char, format: *const c_char, ap: VaL
         total: 0,
     };
     // SAFETY: `format` is NUL-terminated; `s` has caller-guaranteed capacity.
-    let rc = unsafe { run_printf(&mut sink, format, ap) };
+    let rc = unsafe { run_printf(&mut sink, format, ap, false) };
     if !s.is_null() && rc >= 0 {
         // SAFETY: `sink.total` fits inside caller's buffer.
         unsafe { *s.add(sink.total) = 0 };
@@ -611,6 +673,21 @@ pub unsafe extern "C" fn vfprintf(
     format: *const c_char,
     ap: VaList<'_>,
 ) -> c_int {
+    // SAFETY: forwarded caller contract.
+    unsafe { vfprintf_mode(stream, format, ap, false) }
+}
+
+/// [`vfprintf`] with glibc's `PRINTF_FORTIFY` checks when `fortify` is set.
+///
+/// # Safety
+///
+/// See [`vfprintf`].
+pub(crate) unsafe fn vfprintf_mode(
+    stream: *mut FILE,
+    format: *const c_char,
+    ap: VaList<'_>,
+    fortify: bool,
+) -> c_int {
     if stream.is_null() {
         return -1;
     }
@@ -623,7 +700,7 @@ pub unsafe extern "C" fn vfprintf(
             total: 0,
             err: false,
         };
-        let rc = run_printf(&mut sink, format, ap);
+        let rc = run_printf(&mut sink, format, ap, fortify);
         (*stream).unlock();
         rc
     }
@@ -669,13 +746,28 @@ pub unsafe extern "C" fn printf(format: *const c_char, ap: ...) -> c_int {
 /// `format` must be NUL-terminated.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn vdprintf(fd: c_int, format: *const c_char, ap: VaList<'_>) -> c_int {
+    // SAFETY: forwarded caller contract.
+    unsafe { vdprintf_mode(fd, format, ap, false) }
+}
+
+/// [`vdprintf`] with glibc's `PRINTF_FORTIFY` checks when `fortify` is set.
+///
+/// # Safety
+///
+/// See [`vdprintf`].
+pub(crate) unsafe fn vdprintf_mode(
+    fd: c_int,
+    format: *const c_char,
+    ap: VaList<'_>,
+    fortify: bool,
+) -> c_int {
     let mut sink = FdSink {
         fd,
         total: 0,
         err: false,
     };
     // SAFETY: `format` is NUL-terminated.
-    unsafe { run_printf(&mut sink, format, ap) }
+    unsafe { run_printf(&mut sink, format, ap, fortify) }
 }
 
 /// Formats output directly to file descriptor `fd` (`dprintf`).
@@ -700,12 +792,27 @@ pub unsafe extern "C" fn vasprintf(
     format: *const c_char,
     ap: VaList<'_>,
 ) -> c_int {
+    // SAFETY: forwarded caller contract.
+    unsafe { vasprintf_mode(strp, format, ap, false) }
+}
+
+/// [`vasprintf`] with glibc's `PRINTF_FORTIFY` checks when `fortify` is set.
+///
+/// # Safety
+///
+/// See [`vasprintf`].
+pub(crate) unsafe fn vasprintf_mode(
+    strp: *mut *mut c_char,
+    format: *const c_char,
+    ap: VaList<'_>,
+    fortify: bool,
+) -> c_int {
     if strp.is_null() {
         return -1;
     }
     let mut sink = AllocSink::new();
     // SAFETY: `format` is NUL-terminated.
-    let rc = unsafe { run_printf(&mut sink, format, ap) };
+    let rc = unsafe { run_printf(&mut sink, format, ap, fortify) };
     if rc < 0 || sink.err {
         if !sink.buf.is_null() {
             // SAFETY: `sink.buf` came from `malloc`/`realloc`.
@@ -776,197 +883,17 @@ pub(crate) fn format_has_percent_n(format: *const c_char) -> bool {
     false
 }
 
-fn fortify_rejects_percent_n(flag: c_int, format: *const c_char) -> bool {
-    // glibc `_FORTIFY_SOURCE`: level >= 1 rejects `%n` unconditionally.
-    flag >= 1 && format_has_percent_n(format)
-}
-
-/// Fortify-aware `printf` (`__printf_chk`): rejects `%n` when `flag >= 1`.
-///
-/// # Safety
-///
-/// Same as [`printf`].
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn __printf_chk(flag: c_int, format: *const c_char, ap: ...) -> c_int {
-    if fortify_rejects_percent_n(flag, format) {
-        crate::errno::set_errno(crate::errno::EPERM);
-        return -1;
-    }
-    // SAFETY: forwarded to `vprintf`.
-    unsafe { vprintf(format, ap) }
-}
-
-/// Fortify-aware `vprintf` (`__vprintf_chk`).
-///
-/// # Safety
-///
-/// Same as [`vprintf`].
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn __vprintf_chk(
-    flag: c_int,
-    format: *const c_char,
-    ap: VaList<'_>,
-) -> c_int {
-    if fortify_rejects_percent_n(flag, format) {
-        crate::errno::set_errno(crate::errno::EPERM);
-        return -1;
-    }
-    // SAFETY: forwarded to `vprintf`.
-    unsafe { vprintf(format, ap) }
-}
-
-/// Fortify-aware `fprintf` (`__fprintf_chk`).
-///
-/// # Safety
-///
-/// Same as [`fprintf`].
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn __fprintf_chk(
-    stream: *mut FILE,
-    flag: c_int,
-    format: *const c_char,
-    ap: ...
-) -> c_int {
-    if fortify_rejects_percent_n(flag, format) {
-        crate::errno::set_errno(crate::errno::EPERM);
-        return -1;
-    }
-    // SAFETY: forwarded to `vfprintf`.
-    unsafe { vfprintf(stream, format, ap) }
-}
-
-/// Fortify-aware `vfprintf` (`__vfprintf_chk`).
-///
-/// # Safety
-///
-/// Same as [`vfprintf`].
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn __vfprintf_chk(
-    stream: *mut FILE,
-    flag: c_int,
-    format: *const c_char,
-    ap: VaList<'_>,
-) -> c_int {
-    if fortify_rejects_percent_n(flag, format) {
-        crate::errno::set_errno(crate::errno::EPERM);
-        return -1;
-    }
-    // SAFETY: forwarded to `vfprintf`.
-    unsafe { vfprintf(stream, format, ap) }
-}
-
-/// Fortify-aware `sprintf` (`__sprintf_chk`).
-///
-/// # Safety
-///
-/// `s` must be writable for at least `slen` bytes; `format` NUL-terminated.
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn __sprintf_chk(
-    s: *mut c_char,
-    flag: c_int,
-    slen: size_t,
-    format: *const c_char,
-    ap: ...
-) -> c_int {
-    if fortify_rejects_percent_n(flag, format) {
-        crate::errno::set_errno(crate::errno::EPERM);
-        return -1;
-    }
-    if slen == 0 {
-        crate::errno::set_errno(crate::errno::EINVAL);
-        return -1;
-    }
-    // SAFETY: bounded via `vsnprintf`; abort if the untruncated length would not fit
-    // (glibc fortify `__chk_fail` semantics — no silent truncation).
-    let rc = unsafe { vsnprintf(s, slen, format, ap) };
-    if rc < 0 || (rc as size_t) >= slen {
-        crate::stdlib::abort();
-    }
-    rc
-}
-
-/// Fortify-aware `vsprintf` (`__vsprintf_chk`).
-///
-/// # Safety
-///
-/// `s` must be writable for at least `slen` bytes; `format` NUL-terminated.
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn __vsprintf_chk(
-    s: *mut c_char,
-    flag: c_int,
-    slen: size_t,
-    format: *const c_char,
-    ap: VaList<'_>,
-) -> c_int {
-    if fortify_rejects_percent_n(flag, format) {
-        crate::errno::set_errno(crate::errno::EPERM);
-        return -1;
-    }
-    if slen == 0 {
-        crate::errno::set_errno(crate::errno::EINVAL);
-        return -1;
-    }
-    // SAFETY: bounded via `vsnprintf`; abort on would-overflow (glibc fortify).
-    let rc = unsafe { vsnprintf(s, slen, format, ap) };
-    if rc < 0 || (rc as size_t) >= slen {
-        crate::stdlib::abort();
-    }
-    rc
-}
-
-/// Fortify-aware `snprintf` (`__snprintf_chk`).
-///
-/// # Safety
-///
-/// `s` must be writable for `n` bytes when `n > 0`; `maxlen` is the declared object size.
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn __snprintf_chk(
-    s: *mut c_char,
-    n: size_t,
-    flag: c_int,
-    maxlen: size_t,
-    format: *const c_char,
-    ap: ...
-) -> c_int {
-    if fortify_rejects_percent_n(flag, format) {
-        crate::errno::set_errno(crate::errno::EPERM);
-        return -1;
-    }
-    if n > maxlen {
-        crate::errno::set_errno(crate::errno::EINVAL);
-        return -1;
-    }
-    // SAFETY: forwarded to `vsnprintf` with caller-bounded `n`.
-    unsafe { vsnprintf(s, n, format, ap) }
-}
-
-/// Fortify-aware `vsnprintf` (`__vsnprintf_chk`).
-///
-/// # Safety
-///
-/// Same as [`__snprintf_chk`].
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn __vsnprintf_chk(
-    s: *mut c_char,
-    n: size_t,
-    flag: c_int,
-    maxlen: size_t,
-    format: *const c_char,
-    ap: VaList<'_>,
-) -> c_int {
-    if fortify_rejects_percent_n(flag, format) {
-        crate::errno::set_errno(crate::errno::EPERM);
-        return -1;
-    }
-    if n > maxlen {
-        crate::errno::set_errno(crate::errno::EINVAL);
-        return -1;
-    }
-    // SAFETY: forwarded to `vsnprintf` with caller-bounded `n`.
-    unsafe { vsnprintf(s, n, format, ap) }
-}
-
 const _: Option<*mut *mut FILE> = Some(&raw mut stderr);
+
+c_function_alias! {
+    "__asprintf" => asprintf,
+    "__vsnprintf" => vsnprintf,
+    "_IO_fprintf" => fprintf,
+    "_IO_printf" => printf,
+    "_IO_sprintf" => sprintf,
+    "_IO_vfprintf" => vfprintf,
+    "_IO_vsprintf" => vsprintf,
+}
 
 #[cfg(test)]
 mod tests {

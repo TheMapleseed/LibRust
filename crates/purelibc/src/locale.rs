@@ -28,12 +28,15 @@ use purelibc_core::locale::{
     parse_locale_spec,
 };
 use purelibc_core::locfile::{LocFile, normalize_codeset, split_locale_name};
+use purelibc_core::scanf::LocaleDigits;
 use purelibc_core::strtod::NumFormat;
 use purelibc_core::timefmt::{CaseMap, TimeLocale};
 use purelibc_core::wchar::{
     decode_iso8859_1_byte, decode_iso8859_2_byte, decode_iso8859_9_byte, towlower_cp, towupper_cp,
+    wcrtomb_slice_codeset,
 };
 
+use crate::ctype_table::CtypePtrs;
 use crate::errno::{EINVAL, ENOENT, ENOMEM, set_errno};
 use crate::ffi::cstr;
 use crate::malloc::{free, malloc};
@@ -66,6 +69,13 @@ const CATEGORY_NAMES: [&str; NCAT] = [
     "LC_IDENTIFICATION",
 ];
 
+/// Directory name of locale category `category` (`"LC_MESSAGES"`, ...), or `None`
+/// for `LC_ALL` and out-of-range values.
+pub(crate) fn category_dir_name(category: c_int) -> Option<&'static str> {
+    let index = usize::try_from(category).ok()?;
+    (index < NCAT && category != LC_ALL).then(|| CATEGORY_NAMES[index])
+}
+
 /// Index of the `CODESET` item inside `LC_CTYPE`.
 const CTYPE_CODESET_INDEX: usize = 14;
 /// Default directory searched for locale directories.
@@ -73,27 +83,171 @@ const DEFAULT_LOCALE_DIR: &[u8] = b"/usr/lib/locale";
 /// Longest path the loader will build.
 const PATH_MAX_LOCALE: usize = 4096;
 
-/// One category of a locale: its name, compiled data if any, and the built-in
-/// charset/language fallback used when there is no data file.
+/// `LocaleData::alloc` values (glibc's `ld_malloced`, `ld_mapped`).
+const LD_BUILTIN: c_int = 0;
+const LD_MAPPED: c_int = 1;
+/// `LocaleData::usage_count` of records that are never released.
+const UNDELETABLE: c_uint = c_uint::MAX;
+
+/// Data of one locale category, laid out like glibc's `struct __locale_data`
+/// (without its trailing item array): what glibc's internal headers expect to
+/// find behind `locale_t->__locales[category]`.
+#[repr(C)]
+pub struct LocaleData {
+    name: *const c_char,
+    filedata: *const u8,
+    filesize: i64,
+    alloc: c_int,
+    /// `LC_CTYPE`: the charset's [`crate::gconv::CtypeData`]; null otherwise.
+    private: *const crate::gconv::CtypeData,
+    usage_count: c_uint,
+    use_translit: c_int,
+    nstrings: c_uint,
+}
+
+// SAFETY: records are immutable once published and only point to `'static`
+// data (interned names, mapped files, static charset records).
+unsafe impl Sync for LocaleData {}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::offset_of!(LocaleData, filesize) == 16);
+    assert!(core::mem::offset_of!(LocaleData, private) == 32);
+    assert!(core::mem::offset_of!(LocaleData, nstrings) == 48);
+    assert!(core::mem::offset_of!(LocaleObject, head) == 0);
+};
+
+impl LocaleData {
+    const fn new(
+        category: usize,
+        name: &'static CStr,
+        file: Option<&'static LocFile>,
+        codeset: Codeset,
+    ) -> Self {
+        let (filedata, filesize, alloc, nstrings) = match file {
+            Some(f) => (
+                f.image().as_ptr(),
+                f.image().len() as i64,
+                LD_MAPPED,
+                f.len() as c_uint,
+            ),
+            None => (core::ptr::null(), 0, LD_BUILTIN, 0),
+        };
+        LocaleData {
+            name: name.as_ptr(),
+            filedata,
+            filesize,
+            alloc,
+            private: if category == LC_CTYPE as usize {
+                crate::gconv::ctype_data(codeset)
+            } else {
+                core::ptr::null()
+            },
+            usage_count: UNDELETABLE,
+            // glibc's built-in "C" locale transliterates; loaded locales do not.
+            use_translit: file.is_none() as c_int,
+            nstrings,
+        }
+    }
+}
+
+/// The `"C"` locale's records (`LC_ALL` has none).
+static C_DATA: [LocaleData; NCAT] = {
+    let mut i = 0;
+    let mut data = [const { LocaleData::new(0, c"C", None, Codeset::Ascii) }; NCAT];
+    while i < NCAT {
+        data[i] = LocaleData::new(i, c"C", None, Codeset::Ascii);
+        i += 1;
+    }
+    data
+};
+
+/// One category of a locale: its name, compiled data if any, the built-in
+/// charset/language fallback used when there is no data file, and its
+/// glibc-shaped data record (`None` only for the `LC_ALL` slot).
 #[derive(Clone, Copy)]
 struct CatData {
     name: &'static CStr,
     file: Option<&'static LocFile>,
     spec: LocaleSpec,
+    data: Option<&'static LocaleData>,
 }
 
-const C_CAT: CatData = CatData {
-    name: c"C",
-    file: None,
-    spec: LocaleSpec::c(),
+/// The `"C"` locale's category `category`.
+const fn c_cat(category: usize) -> CatData {
+    CatData {
+        name: c"C",
+        file: None,
+        spec: LocaleSpec::c(),
+        data: if category == LC_ALL as usize {
+            None
+        } else {
+            Some(&C_DATA[category])
+        },
+    }
+}
+
+const C_CATS: [CatData; NCAT] = {
+    let mut i = 0;
+    let mut cats = [c_cat(0); NCAT];
+    while i < NCAT {
+        cats[i] = c_cat(i);
+        i += 1;
+    }
+    cats
 };
+
+/// glibc's public `struct __locale_struct`: the head of every `locale_t`, read
+/// directly by `<ctype.h>` macros such as `isalpha_l`.
+#[repr(C)]
+pub struct LocaleHead {
+    /// Per-category data records (`__locales`).
+    pub(crate) locales: [Option<&'static LocaleData>; NCAT],
+    /// `LC_CTYPE` class table, indexable from -128 to 255 (`__ctype_b`).
+    pub(crate) ctype_b: *const u16,
+    /// `LC_CTYPE` lower-case map, indexable from -128 to 255 (`__ctype_tolower`).
+    pub(crate) ctype_tolower: *const i32,
+    /// `LC_CTYPE` upper-case map, indexable from -128 to 255 (`__ctype_toupper`).
+    pub(crate) ctype_toupper: *const i32,
+    /// Category names (`__names`).
+    pub(crate) names: [*const c_char; NCAT],
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<LocaleHead>() == 232);
+    assert!(core::mem::offset_of!(LocaleHead, ctype_b) == 104);
+    assert!(core::mem::offset_of!(LocaleHead, names) == 128);
+};
+
+impl LocaleHead {
+    const fn new(cats: &[CatData; NCAT], ctype: CtypePtrs) -> Self {
+        let mut locales = [None; NCAT];
+        let mut names = [core::ptr::null(); NCAT];
+        let mut i = 0;
+        while i < NCAT {
+            locales[i] = cats[i].data;
+            names[i] = cats[i].name.as_ptr();
+            i += 1;
+        }
+        Self {
+            locales,
+            ctype_b: ctype.class,
+            ctype_tolower: ctype.tolower,
+            ctype_toupper: ctype.toupper,
+            names,
+        }
+    }
+}
 
 /// Internal locale representation backing `locale_t`.
 ///
 /// Immutable once built: every pointer inside refers to `'static` data (interned
-/// names, mapped locale files, string literals).
+/// names, mapped locale files, string literals, never-freed ctype tables).
 #[repr(C)]
 pub struct LocaleObject {
+    /// glibc's public part, first so a `locale_t` is a `struct __locale_struct *`.
+    head: LocaleHead,
     cats: [CatData; NCAT],
     spec: LocaleSpec,
     conv: lconv,
@@ -134,6 +288,31 @@ impl LocaleObject {
         self.cats[category as usize].spec
     }
 
+    /// Name of the locale selected for `category` (what `setlocale(category, NULL)`
+    /// reports for a single category).
+    #[inline]
+    pub(crate) fn category_name(&self, category: c_int) -> &'static CStr {
+        self.cats[category as usize].name
+    }
+
+    /// `nl_langinfo(CODESET)` of this locale.
+    pub(crate) fn codeset_name(&self) -> &'static CStr {
+        // SAFETY: `langinfo` returns a NUL-terminated string in a literal or in
+        // mapped locale data, both of which live for the rest of the process.
+        unsafe { CStr::from_ptr(self.langinfo(CODESET)) }
+    }
+
+    /// This locale's `LC_CTYPE` byte tables (`__ctype_b`, `__ctype_toupper`,
+    /// `__ctype_tolower`), each pointing at index 0 of a -128..=255 table.
+    #[inline]
+    pub(crate) fn ctype_tables(&self) -> CtypePtrs {
+        CtypePtrs {
+            class: self.head.ctype_b,
+            toupper: self.head.ctype_toupper,
+            tolower: self.head.ctype_tolower,
+        }
+    }
+
     /// Compiled data of `category`, if the locale has any.
     #[inline]
     pub(crate) fn file(&self, category: c_int) -> Option<&'static LocFile> {
@@ -152,6 +331,16 @@ impl LocaleObject {
         }
     }
 
+    /// `LC_NUMERIC`'s wide radix and thousands separator
+    /// (`_NL_NUMERIC_DECIMAL_POINT_WC`, `_NL_NUMERIC_THOUSANDS_SEP_WC`); the
+    /// separator is 0 when the locale has none.
+    pub(crate) fn numeric_wide(&self) -> (u32, u32) {
+        match self.file(LC_NUMERIC) {
+            Some(f) => (f.word(3).unwrap_or(u32::from(b'.')), f.word(4).unwrap_or(0)),
+            None => (u32::from(b'.'), 0),
+        }
+    }
+
     /// `LC_TIME` data of this locale for `strftime`/`strptime`.
     pub(crate) fn time_locale(&self) -> TimeLocale {
         TimeLocale::with_file(
@@ -166,6 +355,83 @@ impl LocaleObject {
             codeset: self.category_spec(LC_CTYPE).codeset,
             wide,
         }
+    }
+
+    /// Digit representations the `scanf` `I` flag accepts in this locale: the
+    /// `LC_CTYPE` `indigits` levels, then the `to_inpunct` image of `0`-`9`.
+    ///
+    /// `wide` selects the wide-character tables, encoded as UTF-8 to match the
+    /// transcoded input of the wide `scanf` family; otherwise the multibyte tables
+    /// of the locale's own charset are used.
+    pub(crate) fn scan_digits(&self, wide: bool) -> LocaleDigits {
+        let Some(file) = self.file(LC_CTYPE) else {
+            return LocaleDigits::ascii();
+        };
+        let mut digits = LocaleDigits::empty();
+        let mut enc = [[0u8; 4]; 10];
+        let mut lens = [0usize; 10];
+        let push = |digits: &mut LocaleDigits, enc: &[[u8; 4]; 10], lens: &[usize; 10]| {
+            let level: [&[u8]; 10] = core::array::from_fn(|n| &enc[n][..lens[n]]);
+            digits.push_level(&level)
+        };
+        let utf8 = |wc: u32, out: &mut [u8; 4]| -> Option<usize> {
+            Some(char::from_u32(wc)?.encode_utf8(out).len())
+        };
+        if wide {
+            'levels: for level in 0..file.indigits_wc_len() {
+                for n in 0..10 {
+                    let Some(len) = file
+                        .indigit_wc(n, level)
+                        .and_then(|wc| utf8(wc, &mut enc[n]))
+                    else {
+                        break 'levels;
+                    };
+                    lens[n] = len;
+                }
+                if !push(&mut digits, &enc, &lens) {
+                    break;
+                }
+            }
+        } else {
+            'levels: for level in 0..file.indigits_mb_len() {
+                let mut level_digits: [&[u8]; 10] = [b""; 10];
+                for (n, slot) in level_digits.iter_mut().enumerate() {
+                    let Some(d) = file.indigit_mb(n, level) else {
+                        break 'levels;
+                    };
+                    *slot = d;
+                }
+                if !digits.push_level(&level_digits) {
+                    break;
+                }
+            }
+        }
+        if let Some(map) = file.ctype_map_item(b"to_inpunct") {
+            let codeset = self.category_spec(LC_CTYPE).codeset;
+            let mut complete = true;
+            for n in 0..10 {
+                let wc = file.ctype_map_apply(map, u32::from(b'0') + n as u32);
+                let len = if wide {
+                    utf8(wc, &mut enc[n])
+                } else {
+                    wcrtomb_slice_codeset(wc, codeset, &mut enc[n])
+                };
+                match len {
+                    Some(len) => lens[n] = len,
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete {
+                let _ = push(&mut digits, &enc, &lens);
+            }
+        }
+        if digits.levels() == 0 {
+            return LocaleDigits::ascii();
+        }
+        digits
     }
 
     /// `nl_langinfo` value of `item` in this locale.
@@ -214,7 +480,8 @@ const C_LCONV: lconv = lconv {
 
 /// The built-in `"C"` locale.
 static C_OBJ: LocaleObject = LocaleObject {
-    cats: [C_CAT; NCAT],
+    head: LocaleHead::new(&C_CATS, crate::ctype_table::c_ptrs()),
+    cats: C_CATS,
     spec: LocaleSpec::c(),
     conv: C_LCONV,
     managed: false,
@@ -242,9 +509,19 @@ struct FileNode {
     file: LocFile,
 }
 
+/// Cached data record of one category of a named locale.
+#[repr(C)]
+struct DataNode {
+    next: *mut DataNode,
+    category: c_int,
+    file: *const LocFile,
+    data: LocaleData,
+}
+
 struct Registry {
     names: *mut NameNode,
     files: *mut FileNode,
+    data: *mut DataNode,
     objects: *mut LocaleObject,
 }
 
@@ -255,8 +532,49 @@ unsafe impl Send for Registry {}
 static REGISTRY: SpinLock<Registry> = SpinLock::new(Registry {
     names: null_mut(),
     files: null_mut(),
+    data: null_mut(),
     objects: null_mut(),
 });
+
+/// Returns the shared data record of `category` for the interned locale `name`,
+/// creating it on first use.
+fn intern_data(
+    category: c_int,
+    name: &'static CStr,
+    file: Option<&'static LocFile>,
+    codeset: Codeset,
+) -> Option<&'static LocaleData> {
+    let file_ptr = file.map_or(core::ptr::null(), core::ptr::from_ref);
+    let mut reg = REGISTRY.lock();
+    let mut node = reg.data;
+    while !node.is_null() {
+        // SAFETY: data nodes are leaked and immutable.
+        let n = unsafe { &*node };
+        if n.category == category && n.file == file_ptr && n.data.name == name.as_ptr() {
+            return Some(&n.data);
+        }
+        node = n.next;
+    }
+    let raw = malloc(core::mem::size_of::<DataNode>()).cast::<DataNode>();
+    if raw.is_null() {
+        return None;
+    }
+    if category == LC_CTYPE {
+        crate::gconv::acquire(codeset);
+    }
+    // SAFETY: `raw` is a fresh, suitably sized and aligned allocation.
+    unsafe {
+        raw.write(DataNode {
+            next: reg.data,
+            category,
+            file: file_ptr,
+            data: LocaleData::new(category as usize, name, file, codeset),
+        });
+    }
+    reg.data = raw;
+    // SAFETY: leaked and immutable from here on.
+    Some(unsafe { &(*raw).data })
+}
 
 /// Interns `bytes` (which must not contain NUL) as a `'static` C string.
 fn intern_name(bytes: &[u8]) -> Option<&'static CStr> {
@@ -587,7 +905,7 @@ fn environment_name(category: c_int) -> Option<&'static CStr> {
 fn resolve_category(category: c_int, name: &[u8]) -> Result<CatData, c_int> {
     let name = if name == b"POSIX" { b"C" } else { name };
     if name == b"C" {
-        return Ok(C_CAT);
+        return Ok(c_cat(category as usize));
     }
     let file = find_locale_file(category, name);
     let builtin = parse_locale_spec(name);
@@ -606,7 +924,17 @@ fn resolve_category(category: c_int, name: &[u8]) -> Result<CatData, c_int> {
         spec.codeset = codeset.ok_or(ENOENT)?;
     }
     let name = intern_name(name).ok_or(ENOMEM)?;
-    Ok(CatData { name, file, spec })
+    let data = if category == LC_ALL {
+        None
+    } else {
+        Some(intern_data(category, name, file, spec.codeset).ok_or(ENOMEM)?)
+    };
+    Ok(CatData {
+        name,
+        file,
+        spec,
+        data,
+    })
 }
 
 /// Builds the `lconv` of a locale from its `LC_NUMERIC` and `LC_MONETARY` files.
@@ -653,22 +981,41 @@ fn build_lconv(cats: &[CatData; NCAT]) -> lconv {
     c
 }
 
-/// Assembles a locale object from its categories.
-fn make_object(cats: [CatData; NCAT], managed: bool) -> LocaleObject {
-    let ctype = cats[LC_CTYPE as usize].spec;
-    LocaleObject {
+/// Assembles a locale object from its categories; `None` when its `LC_CTYPE`
+/// tables cannot be allocated.
+fn make_object(cats: [CatData; NCAT], managed: bool) -> Option<LocaleObject> {
+    let ctype = &cats[LC_CTYPE as usize];
+    let tables = crate::ctype_table::ptrs_for(ctype.file, ctype.spec)?;
+    Some(LocaleObject {
+        head: LocaleHead::new(&cats, tables),
         cats,
-        spec: ctype,
+        spec: ctype.spec,
         conv: build_lconv(&cats),
         managed,
         next: null_mut(),
+    })
+}
+
+/// Places a new `managed` locale object for `cats` on the heap, or sets `errno`
+/// to `ENOMEM` and returns null.
+fn alloc_object(cats: [CatData; NCAT]) -> locale_t {
+    let Some(value) = make_object(cats, true) else {
+        set_errno(ENOMEM);
+        return null_mut();
+    };
+    let obj = malloc(core::mem::size_of::<LocaleObject>()).cast::<LocaleObject>();
+    if obj.is_null() {
+        set_errno(ENOMEM);
+        return null_mut();
     }
+    // SAFETY: `obj` is a fresh allocation sized and aligned for `LocaleObject`.
+    unsafe { obj.write(value) };
+    obj
 }
 
 fn same_categories(a: &[CatData; NCAT], b: &[CatData; NCAT]) -> bool {
     a.iter().zip(b).all(|(x, y)| {
-        x.name == y.name
-            && x.file.map(|f| core::ptr::from_ref(f)) == y.file.map(|f| core::ptr::from_ref(f))
+        x.name == y.name && x.file.map(core::ptr::from_ref) == y.file.map(core::ptr::from_ref)
     })
 }
 
@@ -687,11 +1034,11 @@ fn intern_object(cats: [CatData; NCAT]) -> Option<&'static LocaleObject> {
         }
         node = o.next;
     }
+    let mut obj = make_object(cats, false)?;
     let raw = malloc(core::mem::size_of::<LocaleObject>()).cast::<LocaleObject>();
     if raw.is_null() {
         return None;
     }
-    let mut obj = make_object(cats, false);
     obj.next = reg.objects;
     // SAFETY: `raw` is a fresh, suitably sized and aligned allocation.
     unsafe { raw.write(obj) };
@@ -741,10 +1088,11 @@ pub(crate) unsafe fn object_of<'a>(loc: locale_t) -> &'a LocaleObject {
     }
 }
 
-/// Returns the active locale spec (thread `uselocale` or global `setlocale`).
+/// Returns the active locale spec (thread `uselocale` or global `setlocale`): the
+/// built-in spec of its `LC_CTYPE`, which governs the charset.
 #[inline]
 pub(crate) fn get_locale_spec() -> LocaleSpec {
-    active().spec
+    active_category_spec(LC_CTYPE)
 }
 
 /// Built-in spec of `category` in the active locale.
@@ -798,18 +1146,11 @@ pub(crate) unsafe fn locale_is_utf8(loc: locale_t) -> bool {
     unsafe { locale_spec(loc) }.is_utf8()
 }
 
-/// Returns `MB_CUR_MAX` for the active locale's codeset:
-/// - UTF-8  → 4
-/// - EUC-JP → 3
-/// - EUC-TW → 4
-/// - other  → 1
+/// Returns `MB_CUR_MAX` for the active locale's codeset (UTF-8 and EUC-TW 4,
+/// EUC-JP 3, BIG5-HKSCS 2, single-byte charsets 1).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn __ctype_get_mb_cur_max() -> crate::types::size_t {
-    match get_locale_codeset() {
-        Codeset::Utf8 | Codeset::EucTw => 4,
-        Codeset::EucJp => 3,
-        _ => 1,
-    }
+    get_locale_codeset().mb_cur_max()
 }
 
 // ── setlocale / newlocale family ─────────────────────────────────────────────
@@ -922,6 +1263,7 @@ pub unsafe extern "C" fn setlocale(category: c_int, locale: *const c_char) -> *m
         return null_mut();
     };
     GLOBAL_OBJ.store(core::ptr::from_ref(obj).cast_mut(), Ordering::Release);
+    crate::ctype::refresh_thread_tables();
     name_of(obj, category)
 }
 
@@ -985,13 +1327,10 @@ pub unsafe extern "C" fn newlocale(
     }
     // Never mutate `base` in place: allocate a fresh object. On success a managed
     // `base` is consumed so `loc = newlocale(mask, name, loc)` does not leak.
-    let obj = malloc(core::mem::size_of::<LocaleObject>()).cast::<LocaleObject>();
+    let obj = alloc_object(cats);
     if obj.is_null() {
-        set_errno(ENOMEM);
         return null_mut();
     }
-    // SAFETY: newly allocated `LocaleObject`.
-    unsafe { obj.write(make_object(cats, true)) };
     if !base.is_null() && base != LC_GLOBAL_LOCALE && base != obj {
         // SAFETY: managed heap locale from a prior `newlocale`/`duplocale`.
         unsafe { freelocale(base) };
@@ -1008,14 +1347,7 @@ pub unsafe extern "C" fn newlocale(
 pub unsafe extern "C" fn duplocale(loc: locale_t) -> locale_t {
     // SAFETY: `object_of` has the same safety requirement.
     let cats = unsafe { object_of(loc) }.cats;
-    let obj = malloc(core::mem::size_of::<LocaleObject>()).cast::<LocaleObject>();
-    if obj.is_null() {
-        set_errno(ENOMEM);
-        return null_mut();
-    }
-    // SAFETY: newly allocated `LocaleObject`.
-    unsafe { obj.write(make_object(cats, true)) };
-    obj
+    alloc_object(cats)
 }
 
 /// Releases a locale object allocated by `newlocale` or `duplocale` (`freelocale`).
@@ -1055,6 +1387,7 @@ pub unsafe extern "C" fn uselocale(newloc: locale_t) -> locale_t {
         newloc.expose_provenance()
     };
     let prev_raw = crate::pthread::set_thread_locale_raw(next_raw);
+    crate::ctype::refresh_thread_tables();
     if prev_raw == 0 {
         LC_GLOBAL_LOCALE
     } else {
@@ -1078,6 +1411,14 @@ pub unsafe extern "C" fn __pleval(s: *const c_char, n: core::ffi::c_ulong) -> co
 }
 
 const _: c_uint = 0;
+
+c_function_alias! {
+    "__duplocale" => duplocale,
+    "__freelocale" => freelocale,
+    "__newlocale" => newlocale,
+    "__nl_langinfo_l" => nl_langinfo_l,
+    "__uselocale" => uselocale,
+}
 
 #[cfg(test)]
 mod tests {

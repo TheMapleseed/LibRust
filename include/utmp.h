@@ -1,94 +1,96 @@
-/* Purelibc declarative C ABI header: <utmp.h> */
-#ifndef _UTMP_H
-#define _UTMP_H
+/* Copyright (C) 1993-2026 Free Software Foundation, Inc.
+   This file is part of the GNU C Library.
+
+   The GNU C Library is free software; you can redistribute it and/or
+   modify it under the terms of the GNU Lesser General Public
+   License as published by the Free Software Foundation; either
+   version 2.1 of the License, or (at your option) any later version.
+
+   The GNU C Library is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   Lesser General Public License for more details.
+
+   You should have received a copy of the GNU Lesser General Public
+   License along with the GNU C Library; if not, see
+   <https://www.gnu.org/licenses/>.  */
+
+#ifndef	_UTMP_H
+#define	_UTMP_H	1
 
 #include <features.h>
-#include <endian.h>
-#include <paths.h>
-#include <utmpx.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+#include <sys/types.h>
 
-/* On Linux the on-disk / in-memory user-accounting record is the same layout
- * as `struct utmpx` (400 bytes). Expose it under the historical name. */
-#define UT_LINESIZE __UT_LINESIZE
-#define UT_NAMESIZE __UT_NAMESIZE
-#define UT_HOSTSIZE __UT_HOSTSIZE
 
-#define ACCOUNTING 9
-#define UT_UNKNOWN EMPTY
+__BEGIN_DECLS
 
-#define _HAVE_UT_TYPE 1
-#define _HAVE_UT_PID 1
-#define _HAVE_UT_ID 1
-#define _HAVE_UT_TV 1
-#define _HAVE_UT_HOST 1
+/* Get system dependent values and data structures.  */
+#include <bits/utmp.h>
 
-#define UTMP_FILE _PATH_UTMP
-#define UTMP_FILENAME _PATH_UTMP
-#define WTMP_FILE _PATH_WTMP
-#define WTMP_FILENAME _PATH_WTMP
+/* Compatibility names for the strings of the canonical file names.  */
+#define UTMP_FILE	_PATH_UTMP
+#define UTMP_FILENAME	_PATH_UTMP
+#define WTMP_FILE	_PATH_WTMP
+#define WTMP_FILENAME	_PATH_WTMP
 
-struct lastlog {
-    time_t ll_time;
-    char ll_line[UT_LINESIZE];
-    char ll_host[UT_HOSTSIZE];
-};
 
-struct exit_status {
-    short e_termination;
-    short e_exit;
-};
 
-struct utmp {
-    short ut_type;
-    short __ut_pad1;
-    pid_t ut_pid;
-    char ut_line[UT_LINESIZE];
-    char ut_id[4];
-    char ut_user[UT_NAMESIZE];
-    char ut_host[UT_HOSTSIZE];
-    struct exit_status ut_exit;
-#if __BYTE_ORDER == __LITTLE_ENDIAN
-    int ut_session;
-    int __ut_pad2;
-#else
-    int __ut_pad2;
-    int ut_session;
-#endif
-    struct timeval ut_tv;
-    unsigned ut_addr_v6[4];
-    char __unused[20];
-};
+/* Make FD be the controlling terminal, stdin, stdout, and stderr;
+   then close FD.  Returns 0 on success, nonzero on error.  */
+extern int login_tty (int __fd) __THROW;
 
-#define ut_name ut_user
-#ifndef _NO_UT_TIME
-#define ut_time ut_tv.tv_sec
-#endif
-#define ut_xtime ut_tv.tv_sec
-#define ut_addr ut_addr_v6[0]
 
-int login_tty(int fd);
-void login(const struct utmp *entry);
-int logout(const char *ut_line);
-void logwtmp(const char *ut_line, const char *ut_name, const char *ut_host);
-void updwtmp(const char *wtmp_file, const struct utmp *ut);
-int utmpname(const char *file);
-struct utmp *getutent(void);
-void setutent(void);
-void endutent(void);
-struct utmp *getutid(const struct utmp *id);
-struct utmp *getutline(const struct utmp *line);
-struct utmp *pututline(const struct utmp *ut);
+/* Write the given entry into utmp and wtmp.  */
+extern void login (const struct utmp *__entry) __THROW;
 
-int getutent_r(struct utmp *buffer, struct utmp **result);
-int getutid_r(const struct utmp *id, struct utmp *buffer, struct utmp **result);
-int getutline_r(const struct utmp *line, struct utmp *buffer, struct utmp **result);
+/* Write the utmp entry to say the user on UT_LINE has logged out.  */
+extern int logout (const char *__ut_line) __THROW;
 
-#ifdef __cplusplus
-}
-#endif
+/* Append to wtmp an entry for the current time and the given info.  */
+extern void logwtmp (const char *__ut_line, const char *__ut_name,
+		     const char *__ut_host) __THROW;
 
-#endif /* _UTMP_H */
+/* Append entry UTMP to the wtmp-like file WTMP_FILE.  */
+extern void updwtmp (const char *__wtmp_file, const struct utmp *__utmp)
+     __THROW;
+
+/* Change name of the utmp file to be examined.  */
+extern int utmpname (const char *__file) __THROW;
+
+/* Read next entry from a utmp-like file.  */
+extern struct utmp *getutent (void) __THROW;
+
+/* Reset the input stream to the beginning of the file.  */
+extern void setutent (void) __THROW;
+
+/* Close the current open file.  */
+extern void endutent (void) __THROW;
+
+/* Search forward from the current point in the utmp file until the
+   next entry with a ut_type matching ID->ut_type.  */
+extern struct utmp *getutid (const struct utmp *__id) __THROW;
+
+/* Search forward from the current point in the utmp file until the
+   next entry with a ut_line matching LINE->ut_line.  */
+extern struct utmp *getutline (const struct utmp *__line) __THROW;
+
+/* Write out entry pointed to by UTMP_PTR into the utmp file.  */
+extern struct utmp *pututline (const struct utmp *__utmp_ptr) __THROW;
+
+
+#ifdef	__USE_MISC
+/* Reentrant versions of the file for handling utmp files.  */
+extern int getutent_r (struct utmp *__buffer, struct utmp **__result) __THROW;
+
+extern int getutid_r (const struct utmp *__id, struct utmp *__buffer,
+		      struct utmp **__result) __THROW;
+
+extern int getutline_r (const struct utmp *__line,
+			struct utmp *__buffer, struct utmp **__result) __THROW;
+
+#endif	/* Use misc.  */
+
+__END_DECLS
+
+#endif /* utmp.h  */

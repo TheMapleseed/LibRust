@@ -4,13 +4,13 @@ use core::ffi::{VaList, c_char, c_int, c_uint, c_void};
 
 use pure_syscall::{decode, nr, syscall2, syscall3, syscall4, syscall6};
 pub use purelibc_core::fcntl::{
-    AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, F_DUPFD,
-    F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_GETOWN, F_RDLCK, F_SETFD, F_SETFL, F_SETLK,
-    F_SETLKW, F_SETOWN, F_UNLCK, F_WRLCK, FD_CLOEXEC, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT,
-    O_DIRECT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_PATH,
-    O_RDONLY, O_RDWR, O_RSYNC, O_SEARCH, O_SYNC, O_TMPFILE, O_TRUNC, O_TTY_INIT, O_WRONLY,
-    POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_NORMAL, POSIX_FADV_RANDOM,
-    POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
+    AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_REMOVEDIR,
+    AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK,
+    F_GETOWN, F_RDLCK, F_SETFD, F_SETFL, F_SETLK, F_SETLKW, F_SETOWN, F_UNLCK, F_WRLCK, FD_CLOEXEC,
+    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_DSYNC, O_EXCL, O_EXEC,
+    O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_RSYNC, O_SEARCH, O_SYNC,
+    O_TMPFILE, O_TRUNC, O_TTY_INIT, O_WRONLY, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE,
+    POSIX_FADV_NORMAL, POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
 };
 pub use purelibc_core::io_events::{
     SPLICE_F_GIFT, SPLICE_F_MORE, SPLICE_F_MOVE, SPLICE_F_NONBLOCK,
@@ -41,7 +41,7 @@ pub(crate) unsafe fn openat_raw(
 }
 
 #[inline]
-const fn needs_mode(flags: c_int) -> bool {
+pub(crate) const fn needs_mode(flags: c_int) -> bool {
     (flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE
 }
 
@@ -441,6 +441,119 @@ pub unsafe extern "C" fn copy_file_range(
         )
     };
     crate::ret_ssize(raw)
+}
+
+/// Opaque file handle header (`struct file_handle`); `f_handle` holds
+/// `handle_bytes` bytes of file-system specific data.
+#[repr(C)]
+#[derive(Debug)]
+pub struct file_handle {
+    /// Size of `f_handle` in bytes.
+    pub handle_bytes: c_uint,
+    /// Handle type.
+    pub handle_type: c_int,
+    /// File identifier (flexible array member).
+    pub f_handle: [u8; 0],
+}
+
+/// Obtains a persistent handle for `name` relative to `dfd` (`name_to_handle_at(2)`).
+///
+/// # Safety
+///
+/// `name` must be NUL-terminated; `handle` must be writable for
+/// `handle->handle_bytes` bytes beyond its header; `mnt_id` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn name_to_handle_at(
+    dfd: c_int,
+    name: *const c_char,
+    handle: *mut file_handle,
+    mnt_id: *mut c_int,
+    flags: c_int,
+) -> c_int {
+    // SAFETY: kernel validates the path, the sized handle buffer and `mnt_id`.
+    crate::ret_c_int(unsafe {
+        pure_syscall::syscall5(
+            nr::NAME_TO_HANDLE_AT,
+            dfd as usize,
+            name as usize,
+            handle as usize,
+            mnt_id as usize,
+            flags as usize,
+        )
+    })
+}
+
+/// Opens the file referred to by `handle` (`open_by_handle_at(2)`). A
+/// cancellation point.
+///
+/// # Safety
+///
+/// `handle` must point to a complete handle obtained from `name_to_handle_at`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn open_by_handle_at(
+    mount_fd: c_int,
+    handle: *mut file_handle,
+    flags: c_int,
+) -> c_int {
+    // SAFETY: kernel validates the handle against its declared size.
+    crate::ret_c_int(unsafe {
+        crate::pthread::syscall_cp(
+            nr::OPEN_BY_HANDLE_AT,
+            mount_fd as usize,
+            handle as usize,
+            flags as usize,
+            0,
+            0,
+            0,
+        )
+    })
+}
+
+/// Extended open parameters for `openat2` (`struct open_how`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct open_how {
+    /// `O_*` open flags.
+    pub flags: u64,
+    /// File mode for `O_CREAT` / `O_TMPFILE`.
+    pub mode: u64,
+    /// `RESOLVE_*` path resolution restrictions.
+    pub resolve: u64,
+}
+
+/// Opens `filename` relative to `dfd` with extended parameters (`openat2(2)`).
+/// A cancellation point.
+///
+/// # Safety
+///
+/// `filename` must be NUL-terminated; `how` must point to `how_size` readable bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn openat2(
+    dfd: c_int,
+    filename: *const c_char,
+    how: *const open_how,
+    how_size: size_t,
+) -> c_int {
+    // SAFETY: kernel validates the path and the sized `open_how` block.
+    crate::ret_c_int(unsafe {
+        crate::pthread::syscall_cp(
+            nr::OPENAT2,
+            dfd as usize,
+            filename as usize,
+            how as usize,
+            how_size,
+            0,
+            0,
+        )
+    })
+}
+
+c_function_alias! {
+    "__fcntl" => fcntl,
+    "__open" => open,
+    "__open64" => open64,
+    "fallocate64" => fallocate,
+    "posix_fadvise64" => posix_fadvise,
 }
 
 #[cfg(test)]
