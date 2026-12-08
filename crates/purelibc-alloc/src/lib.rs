@@ -10,6 +10,7 @@
 extern crate std;
 
 pub mod heap;
+pub mod mtrace;
 pub mod sync;
 
 pub use heap::{

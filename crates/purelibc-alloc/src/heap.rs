@@ -554,14 +554,18 @@ unsafe fn free_block(heap: &mut Heap, payload: *mut u8) {
 /// Internal `malloc` implementation exposed as `purelibc_malloc` (and weakly aliased to `malloc`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn purelibc_malloc(size: size_t) -> *mut c_void {
-    let mut heap = HEAP.lock();
-    match alloc_block(&mut heap, size) {
-        Some(payload) => payload.cast(),
-        None => {
-            set_errno(ENOMEM);
-            null_mut()
+    let ptr = {
+        let mut heap = HEAP.lock();
+        match alloc_block(&mut heap, size) {
+            Some(payload) => payload.cast(),
+            None => {
+                set_errno(ENOMEM);
+                null_mut()
+            }
         }
-    }
+    };
+    crate::mtrace::on_alloc(ptr, size);
+    ptr
 }
 
 /// Internal `free` implementation exposed as `purelibc_free` (and weakly aliased to `free`).
@@ -574,6 +578,7 @@ pub unsafe extern "C" fn purelibc_free(ptr: *mut c_void) {
     if ptr.is_null() {
         return;
     }
+    crate::mtrace::on_free(ptr);
     let mut heap = HEAP.lock();
     // SAFETY: the caller guarantees `ptr` came from this allocator and is still live.
     unsafe { free_block(&mut heap, ptr.cast()) };
@@ -624,29 +629,47 @@ unsafe fn realloc_block(heap: &mut Heap, payload: *mut u8, size: usize) -> Optio
 /// `ptr` must be null or a live pointer returned by this allocator.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn purelibc_realloc(ptr: *mut c_void, size: size_t) -> *mut c_void {
-    let mut heap = HEAP.lock();
-    if ptr.is_null() {
-        return match alloc_block(&mut heap, size) {
-            Some(payload) => payload.cast(),
-            None => {
-                set_errno(ENOMEM);
-                null_mut()
+    let (result, moved) = {
+        let mut heap = HEAP.lock();
+        if ptr.is_null() {
+            let p = match alloc_block(&mut heap, size) {
+                Some(payload) => payload.cast(),
+                None => {
+                    set_errno(ENOMEM);
+                    null_mut()
+                }
+            };
+            (p, true)
+        } else if size == 0 {
+            // SAFETY: the caller guarantees `ptr` is live.
+            unsafe { free_block(&mut heap, ptr.cast()) };
+            (null_mut(), true)
+        } else {
+            // SAFETY: the caller guarantees `ptr` is live.
+            match unsafe { realloc_block(&mut heap, ptr.cast(), size) } {
+                Some(payload) => {
+                    let p = payload.cast();
+                    (p, p != ptr)
+                }
+                None => {
+                    set_errno(ENOMEM);
+                    (null_mut(), false)
+                }
             }
-        };
-    }
-    if size == 0 {
-        // SAFETY: the caller guarantees `ptr` is live.
-        unsafe { free_block(&mut heap, ptr.cast()) };
-        return null_mut();
-    }
-    // SAFETY: the caller guarantees `ptr` is live.
-    match unsafe { realloc_block(&mut heap, ptr.cast(), size) } {
-        Some(payload) => payload.cast(),
-        None => {
-            set_errno(ENOMEM);
-            null_mut()
         }
+    };
+    if ptr.is_null() {
+        crate::mtrace::on_alloc(result, size);
+    } else if size == 0 {
+        crate::mtrace::on_free(ptr);
+    } else if result.is_null() {
+        // allocation failed; original block unchanged — no log
+    } else if moved {
+        crate::mtrace::on_realloc_move(ptr, result, size);
+    } else {
+        crate::mtrace::on_realloc_inplace(result, size);
     }
+    result
 }
 
 /// Internal `posix_memalign` implementation exposed as `purelibc_posix_memalign`.
@@ -681,14 +704,18 @@ pub extern "C" fn purelibc_aligned_alloc(alignment: size_t, size: size_t) -> *mu
         set_errno(EINVAL);
         return null_mut();
     }
-    let mut heap = HEAP.lock();
-    match aligned_block(&mut heap, alignment, size) {
-        Some(payload) => payload.cast(),
-        None => {
-            set_errno(ENOMEM);
-            null_mut()
+    let ptr = {
+        let mut heap = HEAP.lock();
+        match aligned_block(&mut heap, alignment, size) {
+            Some(payload) => payload.cast(),
+            None => {
+                set_errno(ENOMEM);
+                null_mut()
+            }
         }
-    }
+    };
+    crate::mtrace::on_alloc(ptr, size);
+    ptr
 }
 
 /// Internal `reallocarray` implementation exposed as `purelibc_reallocarray`.

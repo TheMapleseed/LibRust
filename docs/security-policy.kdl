@@ -41,8 +41,5 @@ policy "entropy_fail_closed" {
     site "stdio_tmp_name_entropy" kind="CSPRNG_adjacent" action="return_None"
     site "sem_open_tmp_name" kind="CSPRNG_adjacent" action="retry_or_fail_open"
 
-    known_debt "mtrace_muntrace_stubs" {
-        note "qsort-mem specials stay parent-coupled until real MALLOC_TRACE hooks exist"
-        track "phase4"
-    }
+    site "mtrace_hooks" kind="allocator_trace" action="MALLOC_TRACE_log_plus_mtrace_check"
 }

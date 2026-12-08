@@ -16,6 +16,7 @@ set -eu
 : "${ROOT:?}" "${GLIBC_DIR:?}" "${BUILD:?}" "${OUT:?}" "${PROBE:?}" "${SHIM:?}" "${CC:?}"
 
 PROBE_MK="$ROOT/scripts/glibc-test/probe.mk"
+SHLEX_WORDS="$ROOT/scripts/glibc-test/shlex_words.py"
 
 # `<subdir> <file>` of a build-tree path.
 split_path() {
@@ -24,14 +25,47 @@ split_path() {
     file="${rel#*/}"
 }
 
+# Split file $1 into shell words on stdout (one per line) without `eval`.
+shlex_to_lines() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "step.sh: python3 required to parse probe words safely" >&2
+        return 1
+    fi
+    python3 "$SHLEX_WORDS" <"$1"
+}
+
+# Append each non-empty line of file $1 to the caller's positional params.
+# Must be inlined via `.` / direct loop — a function cannot alter caller's `$@`.
+# Helper only validates the file exists.
+require_lines_file() {
+    if [ ! -f "$1" ]; then
+        echo "step.sh: missing lines file $1" >&2
+        return 1
+    fi
+}
+
 # Writes the shell words of the text in file $1 to file $2, one per line,
-# rewritten for purelibc by the filter function $3.
+# rewritten for purelibc by the filter function $3. Never `eval`s probe text.
+# Optional $4: directory for expanding `` `cd …; pwd` `` fragments (glibc
+# embeds those relative to the subdirectory make would have used).
 words_to_lines() {
+    w_in="$1"
     w_out="$2"
     w_filter="$3"
-    w_text="$(cat "$1")"
-    eval "set -- $w_text"
+    w_cwd="${4:-.}"
+    mkdir -p "$OUT/tmp"
+    w_words="$(mktemp "$OUT/tmp/words.XXXXXX")"
     : >"$w_out"
+    if ! (cd "$w_cwd" && shlex_to_lines "$w_in" >"$w_words"); then
+        rm -f "$w_words"
+        return 1
+    fi
+    set --
+    while IFS= read -r w || [ -n "$w" ]; do
+        [ -n "$w" ] || continue
+        set -- "$@" "$w"
+    done <"$w_words"
+    rm -f "$w_words"
     while [ "$#" -gt 0 ]; do
         "$w_filter" "$w_out" "$@"
         shift "$consumed"
@@ -93,13 +127,6 @@ filter_ldflag() {
             printf '%s\n' "$1" >>"$out"
             ;;
     esac
-}
-
-# Prints the lines of file $1 as single-quoted shell words, for the caller to
-# append to its own arguments: eval "set -- \"\$@\" $(quoted_lines FILE)".
-# (A function's `set --` would only change the function's own arguments.)
-quoted_lines() {
-    sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/" "$1" | tr '\n' ' '
 }
 
 record() {
@@ -183,7 +210,8 @@ step_compile() {
         *.S|*.s) flags="$d/asflags" ;;
         *) flags="$d/cflags" ;;
     esac
-    words_to_lines "$flags" "$d/args" filter_cflag
+    # Expand `` `cd …; pwd` `` fragments with cwd = glibc subdir (make's cwd).
+    words_to_lines "$flags" "$d/args" filter_cflag "$GLIBC_DIR/$sub"
     # Prefer a path relative to the subdirectory cwd so `__FILE__` is the
     # basename glibc's support macros expect (`tst-foo.c`). Generated sources
     # under $BUILD stay absolute; `-fmacro-prefix-map` still rewrites them.
@@ -195,7 +223,11 @@ step_compile() {
     set -- -c "$src_arg" -o "$obj" -I"$SHIM" \
         "-fmacro-prefix-map=$GLIBC_DIR/$sub/=" \
         "-fmacro-prefix-map=$BUILD/$sub/="
-    eval "set -- \"\$@\" $(quoted_lines "$d/args")"
+    require_lines_file "$d/args"
+    while IFS= read -r a || [ -n "$a" ]; do
+        [ -n "$a" ] || continue
+        set -- "$@" "$a"
+    done <"$d/args"
     # glibc's internal headers are forced in by glibc's own flags; this adds
     # the few glibc-internal macros purelibc's public headers do not carry.
     set -- "$@" -include "$SHIM/purelibc-internal.h"
@@ -247,7 +279,11 @@ step_module() {
     log="$OUT/logs/$sub/$file.log"
     mkdir -p "$(dirname "$log")"
     set --
-    eval "set -- \"\$@\" $(quoted_lines "$d/inputs")"
+    require_lines_file "$d/inputs"
+    while IFS= read -r f || [ -n "$f" ]; do
+        [ -n "$f" ] || continue
+        set -- "$@" "$f"
+    done <"$d/inputs"
     for f in "$@"; do
         if [ ! -e "$f" ]; then
             echo "missing input $f" >"$log"
@@ -258,9 +294,18 @@ step_module() {
     words_to_lines "$d/ldflags" "$d/ldflags.args" filter_ldflag
     words_to_lines "$d/ldlibs" "$d/ldlibs.args" filter_ldflag
     set -- -shared -o "$so"
-    eval "set -- \"\$@\" $(quoted_lines "$d/ldflags.args")"
-    eval "set -- \"\$@\" $(quoted_lines "$d/inputs")"
-    eval "set -- \"\$@\" $(quoted_lines "$d/ldlibs.args")"
+    while IFS= read -r a || [ -n "$a" ]; do
+        [ -n "$a" ] || continue
+        set -- "$@" "$a"
+    done <"$d/ldflags.args"
+    while IFS= read -r a || [ -n "$a" ]; do
+        [ -n "$a" ] || continue
+        set -- "$@" "$a"
+    done <"$d/inputs"
+    while IFS= read -r a || [ -n "$a" ]; do
+        [ -n "$a" ] || continue
+        set -- "$@" "$a"
+    done <"$d/ldlibs.args"
     if ! (cd "$GLIBC_DIR/$sub" && "$CC" "$@") >"$log" 2>&1; then
         rm -f "$so"
         record BUILD-FAIL "$sub/$file" build
@@ -274,7 +319,11 @@ step_link() {
     log="$OUT/logs/$sub/$file.log"
     mkdir -p "$(dirname "$log")"
     set --
-    eval "set -- \"\$@\" $(quoted_lines "$d/inputs")"
+    require_lines_file "$d/inputs"
+    while IFS= read -r f || [ -n "$f" ]; do
+        [ -n "$f" ] || continue
+        set -- "$@" "$f"
+    done <"$d/inputs"
     for f in "$@"; do
         if [ ! -e "$f" ]; then
             echo "missing input $f" >"$log"
@@ -284,8 +333,14 @@ step_link() {
     done
     words_to_lines "$d/ldlink" "$d/ldlink.args" filter_ldflag
     set -- -o "$prog"
-    eval "set -- \"\$@\" $(quoted_lines "$d/ldlink.args")"
-    eval "set -- \"\$@\" $(quoted_lines "$d/inputs")"
+    while IFS= read -r a || [ -n "$a" ]; do
+        [ -n "$a" ] || continue
+        set -- "$@" "$a"
+    done <"$d/ldlink.args"
+    while IFS= read -r a || [ -n "$a" ]; do
+        [ -n "$a" ] || continue
+        set -- "$@" "$a"
+    done <"$d/inputs"
     if ! (cd "$GLIBC_DIR/$sub" && "$CC" "$@") >"$log" 2>&1; then
         rm -f "$prog"
         record BUILD-FAIL "$sub/$file" build
@@ -295,11 +350,16 @@ step_link() {
 # Drop LD_PRELOAD entries that point into the glibc *build* tree (e.g.
 # libc_malloc_debug.so). Those DSOs are incomplete under this harness and
 # only exist to mtrace glibc's own malloc.
+# Reads probe env text from stdin; writes KEY=VALUE lines to stdout (no eval).
 filter_run_env() {
-    # shellcheck disable=SC2086
-    eval "set -- $1"
-    out=
-    for w in "$@"; do
+    mkdir -p "$OUT/tmp"
+    env_words="$(mktemp "$OUT/tmp/env.XXXXXX")"
+    if ! shlex_to_lines /dev/stdin >"$env_words"; then
+        rm -f "$env_words"
+        return 1
+    fi
+    while IFS= read -r w || [ -n "$w" ]; do
+        [ -n "$w" ] || continue
         case "$w" in
             LD_PRELOAD=*)
                 val="${w#LD_PRELOAD=}"
@@ -322,16 +382,19 @@ filter_run_env() {
                 done
                 IFS=$oldifs
                 if [ -n "$keep" ]; then
-                    out="$out LD_PRELOAD=$keep"
+                    printf '%s\n' "LD_PRELOAD=$keep"
                 fi
                 ;;
-            *)
-                out="$out $w"
+            *=*)
+                key="${w%%=*}"
+                case "$key" in
+                    ""|*[!A-Za-z0-9_]*) ;;
+                    *) printf '%s\n' "$w" ;;
+                esac
                 ;;
         esac
-    done
-    # Trim leading space.
-    printf '%s' "${out# }"
+    done <"$env_words"
+    rm -f "$env_words"
 }
 
 step_run() {
@@ -345,8 +408,6 @@ step_run() {
         record BUILD-FAIL "$sub/$file" build
         return 0
     fi
-    envtext="$(filter_run_env "$(cat "$d/env")")"
-    argtext="$(cat "$d/args")"
     kinds=""
     [ -f "$d/kinds" ] && kinds="$(cat "$d/kinds")"
     use_shell_container=0
@@ -355,37 +416,45 @@ step_run() {
             *" tests-container "*) use_shell_container=1 ;;
         esac
     fi
+    mkdir -p "$BUILD/$sub" "$OUT/tmp"
+    env_file="$(mktemp "$BUILD/$sub/$file.run-env.XXXXXX")"
+    args_file="$(mktemp "$BUILD/$sub/$file.run-args.XXXXXX")"
+    : >"$env_file"
+    : >"$args_file"
+    if [ -f "$d/env" ] && [ -s "$d/env" ]; then
+        if ! filter_run_env <"$d/env" >"$env_file"; then
+            echo "failed to parse probe env" >"$log"
+            record FAIL "$sub/$file" run
+            rm -f "$env_file" "$args_file"
+            return 0
+        fi
+    fi
+    # Probe args → one argv per line (shlex), never `eval`.
+    if [ -f "$d/args" ] && [ -s "$d/args" ]; then
+        if ! shlex_to_lines "$d/args" >"$args_file"; then
+            echo "failed to parse probe args" >"$log"
+            record FAIL "$sub/$file" run
+            rm -f "$env_file" "$args_file"
+            return 0
+        fi
+    fi
     # With --enable-hardcoded-path-in-tests, support re-exec tests take a
     # single argv[1] = application path. glibc's probed ARGS still list the
     # ld.so wrapper (or a bare `--`); replace that with the program itself.
+    replace_args_with_prog=0
     case "$file" in
         tst-support_capture_subprocess|tst-support_spawn_wrap)
-            argtext="\"$prog\""
+            replace_args_with_prog=1
             ;;
         *)
-            case "$argtext" in
-                *ld-linux*|*ld.so*|*ld64.so*)
-                    argtext="\"$prog\""
-                    ;;
-            esac
+            if grep -qE 'ld-linux|ld\.so|ld64\.so' "$args_file" 2>/dev/null; then
+                replace_args_with_prog=1
+            fi
             ;;
     esac
-    # One KEY=VALUE per line — never interpolated into an `eval` string.
-    env_file="$(mktemp "$BUILD/$sub/$file.run-env.XXXXXX")"
-    : >"$env_file"
-    # shellcheck disable=SC2086
-    set -- $envtext
-    for tok; do
-        case "$tok" in
-            *=*)
-                key="${tok%%=*}"
-                case "$key" in
-                    ""|*[!A-Za-z0-9_]*) ;;
-                    *) printf '%s\n' "$tok" >>"$env_file" ;;
-                esac
-                ;;
-        esac
-    done
+    if [ "$replace_args_with_prog" -eq 1 ]; then
+        printf '%s\n' "$prog" >"$args_file"
+    fi
     # `tst-arc4random-thread` forks continuously while tens of worker threads
     # draw entropy; purelibc's getrandom-backed arc4random is correct but the
     # default 20s support timeout is tight on busy CI hosts (glibc's own
@@ -413,9 +482,9 @@ step_run() {
     # glibc runs tst-setcontext3 via tst-setcontext3.sh, which supplies a
     # temporary path argument; the binary itself requires argv[1].
     tmp_arg=""
-    if [ -z "$argtext" ] && [ "$file" = "tst-setcontext3" ]; then
+    if [ ! -s "$args_file" ] && [ "$file" = "tst-setcontext3" ]; then
         tmp_arg="$(mktemp "$BUILD/$sub/tst-setcontext3.XXXXXX")"
-        argtext="\"$tmp_arg\""
+        printf '%s\n' "$tmp_arg" >"$args_file"
     fi
     # glibc Rules: `$(objpfx)%.out: %.input $(objpfx)%` runs the program with
     # stdin redirected from `$*.input` when that file exists (vpath-searched).
@@ -437,15 +506,17 @@ step_run() {
         # host `timeout` binary pick up a stub libc.so.6 and die before the
         # test starts.
         cd "$GLIBC_DIR/$sub" || exit 1
-        # Build `timeout … env KEY=VAL… prog args…` as an argv vector so probe
-        # env cannot inject shell metacharacters through `eval`.
+        # Build `timeout … env KEY=VAL… prog args…` as an argv vector — no eval.
         set -- timeout -k 5s "${GLIBC_TEST_TIMEOUT:-600}s" env
         while IFS= read -r line || [ -n "$line" ]; do
             [ -n "$line" ] || continue
             set -- "$@" "$line"
         done <"$env_file"
         set -- "$@" "$prog"
-        eval "set -- \"\$@\" $argtext"
+        while IFS= read -r line || [ -n "$line" ]; do
+            [ -n "$line" ] || continue
+            set -- "$@" "$line"
+        done <"$args_file"
         # tests-container: bind shell-container over `/bin/sh` in a private
         # mount namespace (matches glibc's test-container rootfs so chmod of
         # `_PATH_BSHELL` and the `execing` messages apply to the right binary).
@@ -456,9 +527,9 @@ step_run() {
                 echo 'set -e'
                 echo "mount --bind \"$BUILD/support/shell-container\" /bin/sh"
                 echo "env_file='$env_file'"
+                echo "args_file='$args_file'"
                 echo "prog='$prog'"
                 echo "timeout_s='${GLIBC_TEST_TIMEOUT:-600}'"
-                echo "argtext=$(printf '%s' "$argtext" | sed "s/'/'\\\\''/g; s/^/'/; s/$/'/")"
                 cat <<'EOS'
 set -- timeout -k 5s "${timeout_s}s" env
 while IFS= read -r line || [ -n "$line" ]; do
@@ -466,7 +537,10 @@ while IFS= read -r line || [ -n "$line" ]; do
     set -- "$@" "$line"
 done <"$env_file"
 set -- "$@" "$prog"
-eval "set -- \"\$@\" $argtext"
+while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    set -- "$@" "$line"
+done <"$args_file"
 exec "$@"
 EOS
             } >"$runner"
@@ -488,7 +562,7 @@ EOS
     ) >"$log" 2>&1
     rc=$?
     set -e
-    rm -f "$env_file"
+    rm -f "$env_file" "$args_file"
     [ -n "$tmp_arg" ] && rm -f "$tmp_arg"
     case "$rc" in
         0) record PASS "$sub/$file" run ;;

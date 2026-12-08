@@ -93,6 +93,10 @@ pub unsafe extern "C" fn getentropy(buffer: *mut c_void, length: size_t) -> c_in
         // SAFETY: remaining subslice of `buffer` is writable.
         let n = unsafe { getrandom(buffer.cast::<u8>().add(filled).cast(), length - filled, 0) };
         if n < 0 {
+            let err = get_errno();
+            if err == EINTR || err == EAGAIN {
+                continue;
+            }
             return -1;
         }
         if n == 0 {

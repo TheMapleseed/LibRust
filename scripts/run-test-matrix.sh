@@ -91,7 +91,7 @@ run_one() {
             ;;
         glibc-tests)
             PLATFORM="$platform" PURELIBC_CC_HOST="$compiler" \
-            PURELIBC_DOCKER_PROFILE=glibc \
+            PURELIBC_DOCKER_PROFILE=glibc PURELIBC_HARNESS_HOOKS=1 \
                 ./scripts/in-docker.sh sh scripts/run-glibc-tests.sh >"$log" 2>&1
             rc=$?
             ;;

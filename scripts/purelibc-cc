@@ -298,7 +298,13 @@ if [ "$shared" -eq 1 ]; then
 fi
 
 if [ ! -f "$ARCHIVE" ] || [ "${PURELIBC_REBUILD:-0}" = "1" ]; then
-    cargo build --manifest-path "$ROOT/Cargo.toml" -p purelibc-archive --release
+    # Default archive has no harness-hooks. Glibc-test sets PURELIBC_HARNESS_HOOKS=1.
+    if [ "${PURELIBC_HARNESS_HOOKS:-0}" = "1" ]; then
+        cargo build --manifest-path "$ROOT/Cargo.toml" -p purelibc-archive --release \
+            --features harness-hooks
+    else
+        cargo build --manifest-path "$ROOT/Cargo.toml" -p purelibc-archive --release
+    fi
 fi
 
 # Interposition (glibc semantics): programs may define their own `getenv`, `malloc`,

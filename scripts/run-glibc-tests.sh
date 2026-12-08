@@ -38,8 +38,12 @@ CC="$ROOT/scripts/purelibc-cc"
 STEP="$ROOT/scripts/glibc-test/step.sh"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
 export ROOT GLIBC_DIR BUILD OUT PROBE SHIM CC
+# Harness archive: spawn-wrap needs PURELIBC_SELF_EXE (feature harness-hooks).
+# Production `cargo build -p purelibc-archive` stays hook-free.
+export PURELIBC_HARNESS_HOOKS=1
 
-cargo build --manifest-path "$ROOT/Cargo.toml" -p purelibc-archive --release
+cargo build --manifest-path "$ROOT/Cargo.toml" -p purelibc-archive --release \
+    --features harness-hooks
 
 if [ ! -d "$GLIBC_DIR/.git" ]; then
     echo "==> cloning glibc into $GLIBC_DIR"

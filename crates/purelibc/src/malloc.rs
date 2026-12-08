@@ -20,17 +20,35 @@ pub extern "C" fn mallopt(_param: c_int, _value: c_int) -> c_int {
     1
 }
 
+extern "C" fn muntrace_atexit() {
+    purelibc_alloc::mtrace::stop();
+}
+
 /// Starts allocation tracing (`mtrace(3)`).
 ///
-/// glibc writes an allocation log to the file named by `MALLOC_TRACE` through allocator hooks.
-/// Purelibc has no allocator hooks, so this accepts the call without recording anything. When
-/// `MALLOC_TRACE` is unset (the normal case) glibc's `mtrace` is also a no-op.
+/// Opens the file named by `MALLOC_TRACE` and logs `+/-` records from the
+/// allocator (glibc `mtrace` format). No-op when `MALLOC_TRACE` is unset, as
+/// glibc does. Under secure execution `MALLOC_TRACE` is scrubbed, so this is
+/// also a no-op for setuid. Registers [`muntrace`] via `atexit` like glibc.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub extern "C" fn mtrace() {}
+pub extern "C" fn mtrace() {
+    // SAFETY: literal key; `secure_getenv` returns null under AT_SECURE.
+    let path = unsafe { crate::secure::secure_getenv(c"MALLOC_TRACE".as_ptr()) };
+    if path.is_null() {
+        return;
+    }
+    // SAFETY: `path` is a live environ value (NUL-terminated).
+    if !unsafe { purelibc_alloc::mtrace::start(path) } {
+        return;
+    }
+    let _ = crate::stdlib::atexit(Some(muntrace_atexit));
+}
 
 /// Stops allocation tracing (`muntrace(3)`); see [`mtrace`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub extern "C" fn muntrace() {}
+pub extern "C" fn muntrace() {
+    purelibc_alloc::mtrace::stop();
+}
 
 /// Returns the usable size of a heap block (`malloc_usable_size(3)`).
 ///

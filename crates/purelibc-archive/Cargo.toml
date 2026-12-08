@@ -11,8 +11,14 @@ license.workspace = true
 name = "purelibc_c"
 crate-type = ["staticlib"]
 
+[features]
+default = []
+# Enable only for glibc-test / harness links (PURELIBC_SELF_EXE etc.). Production
+# consumers of libpurelibc_c.a must leave this off.
+harness-hooks = ["purelibc/harness-hooks"]
+
 [dependencies]
-purelibc = { path = "../purelibc", features = ["export-symbols", "crt", "link-warnings", "harness-hooks"] }
+purelibc = { path = "../purelibc", features = ["export-symbols", "crt", "link-warnings"] }
 
 [lints]
 workspace = true

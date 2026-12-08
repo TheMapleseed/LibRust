@@ -99,17 +99,25 @@ step_special() {
             fi
             ;;
         tst-qsort7-mem|tst-qsortx7-mem)
-            # KNOWN DEBT (docs/security-policy.kdl phase4): `mtrace`/`muntrace`
-            # are still stubs and there is no malloc-debug DSO, so a real mtrace
-            # compare is impossible. Do not copy this parent-coupled PASS to
-            # new specials; reclaim honesty after MALLOC_TRACE hooks land.
+            # Real mtrace analysis (glibc malloc/mtrace.pl semantics) on the
+            # parent's MALLOC_TRACE file. Parent must PASS and leave a log.
             parent="${name%-mem}"
-            if grep -q "^PASS $sub/$parent\$" "$OUT/results/run" 2>/dev/null \
-                || grep -q "^PASS $sub/$parent\$" "$OUT/REPORT" 2>/dev/null; then
-                printf 'No memory leaks.\n' >"$out"
+            if ! grep -q "^PASS $sub/$parent\$" "$OUT/results/run" 2>/dev/null \
+                && ! grep -q "^PASS $sub/$parent\$" "$OUT/REPORT" 2>/dev/null; then
+                echo "parent $sub/$parent did not PASS" >>"$log"
+                record FAIL "$sub/$base" run
+                return 0
+            fi
+            trace="$BUILD/$sub/$parent.mtrace"
+            if [ ! -f "$trace" ]; then
+                echo "missing mtrace log $trace" >>"$log"
+                record FAIL "$sub/$base" run
+                return 0
+            fi
+            if python3 "$ROOT/scripts/glibc-test/mtrace_check.py" "$trace" \
+                >"$out" 2>>"$log"; then
                 record PASS "$sub/$base" run
             else
-                echo "parent $sub/$parent did not PASS" >>"$log"
                 record FAIL "$sub/$base" run
             fi
             ;;
@@ -119,9 +127,18 @@ step_special() {
             script="$GLIBC_DIR/scripts/check-installed-headers.sh"
             hdrs_file="$PROBE/$sub/.headers"
             if [ ! -f "$hdrs_file" ] || [ ! -s "$hdrs_file" ]; then
-                : >"$out"
-                record PASS "$sub/$base" run
-                return 0
+                echo "empty header probe list; scanning \$ROOT/include" >>"$log"
+                # shellcheck disable=SC2046
+                set -- $(find "$ROOT/include" -type f -name '*.h' | sort)
+                if [ "$#" -eq 0 ]; then
+                    echo "no purelibc headers found" >>"$log"
+                    record FAIL "$sub/$base" run
+                    return 0
+                fi
+                # Fall through with explicit header paths via a temp list.
+                mkdir -p "$OUT/tmp"
+                hdrs_file="$(mktemp "$OUT/tmp/headers.XXXXXX")"
+                printf '%s\n' "$@" | sed "s|^$ROOT/include/||" >"$hdrs_file"
             fi
             compiler="gcc"
             [ "$lang" = "c++" ] && compiler="g++"

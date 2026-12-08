@@ -8,8 +8,8 @@
 #
 # PURELIBC_DOCKER_PROFILE selects the privilege tier (see docs/security-policy.kdl):
 #   default      SYS_ADMIN only (check.sh, cargo test, libc-test namespaces)
-#   glibc        SYS_ADMIN + SYS_TIME + /dev/fuse device (run-glibc-tests.sh)
-#   privileged   full --privileged last resort when the fuse device cgroup EPERMs
+#   glibc        SYS_ADMIN + SYS_TIME + fuse device cgroup (no --privileged)
+#   privileged   explicit full --privileged (opt-in only)
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -34,39 +34,67 @@ fi
 
 # CAP_SYS_ADMIN: mount namespaces / pivot_root (libc-test, container tests).
 # CAP_SYS_TIME: glibc tst-clock_settime / tst-settimeofday (host CLOCK_REALTIME).
-# /dev/fuse: support/tst-support_fuse; prefer --device over --privileged.
+# fuse cgroup rule: allow mknod/open of /dev/fuse (10:229) without --privileged.
 # seccomp=unconfined: retained until a profile proves default seccomp is safe
 # for the sandbox / obscure-syscall coverage in check.sh.
-DOCKER_OPTS=
 case "$PROFILE" in
     default)
-        DOCKER_OPTS="--cap-add=SYS_ADMIN --security-opt=seccomp=unconfined"
+        exec docker run --rm --platform "$PLATFORM" \
+            --cap-add=SYS_ADMIN \
+            --security-opt=seccomp=unconfined \
+            -v "$ROOT":/work \
+            -v purelibc-cargo-home:/usr/local/cargo/registry \
+            -v "purelibc-target-$ARCH_TAG":/cargo-target \
+            -e CARGO_TARGET_DIR=/cargo-target \
+            -e PURELIBC_HARNESS_HOOKS \
+            -w /work \
+            "$IMAGE" "$@"
         ;;
     glibc)
-        # Prefer least privilege + host fuse device. OrbStack/macOS hosts often
-        # have no `/dev/fuse`; a container-local mknod still gets EPERM on open
-        # without the fuse device cgroup, so fall back to --privileged only then.
+        # Least privilege + fuse chardev cgroup (10:229). Host --device when present.
         if [ -e /dev/fuse ]; then
-            DOCKER_OPTS="--cap-add=SYS_ADMIN --cap-add=SYS_TIME --device=/dev/fuse --security-opt=seccomp=unconfined"
+            exec docker run --rm --platform "$PLATFORM" \
+                --cap-add=SYS_ADMIN \
+                --cap-add=SYS_TIME \
+                --device-cgroup-rule="c 10:229 rwm" \
+                --device=/dev/fuse \
+                --security-opt=seccomp=unconfined \
+                -v "$ROOT":/work \
+                -v purelibc-cargo-home:/usr/local/cargo/registry \
+                -v "purelibc-target-$ARCH_TAG":/cargo-target \
+                -e CARGO_TARGET_DIR=/cargo-target \
+                -e PURELIBC_HARNESS_HOOKS \
+                -w /work \
+                "$IMAGE" "$@"
         else
-            echo "in-docker.sh: no host /dev/fuse; using --privileged for glibc fuse tests" >&2
-            DOCKER_OPTS="--privileged --security-opt=seccomp=unconfined"
+            exec docker run --rm --platform "$PLATFORM" \
+                --cap-add=SYS_ADMIN \
+                --cap-add=SYS_TIME \
+                --device-cgroup-rule="c 10:229 rwm" \
+                --security-opt=seccomp=unconfined \
+                -v "$ROOT":/work \
+                -v purelibc-cargo-home:/usr/local/cargo/registry \
+                -v "purelibc-target-$ARCH_TAG":/cargo-target \
+                -e CARGO_TARGET_DIR=/cargo-target \
+                -e PURELIBC_HARNESS_HOOKS \
+                -w /work \
+                "$IMAGE" "$@"
         fi
         ;;
-    privileged|fuse)
-        DOCKER_OPTS="--privileged --security-opt=seccomp=unconfined"
+    privileged)
+        exec docker run --rm --platform "$PLATFORM" \
+            --privileged \
+            --security-opt=seccomp=unconfined \
+            -v "$ROOT":/work \
+            -v purelibc-cargo-home:/usr/local/cargo/registry \
+            -v "purelibc-target-$ARCH_TAG":/cargo-target \
+            -e CARGO_TARGET_DIR=/cargo-target \
+            -e PURELIBC_HARNESS_HOOKS \
+            -w /work \
+            "$IMAGE" "$@"
         ;;
     *)
         echo "in-docker.sh: unknown PURELIBC_DOCKER_PROFILE='$PROFILE' (default|glibc|privileged)" >&2
         exit 2
         ;;
 esac
-
-# shellcheck disable=SC2086
-exec docker run --rm --platform "$PLATFORM" $DOCKER_OPTS \
-    -v "$ROOT":/work \
-    -v purelibc-cargo-home:/usr/local/cargo/registry \
-    -v "purelibc-target-$ARCH_TAG":/cargo-target \
-    -e CARGO_TARGET_DIR=/cargo-target \
-    -w /work \
-    "$IMAGE" "$@"
