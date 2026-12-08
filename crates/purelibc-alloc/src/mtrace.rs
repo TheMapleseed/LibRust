@@ -14,7 +14,7 @@ use core::ffi::{c_char, c_int};
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use pure_syscall::{nr, syscall1, syscall3, syscall4};
-use purelibc_core::fcntl::{AT_FDCWD, O_CREAT, O_TRUNC, O_WRONLY};
+use purelibc_core::fcntl::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_NOFOLLOW, O_TRUNC, O_WRONLY};
 
 static TRACE_FD: AtomicI32 = AtomicI32::new(-1);
 
@@ -67,13 +67,16 @@ fn hex_usize(mut v: usize, out: &mut [u8]) -> usize {
 pub unsafe fn start(path: *const c_char) -> bool {
     stop();
     // SAFETY: caller provides a NUL-terminated path; `openat(AT_FDCWD, …)`.
+    // `O_NOFOLLOW` refuses symlink clobber of an existing path component;
+    // `O_CLOEXEC` keeps the trace fd out of accidental exec inheritance.
     let fd = unsafe {
         syscall4(
             nr::OPENAT,
             AT_FDCWD as isize as usize,
             path as usize,
-            (O_WRONLY | O_CREAT | O_TRUNC) as usize,
-            0o644,
+            (O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC) as usize,
+            // Owner-only: trace lines include raw heap pointers.
+            0o600,
         )
     };
     if fd < 0 {

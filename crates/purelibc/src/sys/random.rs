@@ -26,13 +26,13 @@ pub unsafe extern "C" fn getrandom(buf: *mut c_void, buflen: size_t, flags: c_ui
     crate::ret_ssize(raw)
 }
 
-/// Fills `out` with cryptographically strong random bytes or aborts.
+/// Fills `out` with cryptographically strong random bytes.
 ///
-/// Retries on `EINTR` / `EAGAIN`. Hard failure (other errno, or a zero-length
-/// read) fail-closes: never zero-fills a CSPRNG buffer for the caller.
-pub(crate) fn fill_exact_or_abort(out: &mut [u8]) {
+/// Retries on `EINTR` / `EAGAIN`. Returns `false` on hard failure (other errno
+/// or a zero-length read) without zero-filling the buffer for the caller.
+pub(crate) fn fill_exact(out: &mut [u8]) -> bool {
     if out.is_empty() {
-        return;
+        return true;
     }
     let mut done = 0usize;
     while done < out.len() {
@@ -53,19 +53,33 @@ pub(crate) fn fill_exact_or_abort(out: &mut [u8]) {
             if err == EINTR || err == EAGAIN {
                 continue;
             }
+            return false;
         }
-        let msg = b"*** purelibc: getrandom failed for CSPRNG buffer ***\n";
-        // SAFETY: write(2) to stderr with a static message buffer.
-        let _ = unsafe {
-            pure_syscall::syscall3(
-                pure_syscall::nr::WRITE,
-                2,
-                msg.as_ptr() as usize,
-                msg.len(),
-            )
-        };
-        crate::stdlib::abort();
+        // Zero-length success is not useful entropy — fail closed.
+        return false;
     }
+    true
+}
+
+/// Fills `out` with cryptographically strong random bytes or aborts.
+///
+/// Retries on `EINTR` / `EAGAIN`. Hard failure fail-closes: never zero-fills a
+/// CSPRNG buffer for the caller.
+pub(crate) fn fill_exact_or_abort(out: &mut [u8]) {
+    if fill_exact(out) {
+        return;
+    }
+    let msg = b"*** purelibc: getrandom failed for CSPRNG buffer ***\n";
+    // SAFETY: write(2) to stderr with a static message buffer.
+    let _ = unsafe {
+        pure_syscall::syscall3(
+            pure_syscall::nr::WRITE,
+            2,
+            msg.as_ptr() as usize,
+            msg.len(),
+        )
+    };
+    crate::stdlib::abort();
 }
 
 /// Fills `buffer` with `length` cryptographically strong random bytes (`getentropy(3)`).

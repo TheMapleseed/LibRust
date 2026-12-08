@@ -3145,11 +3145,8 @@ fn format_tmp_name(dir: &[u8], pfx: &[u8], entropy: u64, dst: &mut [u8]) -> usiz
 /// Mixes kernel entropy with a local sequence for unpredictable temp names.
 fn tmp_name_entropy() -> Option<u64> {
     let mut rnd = [0u8; 8];
-    // SAFETY: `rnd` is a writable stack buffer.
-    let n = unsafe { crate::sys::random::getrandom(rnd.as_mut_ptr().cast(), rnd.len(), 0) };
     let seq = u64::from(TMPNAM_SEQ.fetch_add(1, Ordering::Relaxed));
-    // Signed: `-1` must not cast to `usize::MAX` and look like success.
-    if n >= rnd.len() as isize {
+    if crate::sys::random::fill_exact(&mut rnd) {
         Some(u64::from_ne_bytes(rnd) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15))
     } else {
         // Fail closed: predictable names worsen the inherent `tmpnam` TOCTOU race.

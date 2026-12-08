@@ -17,7 +17,7 @@ use purelibc_core::string::{
     strverscmp_bytes, write_unknown,
 };
 
-use crate::errno::{EINVAL, ERANGE};
+use crate::errno::{EINVAL, ENOMEM, ERANGE, set_errno};
 use crate::ffi::{SyncCell, cstr_mut, slice_from};
 use crate::malloc::malloc;
 use crate::types::size_t;
@@ -410,7 +410,7 @@ pub unsafe extern "C" fn strncmp(a: *const c_char, b: *const c_char, n: size_t) 
 /// Digraphs used by the glibc `bug-strcoll2` locales:
 /// - `cs_CZ*`: `ch`/`CH`/`Ch`/`cH` sorts as a letter after `h`
 /// - `da_DK*`: `aa`/`AA`/`Aa`/`aA` sorts as Å (after `z`)
-fn collate_weight(bytes: &[u8], i: usize, locale: &[u8]) -> Option<(u32, usize)> {
+pub(crate) fn collate_weight(bytes: &[u8], i: usize, locale: &[u8]) -> Option<(u32, usize)> {
     let b = *bytes.get(i)?;
     let next = bytes.get(i + 1).copied();
     let lower = |c: u8| c.to_ascii_lowercase();
@@ -431,7 +431,7 @@ fn collate_weight(bytes: &[u8], i: usize, locale: &[u8]) -> Option<(u32, usize)>
     Some((u32::from(lower(b)), 1))
 }
 
-fn strcoll_bytes(a: &[u8], b: &[u8], locale: &[u8]) -> c_int {
+pub(crate) fn strcoll_bytes(a: &[u8], b: &[u8], locale: &[u8]) -> c_int {
     let mut ia = 0usize;
     let mut ib = 0usize;
     loop {
@@ -859,7 +859,11 @@ pub unsafe extern "C" fn strdup(s: *const c_char) -> *mut c_char {
 pub unsafe extern "C" fn strndup(s: *const c_char, n: size_t) -> *mut c_char {
     // SAFETY: `s` is readable up to NUL or `n` bytes.
     let len = unsafe { strnlen(s, n) };
-    let dup = malloc(len + 1).cast::<c_char>();
+    let Some(bytes) = len.checked_add(1) else {
+        set_errno(ENOMEM);
+        return null_mut();
+    };
+    let dup = malloc(bytes).cast::<c_char>();
     if !dup.is_null() {
         // SAFETY: `dup` has `len + 1` writable bytes.
         unsafe {
@@ -1686,11 +1690,15 @@ pub unsafe extern "C" fn __strcat_chk(
     src: *const c_char,
     destlen: size_t,
 ) -> *mut c_char {
-    // SAFETY: `dest` is NUL-terminated.
-    let dlen = unsafe { strlen(dest) };
+    // Bound the destination scan to `destlen` so a missing NUL cannot over-read.
+    // SAFETY: `dest` is readable for `destlen` bytes.
+    let dlen = unsafe { strnlen(dest, destlen) };
+    if dlen == destlen {
+        fortify_chk_fail();
+    }
     // SAFETY: `src` is NUL-terminated.
     let slen = unsafe { strlen(src) };
-    if dlen >= destlen || slen.saturating_add(1) > destlen - dlen {
+    if slen.saturating_add(1) > destlen - dlen {
         fortify_chk_fail();
     }
     // SAFETY: fits in remaining capacity.
@@ -1709,12 +1717,16 @@ pub unsafe extern "C" fn __strncat_chk(
     n: size_t,
     destlen: size_t,
 ) -> *mut c_char {
-    // SAFETY: `dest` is NUL-terminated within `destlen`.
-    let dlen = unsafe { strlen(dest) };
+    // Bound the destination scan to `destlen` so a missing NUL cannot over-read.
+    // SAFETY: `dest` is readable for `destlen` bytes.
+    let dlen = unsafe { strnlen(dest, destlen) };
+    if dlen == destlen {
+        fortify_chk_fail();
+    }
     // Match glibc: only the bytes actually appended (`strnlen(src, n)`) count.
     // SAFETY: `src` is readable for at most `n` bytes (or until NUL).
     let slen = unsafe { strnlen(src, n) };
-    if dlen >= destlen || slen.saturating_add(1) > destlen - dlen {
+    if slen.saturating_add(1) > destlen - dlen {
         fortify_chk_fail();
     }
     // SAFETY: fits in remaining capacity.

@@ -11,7 +11,7 @@ use crate::arpa::inet::htons;
 use crate::errno::{EADDRINUSE, EINVAL, EMSGSIZE, ENOSYS, get_errno, set_errno};
 use crate::netinet::in_::{in_addr, sockaddr_in};
 use crate::poll::{POLLIN, poll, pollfd};
-use crate::sys::random::getrandom;
+use crate::sync::SpinLock;
 use crate::sys::socket::{AF_INET, SOCK_CLOEXEC, SOCK_DGRAM, bind, connect, recv, send, socket};
 use crate::types::{size_t, socklen_t};
 use crate::unistd::close;
@@ -138,10 +138,27 @@ pub static mut _res: __res_state = __res_state::empty();
 /// Backing storage for `_res.dnsrch` / `defdname` search strings.
 static mut SEARCH_BUFS: [[u8; 256]; MAXDNSRCH] = [[0; 256]; MAXDNSRCH];
 
+/// Serializes libc-internal `_res` / `SEARCH_BUFS` updates and snapshots.
+///
+/// External programs may still mutate the exported `_res` object through the
+/// pointer from [`__res_state`]; this lock only closes races among purelibc's
+/// own resolver entry points (matching the practical glibc global-`_res` model
+/// without inventing a new thread-local ABI here).
+static RES_LOCK: SpinLock<()> = SpinLock::new(());
+
 /// Returns pointer to current thread's resolver state (`__res_state(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn __res_state() -> *mut __res_state {
     core::ptr::addr_of_mut!(_res)
+}
+
+fn res_ensure_init_locked() {
+    // SAFETY: caller holds `RES_LOCK`.
+    unsafe {
+        if (_res.options & RES_INIT) == 0 {
+            res_init_unlocked();
+        }
+    }
 }
 
 fn parse_ipv4(s: &[u8]) -> Option<u32> {
@@ -178,8 +195,14 @@ fn parse_ipv4(s: &[u8]) -> Option<u32> {
 /// Initializes resolver configuration from `/etc/resolv.conf` (`res_init(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn res_init() -> c_int {
+    let _guard = RES_LOCK.lock();
+    res_init_unlocked()
+}
+
+/// Body of [`res_init`]; caller must hold [`RES_LOCK`].
+fn res_init_unlocked() -> c_int {
     let st = core::ptr::addr_of_mut!(_res);
-    // SAFETY: `_res` is initialized on startup/call.
+    // SAFETY: `_res` is initialized on startup/call; `RES_LOCK` is held.
     unsafe {
         (*st).retrans = 5;
         (*st).retry = 2;
@@ -388,10 +411,7 @@ pub unsafe extern "C" fn dn_comp(
 
 fn random_txid() -> Option<u16> {
     let mut b = [0u8; 2];
-    // SAFETY: stack buffer for `getrandom`.
-    let n = unsafe { getrandom(b.as_mut_ptr().cast(), b.len() as size_t, 0) };
-    // Signed: `-1` from `getrandom` must fail closed (not cast to `usize::MAX`).
-    if n >= 2 {
+    if crate::sys::random::fill_exact(&mut b) {
         Some(u16::from_ne_bytes(b))
     } else {
         // Fail closed: predictable TXIDs enable Kaminsky spoofing.
@@ -448,10 +468,7 @@ fn dns_question_matches(
 
 fn ephemeral_sport() -> Option<u16> {
     let mut b = [0u8; 2];
-    // SAFETY: stack buffer for `getrandom`.
-    let n = unsafe { getrandom(b.as_mut_ptr().cast(), b.len() as size_t, 0) };
-    // Signed: `-1` must fail closed.
-    if n < 2 {
+    if !crate::sys::random::fill_exact(&mut b) {
         return None;
     }
     let v = u16::from_ne_bytes(b);
@@ -523,20 +540,22 @@ pub unsafe extern "C" fn res_mkquery(
         set_errno(EINVAL);
         return -1;
     }
-    // SAFETY: `_res` read.
-    let recurse = unsafe {
-        if (_res.options & RES_INIT) == 0 {
-            res_init();
-        }
-        (_res.options & 0x40) != 0
+    let recurse = {
+        let _guard = RES_LOCK.lock();
+        res_ensure_init_locked();
+        // SAFETY: `RES_LOCK` held while reading `_res.options`.
+        unsafe { (_res.options & 0x40) != 0 }
     };
     let Some(id) = random_txid() else {
         set_errno(crate::errno::EAGAIN);
         return -1;
     };
-    // SAFETY: publish last id for ABI observers of `_res.id`.
-    unsafe {
-        _res.id = id;
+    {
+        let _guard = RES_LOCK.lock();
+        // SAFETY: publish last id for ABI observers of `_res.id`.
+        unsafe {
+            _res.id = id;
+        }
     }
     // SAFETY: `buf` is writable for `buflen` bytes.
     let out = unsafe { core::slice::from_raw_parts_mut(buf, buflen as usize) };
@@ -578,26 +597,26 @@ pub unsafe extern "C" fn res_send(
         set_errno(EINVAL);
         return -1;
     }
-    // SAFETY: check/init `_res`.
-    unsafe {
-        if (_res.options & RES_INIT) == 0 {
-            res_init();
-        }
-    }
-    // SAFETY: reading `_res`.
-    let (nscount, retrans) = unsafe { (_res.nscount as usize, _res.retrans.max(1) * 1000) };
-    let ns_len = nscount.min(MAXNS);
     let mut ns_copy = [sockaddr_in {
         sin_family: 0,
         sin_port: 0,
         sin_addr: in_addr { s_addr: 0 },
         sin_zero: [0; 8],
     }; MAXNS];
-    // SAFETY: reading `ns_len <= MAXNS` entries of `_res.nsaddr_list` via raw pointer.
-    unsafe {
-        let ptr = (&raw const _res.nsaddr_list).cast::<sockaddr_in>();
-        core::ptr::copy_nonoverlapping(ptr, ns_copy.as_mut_ptr(), ns_len);
-    }
+    let (ns_len, retrans) = {
+        let _guard = RES_LOCK.lock();
+        res_ensure_init_locked();
+        // SAFETY: reading `_res` under `RES_LOCK`.
+        let (nscount, retrans) =
+            unsafe { (_res.nscount as usize, _res.retrans.max(1) * 1000) };
+        let ns_len = nscount.min(MAXNS);
+        // SAFETY: reading `ns_len <= MAXNS` entries of `_res.nsaddr_list`.
+        unsafe {
+            let ptr = (&raw const _res.nsaddr_list).cast::<sockaddr_in>();
+            core::ptr::copy_nonoverlapping(ptr, ns_copy.as_mut_ptr(), ns_len);
+        }
+        (ns_len, retrans)
+    };
     // SAFETY: `msglen >= 12` checked above.
     let expected_id = u16::from_be_bytes(unsafe { [*msg, *msg.add(1)] });
     for &ns in &ns_copy[..ns_len] {
@@ -735,19 +754,35 @@ pub unsafe extern "C" fn res_search(
         set_errno(EINVAL);
         return -1;
     }
-    // SAFETY: ensure `_res` is initialized (search list / ndots).
-    unsafe {
-        if (_res.options & RES_INIT) == 0 {
-            res_init();
-        }
-    }
     // SAFETY: `dname` is NUL-terminated.
     let name = unsafe { CStr::from_ptr(dname) }.to_bytes();
     let dots = name.iter().filter(|&&b| b == b'.').count();
-    // SAFETY: reading `_res` after `res_init` (single-threaded resolver use).
-    let ndots = unsafe { (_res.ndots_nsort & 0x0f) as usize };
     let trailing_dot = name.last() == Some(&b'.');
-    let try_as_is = trailing_dot || dots >= ndots;
+    // Snapshot search domains under the lock so concurrent `res_init` cannot
+    // rewrite `SEARCH_BUFS` while we walk the list.
+    let mut search_bufs = [[0u8; 256]; MAXDNSRCH];
+    let mut search_count = 0usize;
+    let try_as_is = {
+        let _guard = RES_LOCK.lock();
+        res_ensure_init_locked();
+        // SAFETY: reading `_res` under `RES_LOCK`.
+        let ndots = unsafe { (_res.ndots_nsort & 0x0f) as usize };
+        let try_as_is = trailing_dot || dots >= ndots;
+        // SAFETY: `_res.dnsrch` entries are null or NUL-terminated from init.
+        let search = unsafe { _res.dnsrch };
+        for &dom in search.iter() {
+            if dom.is_null() || search_count >= MAXDNSRCH {
+                break;
+            }
+            // SAFETY: domain entry is NUL-terminated when set by `res_init`.
+            let bytes = unsafe { CStr::from_ptr(dom) }.to_bytes();
+            let n = bytes.len().min(255);
+            search_bufs[search_count][..n].copy_from_slice(&bytes[..n]);
+            search_bufs[search_count][n] = 0;
+            search_count += 1;
+        }
+        try_as_is
+    };
     if try_as_is {
         // SAFETY: same contract as `res_query`.
         let rc = unsafe { res_query(dname, class_val, type_val, answer, anslen) };
@@ -758,15 +793,11 @@ pub unsafe extern "C" fn res_search(
             return rc;
         }
     }
-    // Search list: append each `dnsrch` domain.
+    // Search list: append each snapshotted domain.
     let mut last_err = -1;
-    // SAFETY: `_res.dnsrch` entries are null or NUL-terminated from `res_init`.
-    let search = unsafe { _res.dnsrch };
-    for &dom in search.iter() {
-        if dom.is_null() {
-            break;
-        }
-        // SAFETY: domain entry is NUL-terminated when set by `res_init`.
+    for buf in search_bufs.iter().take(search_count) {
+        let dom = buf.as_ptr().cast::<c_char>();
+        // SAFETY: `dom` is a NUL-terminated local snapshot.
         let rc = unsafe { res_querydomain(dname, dom, class_val, type_val, answer, anslen) };
         if rc >= 0 {
             return rc;
@@ -958,12 +989,14 @@ pub unsafe extern "C" fn res_ninit(state: res_state) -> c_int {
         set_errno(EINVAL);
         return -1;
     }
-    // SAFETY: initialize via the global path then copy into `state`.
-    let rc = res_init();
+    // Initialize and copy under one critical section so `state` cannot observe a
+    // half-updated global `_res`.
+    let _guard = RES_LOCK.lock();
+    let rc = res_init_unlocked();
     if rc != 0 {
         return rc;
     }
-    // SAFETY: both sides are live `__res_state` objects.
+    // SAFETY: both sides are live `__res_state` objects; `RES_LOCK` is held.
     unsafe {
         *state = _res;
     }

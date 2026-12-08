@@ -1087,7 +1087,11 @@ pub unsafe extern "C" fn clock_settime(clk_id: clockid_t, tp: *const timespec) -
 /// `when` must point to a readable `time_t`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn stime(when: *const time_t) -> c_int {
-    // SAFETY: the caller guarantees `when` is readable.
+    if when.is_null() {
+        set_errno(EFAULT);
+        return -1;
+    }
+    // SAFETY: non-null `when` is readable per `stime(2)` / caller contract.
     let tv_sec = unsafe { *when };
     let ts = timespec { tv_sec, tv_nsec: 0 };
     // SAFETY: `ts` is a readable `struct timespec`.

@@ -10,9 +10,19 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-ARCHIVE="$TARGET_DIR/release/libpurelibc_c.a"
 INCLUDE_DIR="$ROOT/include"
 SELF_BASE="$(basename "$0")"
+# Distinct feature stamps so a harness-hooks `.a` is never reused for production
+# links (and vice versa) without an explicit rebuild.
+if [ "${PURELIBC_HARNESS_HOOKS:-0}" = "1" ]; then
+    ARCHIVE_FEATURE="harness-hooks"
+    ARCHIVE_FEATURES="--features harness-hooks"
+else
+    ARCHIVE_FEATURE="default"
+    ARCHIVE_FEATURES=""
+fi
+ARCHIVE="$TARGET_DIR/release/libpurelibc_c.a"
+ARCHIVE_STAMP="$TARGET_DIR/release/.purelibc-archive.features"
 
 pick_cc() {
     if [ -n "${PURELIBC_CC_HOST:-}" ]; then
@@ -297,14 +307,14 @@ if [ "$shared" -eq 1 ]; then
     exit $?
 fi
 
-if [ ! -f "$ARCHIVE" ] || [ "${PURELIBC_REBUILD:-0}" = "1" ]; then
-    # Default archive has no harness-hooks. Glibc-test sets PURELIBC_HARNESS_HOOKS=1.
-    if [ "${PURELIBC_HARNESS_HOOKS:-0}" = "1" ]; then
-        cargo build --manifest-path "$ROOT/Cargo.toml" -p purelibc-archive --release \
-            --features harness-hooks
-    else
-        cargo build --manifest-path "$ROOT/Cargo.toml" -p purelibc-archive --release
-    fi
+ARCHIVE_HAVE="$(cat "$ARCHIVE_STAMP" 2>/dev/null || true)"
+if [ ! -f "$ARCHIVE" ] \
+    || [ "$ARCHIVE_HAVE" != "$ARCHIVE_FEATURE" ] \
+    || [ "${PURELIBC_REBUILD:-0}" = "1" ]; then
+    # shellcheck disable=SC2086
+    cargo build --manifest-path "$ROOT/Cargo.toml" -p purelibc-archive --release \
+        $ARCHIVE_FEATURES
+    printf '%s\n' "$ARCHIVE_FEATURE" >"$ARCHIVE_STAMP"
 fi
 
 # Interposition (glibc semantics): programs may define their own `getenv`, `malloc`,

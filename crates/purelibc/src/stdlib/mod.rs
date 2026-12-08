@@ -1535,9 +1535,7 @@ pub unsafe extern "C" fn memalignment(ptr: *const core::ffi::c_void) -> size_t {
 fn fill_temp_suffix(buf: &mut [u8], attempt: u64) -> bool {
     const ALPHA: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut rnd = [0u8; 6];
-    // SAFETY: `rnd` is writable for 6 bytes.
-    let n = unsafe { crate::sys::random::getrandom(rnd.as_mut_ptr().cast(), 6, 0) };
-    if n < 6 {
+    if !crate::sys::random::fill_exact(&mut rnd) {
         // Fail closed: do not derive a predictable suffix from `attempt` alone.
         return false;
     }

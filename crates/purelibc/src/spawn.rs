@@ -953,9 +953,22 @@ unsafe fn child_setup(
                         )
                     })? as c_int;
                     if opened != fd {
+                        // POSIX: `O_CLOEXEC` in `oflag` must survive relocation onto `fd`.
+                        // `dup3(..., 0)` would clear `FD_CLOEXEC` and leak the descriptor
+                        // across a later `exec`.
+                        let dup_flags = if oflag & O_CLOEXEC != 0 {
+                            O_CLOEXEC
+                        } else {
+                            0
+                        };
                         // SAFETY: `dup3` takes no pointer arguments.
                         errno.check(unsafe {
-                            syscall3(nr::DUP3, opened as usize, fd as usize, 0)
+                            syscall3(
+                                nr::DUP3,
+                                opened as usize,
+                                fd as usize,
+                                dup_flags as usize,
+                            )
                         })?;
                         errno.check(raw_close(opened))?;
                     }

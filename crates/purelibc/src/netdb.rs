@@ -25,7 +25,6 @@ use crate::net::if_::{IF_NAMESIZE, if_indextoname, if_nametoindex};
 use crate::netinet::in_::{in_addr, in6_addr, sockaddr_in, sockaddr_in6};
 use crate::poll::{POLLIN, poll, pollfd};
 use crate::sync::SpinLock;
-use crate::sys::random::getrandom;
 use crate::sys::socket::{SOCK_CLOEXEC, bind, connect, recv, sa_family_t, send, sockaddr, socket};
 use crate::types::{size_t, socklen_t};
 use crate::unistd::close;
@@ -197,11 +196,7 @@ fn is_localhost_ascii(name: &[u8]) -> bool {
 #[allow(clippy::undocumented_unsafe_blocks)]
 fn ephemeral_port() -> Option<u16> {
     let mut b = [0u8; 2];
-    // SAFETY: stack buffer.
-    let n = unsafe { getrandom(b.as_mut_ptr().cast(), b.len() as size_t, 0) };
-    // Signed: `getrandom` returns `-1` on error; `(n as usize) < 2` would treat
-    // that as success (`usize::MAX`) and proceed with a zeroed buffer.
-    if n < 2 {
+    if !crate::sys::random::fill_exact(&mut b) {
         // Fail closed: a fixed fallback port weakens Kaminsky mitigation.
         return None;
     }
@@ -612,10 +607,7 @@ fn query_dns_nameservers(
     // Independent random transaction IDs per query (A and AAAA are uncorrelated).
     // Fail closed if the kernel cannot provide entropy.
     let mut id_bytes = [0u8; 4];
-    // SAFETY: `id_bytes` is a writable stack buffer.
-    let n = unsafe { getrandom(id_bytes.as_mut_ptr().cast(), id_bytes.len() as size_t, 0) };
-    // Signed compare so `-1` (error) fails closed instead of casting to `usize::MAX`.
-    if n < id_bytes.len() as isize {
+    if !crate::sys::random::fill_exact(&mut id_bytes) {
         return EAI_AGAIN;
     }
     let mut a_id = u16::from_ne_bytes([id_bytes[0], id_bytes[1]]);

@@ -11,7 +11,10 @@ use crate::errno::{
     EACCES, EAGAIN, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, ENOSYS, ENOTTY, ERANGE,
     get_errno, set_errno,
 };
-use crate::fcntl::{AT_FDCWD, AT_REMOVEDIR, F_GETLK, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK, fcntl};
+use crate::fcntl::{
+    AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, F_GETLK, F_SETLK,
+    F_SETLKW, F_UNLCK, F_WRLCK, O_CLOEXEC, O_NOFOLLOW, O_PATH, fcntl,
+};
 use crate::ffi::{SyncCell, cstr};
 use crate::signal::SIGCHLD;
 use crate::sys::auxv::{AT_MINSIGSTKSZ, AT_PAGESZ, getauxval};
@@ -1082,7 +1085,17 @@ pub unsafe extern "C" fn readlink(
     unsafe { readlinkat(AT_FDCWD, pathname, buf, bufsiz) }
 }
 
+/// Flags that `faccessat(3)` / `faccessat2(2)` accept on Linux.
+const FACCESSAT_FLAGS: c_int = AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
+
 /// Checks file accessibility relative to `dirfd`.
+///
+/// Uses `faccessat2(2)` so `AT_EACCESS` / `AT_SYMLINK_NOFOLLOW` / `AT_EMPTY_PATH`
+/// are honoured. On kernels without that syscall, falls back carefully: plain
+/// checks use `faccessat(2)`; `AT_SYMLINK_NOFOLLOW` is emulated with
+/// `O_PATH|O_NOFOLLOW`; remaining flag-only cases keep the historical
+/// `faccessat(2)` path (which ignores flags) rather than inventing new
+/// credential switching.
 ///
 /// # Safety
 ///
@@ -1094,6 +1107,105 @@ pub unsafe extern "C" fn faccessat(
     mode: c_int,
     flags: c_int,
 ) -> c_int {
+    if flags & !FACCESSAT_FLAGS != 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: kernel validates `pathname`.
+    let raw = unsafe {
+        syscall4(
+            nr::FACCESSAT2,
+            dirfd as usize,
+            pathname as usize,
+            mode as usize,
+            flags as usize,
+        )
+    };
+    if raw != -(ENOSYS as isize) {
+        return crate::ret_c_int(raw);
+    }
+    if flags == 0 {
+        // SAFETY: kernel validates `pathname`; flags ignored by design here.
+        let raw = unsafe {
+            syscall4(
+                nr::FACCESSAT,
+                dirfd as usize,
+                pathname as usize,
+                mode as usize,
+                0,
+            )
+        };
+        return crate::ret_c_int(raw);
+    }
+    // SAFETY: same caller contract on `pathname`.
+    unsafe { faccessat_fallback(dirfd, pathname, mode, flags) }
+}
+
+/// Emulate flagged `faccessat` on kernels that lack `faccessat2`.
+///
+/// # Safety
+///
+/// `pathname` must be a readable NUL-terminated C string.
+unsafe fn faccessat_fallback(
+    dirfd: c_int,
+    pathname: *const c_char,
+    mode: c_int,
+    flags: c_int,
+) -> c_int {
+    let empty_path = flags & AT_EMPTY_PATH != 0
+        && !pathname.is_null()
+        // SAFETY: `pathname` is NUL-terminated per caller contract.
+        && unsafe { *pathname } == 0;
+    if empty_path {
+        if dirfd < 0 {
+            set_errno(EINVAL);
+            return -1;
+        }
+        let name = purelibc_core::fcntl::FdFilename::new(dirfd as u32);
+        // SAFETY: `name` is a NUL-terminated `/proc/self/fd/<dirfd>` path.
+        let raw = unsafe {
+            syscall4(
+                nr::FACCESSAT,
+                AT_FDCWD as usize,
+                name.as_c_str().as_ptr() as usize,
+                mode as usize,
+                0,
+            )
+        };
+        return crate::ret_c_int(raw);
+    }
+
+    if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        // SAFETY: open the final component without following a trailing symlink.
+        let pathfd = unsafe {
+            crate::fcntl::openat_raw(
+                dirfd,
+                pathname,
+                O_PATH | O_NOFOLLOW | O_CLOEXEC,
+                0,
+            )
+        };
+        if pathfd < 0 {
+            return -1;
+        }
+        let name = purelibc_core::fcntl::FdFilename::new(pathfd as u32);
+        // SAFETY: `name` is a NUL-terminated `/proc/self/fd/<pathfd>` path.
+        let raw = unsafe {
+            syscall4(
+                nr::FACCESSAT,
+                AT_FDCWD as usize,
+                name.as_c_str().as_ptr() as usize,
+                mode as usize,
+                0,
+            )
+        };
+        // SAFETY: `pathfd` was opened above; preserve `errno` from the access check.
+        let _ = unsafe { syscall1(nr::CLOSE, pathfd as usize) };
+        return crate::ret_c_int(raw);
+    }
+
+    // `AT_EACCESS` alone (or other residual): old `faccessat` ignores flags.
+    // Prefer that historical behaviour over inventing setuid credential switches.
     // SAFETY: kernel validates `pathname`.
     let raw = unsafe {
         syscall4(
@@ -1101,7 +1213,7 @@ pub unsafe extern "C" fn faccessat(
             dirfd as usize,
             pathname as usize,
             mode as usize,
-            flags as usize,
+            0,
         )
     };
     crate::ret_c_int(raw)

@@ -27,6 +27,18 @@ policy "PURELIBC_env" {
     }
 }
 
+policy "harness_archive" {
+    rule "production_archive_stamped_default_no_PURELIBC_SELF_EXE"
+    rule "glibc_test_stamped_harness-hooks"
+    rule "purelibc-cc_rebuilds_when_stamp_mismatches"
+}
+
+policy "probe_flag_parse" {
+    rule "shlex_split_no_eval"
+    rule "cmdsubst_allowlist_cd_path_pwd_or_print_file_name_argv"
+    rule "refuse_fplugin_specs_wrapper_atfile"
+}
+
 policy "entropy_fail_closed" {
     rule "CSPRNG_retries_EINTR_EAGAIN_then_aborts"
     rule "CSPRNG_never_zero_fills_on_failure"

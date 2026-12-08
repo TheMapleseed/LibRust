@@ -46,7 +46,8 @@ require_lines_file() {
 
 # Writes the shell words of the text in file $1 to file $2, one per line,
 # rewritten for purelibc by the filter function $3. Never `eval`s probe text.
-# Optional $4: directory for expanding `` `cd …; pwd` `` fragments (glibc
+# Optional $4: directory for expanding allowlisted `` `cd …; pwd` `` /
+# `` `gcc --print-file-name=crt*.o` `` fragments (glibc
 # embeds those relative to the subdirectory make would have used).
 words_to_lines() {
     w_in="$1"
@@ -67,7 +68,10 @@ words_to_lines() {
     done <"$w_words"
     rm -f "$w_words"
     while [ "$#" -gt 0 ]; do
-        "$w_filter" "$w_out" "$@"
+        if ! "$w_filter" "$w_out" "$@"; then
+            rm -f "$w_words"
+            return 1
+        fi
         shift "$consumed"
     done
 }
@@ -84,6 +88,17 @@ filter_cflag() {
     shift
     consumed=1
     case "$1" in
+        # Refuse compile-time code-load / driver-hijack flags from probe text.
+        -fplugin|-specs|-wrapper|-load)
+            echo "step.sh: refused dangerous probe cflag: $1" >&2
+            return 1
+            ;;
+        -fplugin=*|-fplugin-arg-*|-specs=*|@*|-load=*| \
+        -fmodules-cache-path=*|-fmodule-map-file=*|-fmodule-file=*| \
+        -fprebuilt-module-path=*)
+            echo "step.sh: refused dangerous probe cflag: $1" >&2
+            return 1
+            ;;
         -I)
             printf '%s\n%s\n' -idirafter "$2" >>"$out"
             consumed=2
@@ -517,42 +532,29 @@ step_run() {
             [ -n "$line" ] || continue
             set -- "$@" "$line"
         done <"$args_file"
-        # tests-container: bind shell-container over `/bin/sh` in a private
-        # mount namespace (matches glibc's test-container rootfs so chmod of
-        # `_PATH_BSHELL` and the `execing` messages apply to the right binary).
+        # tests-container: fixed shim reads paths from env (no path interpolation
+        # into generated shell source).
         if [ "$use_shell_container" -eq 1 ]; then
-            runner="$(mktemp "$BUILD/$sub/container-run.XXXXXX")"
-            {
-                echo '#!/bin/sh'
-                echo 'set -e'
-                echo "mount --bind \"$BUILD/support/shell-container\" /bin/sh"
-                echo "env_file='$env_file'"
-                echo "args_file='$args_file'"
-                echo "prog='$prog'"
-                echo "timeout_s='${GLIBC_TEST_TIMEOUT:-600}'"
-                cat <<'EOS'
-set -- timeout -k 5s "${timeout_s}s" env
-while IFS= read -r line || [ -n "$line" ]; do
-    [ -n "$line" ] || continue
-    set -- "$@" "$line"
-done <"$env_file"
-set -- "$@" "$prog"
-while IFS= read -r line || [ -n "$line" ]; do
-    [ -n "$line" ] || continue
-    set -- "$@" "$line"
-done <"$args_file"
-exec "$@"
-EOS
-            } >"$runner"
-            chmod +x "$runner"
             if [ -n "$input_file" ]; then
-                unshare -m --propagation private "$runner" <"$input_file"
+                env \
+                    PURELIBC_SHELL_CONTAINER="$BUILD/support/shell-container" \
+                    PURELIBC_RUN_ENV_FILE="$env_file" \
+                    PURELIBC_RUN_ARGS_FILE="$args_file" \
+                    PURELIBC_RUN_PROG="$prog" \
+                    PURELIBC_RUN_TIMEOUT="${GLIBC_TEST_TIMEOUT:-600}" \
+                    unshare -m --propagation private \
+                    "$SHIM/container-run.sh" <"$input_file"
             else
-                unshare -m --propagation private "$runner"
+                env \
+                    PURELIBC_SHELL_CONTAINER="$BUILD/support/shell-container" \
+                    PURELIBC_RUN_ENV_FILE="$env_file" \
+                    PURELIBC_RUN_ARGS_FILE="$args_file" \
+                    PURELIBC_RUN_PROG="$prog" \
+                    PURELIBC_RUN_TIMEOUT="${GLIBC_TEST_TIMEOUT:-600}" \
+                    unshare -m --propagation private \
+                    "$SHIM/container-run.sh"
             fi
-            rc=$?
-            rm -f "$runner"
-            exit "$rc"
+            exit $?
         fi
         if [ -n "$input_file" ]; then
             exec "$@" <"$input_file"

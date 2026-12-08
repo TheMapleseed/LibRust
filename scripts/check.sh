@@ -114,12 +114,21 @@ timeout -k 1s 10s "$BIN" alpha "beta gamma"
 echo "ok: freestanding-hello exit status 0"
 
 step "build and audit static C archive (libpurelibc_c.a)"
-cargo build -p purelibc-archive --release
+# Force a production (no harness-hooks) archive and stamp it so purelibc-cc
+# cannot reuse a prior glibc-test harness build by accident.
+PURELIBC_HARNESS_HOOKS=0 PURELIBC_REBUILD=1 \
+    cargo build -p purelibc-archive --release
+printf 'default\n' >"$TARGET_DIR/release/.purelibc-archive.features"
 ARCHIVE="$TARGET_DIR/release/libpurelibc_c.a"
 if [ ! -f "$ARCHIVE" ]; then
     echo "FAIL: missing $ARCHIVE" >&2
     exit 1
 fi
+if strings "$ARCHIVE" | grep -F 'PURELIBC_SELF_EXE' >/dev/null; then
+    echo "FAIL: $ARCHIVE contains PURELIBC_SELF_EXE (harness-hooks leaked into production archive)" >&2
+    exit 1
+fi
+echo "ok: production archive has no harness-hooks"
 if strings "$ARCHIVE" | grep -E 'GLIBC_[0-9]' >&2; then
     echo "FAIL: archive references glibc symbol versions" >&2
     exit 1

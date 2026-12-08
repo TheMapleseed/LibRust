@@ -44,6 +44,7 @@ export PURELIBC_HARNESS_HOOKS=1
 
 cargo build --manifest-path "$ROOT/Cargo.toml" -p purelibc-archive --release \
     --features harness-hooks
+printf 'harness-hooks\n' >"$TARGET_DIR/release/.purelibc-archive.features"
 
 if [ ! -d "$GLIBC_DIR/.git" ]; then
     echo "==> cloning glibc into $GLIBC_DIR"

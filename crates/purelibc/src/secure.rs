@@ -136,8 +136,13 @@ pub(crate) unsafe fn scrub_environ_if_secure() {
 /// Reopens a closed standard descriptor of a secure-execution process on
 /// `/dev/full` (stdin) or `/dev/null`, so a file the program opens later can
 /// never become its stdin, stdout or stderr (glibc
-/// `__libc_check_standard_fds`). If the device is not exactly the expected
-/// one the process stops: no diagnostic can be written safely at this point.
+/// `__libc_check_standard_fds`).
+///
+/// Modes intentionally match current glibc `csu/check_fds.c`: stdin is opened
+/// write-only on `/dev/full`, and stdout/stderr read-only on `/dev/null`, so
+/// the common read/write operations fail rather than silently succeeding on a
+/// substituted descriptor. If the device is not exactly the expected one the
+/// process stops: no diagnostic can be written safely at this point.
 #[cfg(feature = "crt")]
 pub(crate) fn check_standard_fds() {
     use purelibc_core::fcntl::{O_NOFOLLOW, O_RDONLY, O_WRONLY};

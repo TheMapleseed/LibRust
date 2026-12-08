@@ -882,15 +882,83 @@ pub unsafe extern "C" fn wcsncmp(s1: *const wchar_t, s2: *const wchar_t, n: size
     0
 }
 
-/// Compares wide strings according to `LC_COLLATE` (POSIX/C codepoint order, `wcscoll(3)`).
+/// Wide primary collation weight; mirrors [`crate::string::collate_weight`] for
+/// ASCII-range digraphs used by the glibc `bug-strcoll2` locales.
+fn wcollate_weight(chars: &[wchar_t], i: usize, locale: &[u8]) -> Option<(u32, usize)> {
+    let c = *chars.get(i)?;
+    if c <= 0x7f {
+        let b = c as u8;
+        let next = chars.get(i + 1).copied().filter(|&n| n <= 0x7f).map(|n| n as u8);
+        let lower = |x: u8| x.to_ascii_lowercase();
+        if locale.starts_with(b"cs_CZ")
+            && lower(b) == b'c'
+            && next.is_some_and(|n| lower(n) == b'h')
+        {
+            return Some((u32::from(b'h') + 1, 2));
+        }
+        if locale.starts_with(b"da_DK")
+            && lower(b) == b'a'
+            && next.is_some_and(|n| lower(n) == b'a')
+        {
+            return Some((u32::from(b'z') + 1, 2));
+        }
+        return Some((u32::from(lower(b)), 1));
+    }
+    // Non-ASCII: stable codepoint order (same fallback as narrow non-digraph bytes).
+    Some((c, 1))
+}
+
+fn wcscoll_chars(a: &[wchar_t], b: &[wchar_t], locale: &[u8]) -> c_int {
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    loop {
+        let wa = wcollate_weight(a, ia, locale);
+        let wb = wcollate_weight(b, ib, locale);
+        match (wa, wb) {
+            (None, None) => return 0,
+            (None, Some(_)) => return -1,
+            (Some(_), None) => return 1,
+            (Some((va, na)), Some((vb, nb))) => {
+                if va != vb {
+                    return if va < vb { -1 } else { 1 };
+                }
+                ia += na;
+                ib += nb;
+            }
+        }
+    }
+}
+
+/// # Safety
+///
+/// `s` must be a NUL-terminated wide string that outlives the returned slice.
+unsafe fn wide_slice<'a>(s: *const wchar_t) -> &'a [wchar_t] {
+    // SAFETY: caller guarantees a NUL-terminated wide string.
+    let len = unsafe { wcslen(s) };
+    if len == 0 {
+        &[]
+    } else {
+        // SAFETY: `s` is readable for `len` wide characters.
+        unsafe { core::slice::from_raw_parts(s, len) }
+    }
+}
+
+/// Compares wide strings according to `LC_COLLATE` (`wcscoll(3)`).
 ///
 /// # Safety
 ///
 /// `s1` and `s2` must be NUL-terminated.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn wcscoll(s1: *const wchar_t, s2: *const wchar_t) -> c_int {
-    // SAFETY: forwarded to `wcscmp`.
-    unsafe { wcscmp(s1, s2) }
+    let loc = crate::locale::active()
+        .category_name(crate::locale::LC_COLLATE)
+        .to_bytes();
+    if loc == b"C" || loc == b"POSIX" || loc.starts_with(b"C.") {
+        // SAFETY: C locale is code-unit order.
+        return unsafe { wcscmp(s1, s2) };
+    }
+    // SAFETY: both arguments are NUL-terminated wide strings.
+    wcscoll_chars(unsafe { wide_slice(s1) }, unsafe { wide_slice(s2) }, loc)
 }
 
 /// Locale-parameterized `wcscoll_l`.
@@ -902,10 +970,18 @@ pub unsafe extern "C" fn wcscoll(s1: *const wchar_t, s2: *const wchar_t) -> c_in
 pub unsafe extern "C" fn wcscoll_l(
     s1: *const wchar_t,
     s2: *const wchar_t,
-    _loc: locale_t,
+    loc: locale_t,
 ) -> c_int {
-    // SAFETY: forwarded to `wcscoll`.
-    unsafe { wcscoll(s1, s2) }
+    // SAFETY: `loc` is null, `LC_GLOBAL_LOCALE`, or a live `locale_t`.
+    let name = unsafe { crate::locale::object_of(loc) }
+        .category_name(crate::locale::LC_COLLATE)
+        .to_bytes();
+    if name == b"C" || name == b"POSIX" || name.starts_with(b"C.") {
+        // SAFETY: C locale is code-unit order.
+        return unsafe { wcscmp(s1, s2) };
+    }
+    // SAFETY: both arguments are NUL-terminated wide strings.
+    wcscoll_chars(unsafe { wide_slice(s1) }, unsafe { wide_slice(s2) }, name)
 }
 
 /// Transforms wide string for locale collation (`wcsxfrm(3)`).
@@ -1183,7 +1259,14 @@ pub unsafe extern "C" fn wcsdup(s: *const wchar_t) -> *mut wchar_t {
     }
     // SAFETY: `s` is NUL-terminated.
     let len = unsafe { wcslen(s) };
-    let bytes = (len + 1) * core::mem::size_of::<wchar_t>();
+    let Some(count) = len.checked_add(1) else {
+        set_errno(ENOMEM);
+        return null_mut();
+    };
+    let Some(bytes) = count.checked_mul(core::mem::size_of::<wchar_t>()) else {
+        set_errno(ENOMEM);
+        return null_mut();
+    };
     let dst = malloc(bytes).cast::<wchar_t>();
     if !dst.is_null() {
         // SAFETY: `dst` has `len + 1` wide characters.
