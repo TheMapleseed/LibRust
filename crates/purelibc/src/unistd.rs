@@ -1161,17 +1161,22 @@ unsafe fn faccessat_fallback(
             set_errno(EINVAL);
             return -1;
         }
-        // `AT_EACCESS` cannot be honoured by the flag-ignoring `faccessat`
-        // syscall: permission-check the inode with effective IDs in userspace.
-        // Without `AT_EACCESS`, keep the kernel `faccessat` path so ACL /
-        // capability decisions stay with the kernel (no behaviour change).
+        // Mode-bit checks ignore ACLs / file capabilities. Prefer fail-closed
+        // `ENOSYS` over a forged allow when `faccessat2` is unavailable.
         if flags & AT_EACCESS != 0 {
+            set_errno(ENOSYS);
+            return -1;
+        }
+        // `/proc/self/fd/N` + plain `faccessat` follows the proc symlink, so
+        // `AT_SYMLINK_NOFOLLOW` would check the target. `fstat` the fd itself
+        // instead (honours an `O_PATH|O_NOFOLLOW` open).
+        if flags & AT_SYMLINK_NOFOLLOW != 0 {
             let mut st = crate::sys::stat::stat::default();
             // SAFETY: `dirfd` is open; `st` is a local buffer.
             if unsafe { crate::sys::stat::fstat(dirfd, &mut st) } != 0 {
                 return -1;
             }
-            return access_mode_against_stat(&st, mode, geteuid(), getegid());
+            return access_mode_against_stat(&st, mode, getuid(), getgid());
         }
         let name = purelibc_core::fcntl::FdFilename::new(dirfd as u32);
         // SAFETY: `name` is a NUL-terminated `/proc/self/fd/<dirfd>` path.
@@ -1214,16 +1219,23 @@ unsafe fn faccessat_fallback(
         if st_rc != 0 {
             return -1;
         }
-        let (uid, gid) = if flags & AT_EACCESS != 0 {
-            (geteuid(), getegid())
-        } else {
-            (getuid(), getgid())
-        };
-        return access_mode_against_stat(&st, mode, uid, gid);
+        // Mode bits ignore ACLs/capabilities. When `AT_EACCESS` was requested
+        // and `faccessat2` is unavailable, fail closed rather than forge allow.
+        if flags & AT_EACCESS != 0 {
+            set_errno(ENOSYS);
+            return -1;
+        }
+        return access_mode_against_stat(&st, mode, getuid(), getgid());
     }
 
-    // `AT_EACCESS` alone (or other residual): old `faccessat` ignores flags.
-    // Prefer that historical behaviour over inventing setuid credential switches.
+    // Old `faccessat` ignores `AT_EACCESS` and checks the real uid/gid. After
+    // `seteuid(nobody)` with real uid 0 that wrongly allows access. Prefer
+    // fail-closed `ENOSYS` over a forged allow (do not invent setuid dances).
+    if flags & AT_EACCESS != 0 {
+        set_errno(ENOSYS);
+        return -1;
+    }
+    // Residual non-EACCESS flags: historical real-uid check.
     // SAFETY: kernel validates `pathname`.
     let raw = unsafe {
         syscall4(
@@ -3223,18 +3235,11 @@ pub extern "C" fn getdtablesize() -> c_int {
 /// `path` must be a NUL-terminated string.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn euidaccess(path: *const c_char, mode: c_int) -> c_int {
-    let mut st = crate::sys::stat::stat::default();
-    // SAFETY: `path` is NUL-terminated per the contract; `st` is a local.
-    if unsafe { stat(path, &mut st) } != 0 {
-        return -1;
-    }
-    let euid = geteuid();
-    let egid = getegid();
-    if getuid() == euid && getgid() == egid {
-        // SAFETY: forwarded under this function's contract.
-        return unsafe { access(path, mode) };
-    }
-    access_mode_against_stat(&st, mode, euid, egid)
+    // Prefer the kernel `AT_EACCESS` path (ACLs / capabilities). When
+    // `faccessat2` is absent this fails closed with `ENOSYS` rather than a
+    // mode-bit forge that can disagree with the kernel.
+    // SAFETY: `path` is NUL-terminated per the contract.
+    unsafe { faccessat(AT_FDCWD, path, mode, AT_EACCESS) }
 }
 
 /// The current directory as a `malloc`ed string, preferring `$PWD` when it

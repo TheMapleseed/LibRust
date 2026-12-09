@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicI32, Ordering};
 pub use purelibc_core::pwd_grp::spwd;
 use purelibc_core::pwd_grp::{ShadowEntry, pack_cstr_into, parse_shadow_line};
 
-use crate::errno::{EINVAL, set_errno};
+use crate::errno::{EINVAL, ENOSYS, set_errno};
 use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDWR, openat_raw};
 use crate::ffi::{SyncCell, cstr};
 use crate::owned::OwnedBytes;
@@ -37,6 +37,9 @@ static SP_STATIC: SyncCell<spwd> = SyncCell::new(spwd {
 });
 static SP_STATIC_BUF: SyncCell<[u8; 2048]> = SyncCell::new([0; 2048]);
 static PWD_LOCK_FD: AtomicI32 = AtomicI32::new(-1);
+static PWD_LOCK_DEPTH: AtomicI32 = AtomicI32::new(0);
+/// Serializes in-process `lckpwdf`/`ulckpwdf` nesting; `flock` covers cross-process.
+static PWD_LOCK_GATE: SpinLock<()> = SpinLock::new(());
 
 /// Acquires the shadow lock for `fork` lock bundling.
 pub(crate) fn lock_for_fork() {
@@ -110,6 +113,8 @@ pub unsafe extern "C" fn getspnam_r(
         stop_on_notfound: false,
     }; purelibc_core::nsswitch::MAX_NSS_SOURCES];
     let nsrc = crate::nss::shadow_sources(&mut sources);
+    let mut last_unavail = 0;
+    let mut saw_notfound = false;
     for nss_ent in sources.iter().take(nsrc) {
         match nss_ent.source {
             purelibc_core::nsswitch::NssSource::Files
@@ -117,6 +122,7 @@ pub unsafe extern "C" fn getspnam_r(
                 let file = match read_shadow_db() {
                     Ok(f) => f,
                     Err(err) => {
+                        last_unavail = err;
                         if nss_ent.stop_on_unavail {
                             return err;
                         }
@@ -142,19 +148,25 @@ pub unsafe extern "C" fn getspnam_r(
                 if found {
                     return 0;
                 }
+                saw_notfound = true;
                 if nss_ent.stop_on_notfound {
                     return 0;
                 }
             }
             purelibc_core::nsswitch::NssSource::Dns
             | purelibc_core::nsswitch::NssSource::Unsupported => {
+                last_unavail = ENOSYS;
                 if nss_ent.stop_on_unavail {
-                    return 0;
+                    return ENOSYS;
                 }
             }
         }
     }
-    0
+    if !saw_notfound && last_unavail != 0 {
+        last_unavail
+    } else {
+        0
+    }
 }
 
 /// Non-reentrant lookup of shadow entry by username (`getspnam(3)`).
@@ -512,9 +524,16 @@ pub unsafe extern "C" fn sgetspent(string: *const c_char) -> *mut spwd {
 }
 
 /// Locks the password database (`lckpwdf(3)`).
+///
+/// Nested calls from the same process increment a depth counter; only the
+/// outermost unlock releases the `flock`. Concurrent threads serialize on an
+/// in-process gate so a loser never reports success without holding the lock.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn lckpwdf() -> c_int {
-    if PWD_LOCK_FD.load(Ordering::Acquire) >= 0 {
+    let _gate = PWD_LOCK_GATE.lock();
+    let depth = PWD_LOCK_DEPTH.load(Ordering::Relaxed);
+    if depth > 0 && PWD_LOCK_FD.load(Ordering::Relaxed) >= 0 {
+        PWD_LOCK_DEPTH.store(depth + 1, Ordering::Relaxed);
         return 0;
     }
     // SAFETY: `PWD_LOCK_PATH` is NUL-terminated.
@@ -534,21 +553,26 @@ pub extern "C" fn lckpwdf() -> c_int {
         let _ = unsafe { close(fd) };
         return -1;
     }
-    match PWD_LOCK_FD.compare_exchange(-1, fd, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => 0,
-        Err(_) => {
-            let _ = flock(fd, LOCK_UN);
-            // SAFETY: `fd` opened above; another thread already holds the lock fd.
-            let _ = unsafe { close(fd) };
-            0
-        }
-    }
+    PWD_LOCK_FD.store(fd, Ordering::Release);
+    PWD_LOCK_DEPTH.store(1, Ordering::Release);
+    0
 }
 
 /// Unlocks the password database (`ulckpwdf(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ulckpwdf() -> c_int {
+    let _gate = PWD_LOCK_GATE.lock();
+    let depth = PWD_LOCK_DEPTH.load(Ordering::Relaxed);
+    if depth == 0 || PWD_LOCK_FD.load(Ordering::Relaxed) < 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    if depth > 1 {
+        PWD_LOCK_DEPTH.store(depth - 1, Ordering::Relaxed);
+        return 0;
+    }
     let fd = PWD_LOCK_FD.swap(-1, Ordering::AcqRel);
+    PWD_LOCK_DEPTH.store(0, Ordering::Release);
     if fd < 0 {
         set_errno(EINVAL);
         return -1;

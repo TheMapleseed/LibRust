@@ -44,6 +44,8 @@ const MAX_BLOCK_LOG2: u32 = 18;
 const NUM_CLASSES: usize = MAX_BLOCK_LOG2 as usize + 1;
 /// Size of each anonymous arena that small blocks are carved from.
 const ARENA_SIZE: usize = 1 << 20;
+/// Large frees stay mapped this many deep so a double-free still sees `STATE_FREED`.
+const LARGE_HOLD: usize = 32;
 
 /// Selects the state marker in [`Header::tag`]. The low byte holds the size class.
 const STATE_MASK: usize = !0xFF;
@@ -77,6 +79,20 @@ struct Heap {
     bump: *mut u8,
     /// One past the last byte of the current arena.
     end: *mut u8,
+    /// Still-mapped large frees (user pointers), FIFO.
+    large_hold: [*mut u8; LARGE_HOLD],
+    /// Mapping lengths matching [`Self::large_hold`].
+    large_hold_len: [usize; LARGE_HOLD],
+    /// Optional over-aligned user pointer that aliases [`Self::large_hold`]
+    /// (null when the caller freed the base pointer directly).
+    large_hold_alias: [*mut u8; LARGE_HOLD],
+    /// Occupied slots in [`Self::large_hold`].
+    large_hold_n: usize,
+    /// User pointers recently `munmap`'d (detect double-free before VA reuse).
+    /// Sized for base + aligned alias per held mapping.
+    large_ghost: [usize; LARGE_HOLD * 2],
+    /// Occupied slots in [`Self::large_ghost`].
+    large_ghost_n: usize,
 }
 
 // SAFETY: `Heap` owns every memory region its pointers refer to. It is reachable only
@@ -87,6 +103,12 @@ static HEAP: SpinLock<Heap> = SpinLock::new(Heap {
     free_lists: [null_mut(); NUM_CLASSES],
     bump: null_mut(),
     end: null_mut(),
+    large_hold: [null_mut(); LARGE_HOLD],
+    large_hold_len: [0; LARGE_HOLD],
+    large_hold_alias: [null_mut(); LARGE_HOLD],
+    large_hold_n: 0,
+    large_ghost: [0; LARGE_HOLD * 2],
+    large_ghost_n: 0,
 });
 
 /// Acquires the process-wide heap lock for `fork` lock bundling.
@@ -350,6 +372,8 @@ fn carve(heap: &mut Heap, size: usize) -> Option<*mut u8> {
                 (ptr, min_len)
             }
         };
+        // Small arenas reuse VA that may still be in `large_ghost`.
+        large_ghost_forget_range(heap, arena, len);
         heap.bump = arena;
         // SAFETY: `arena` is the start of a `len`-byte mapping, so this stays inside it.
         heap.end = unsafe { arena.add(len) };
@@ -409,10 +433,11 @@ fn alloc_small(heap: &mut Heap, class: u32) -> Option<*mut u8> {
 }
 
 /// Allocates a direct mapping for a large request.
-fn alloc_large(size: usize) -> Option<*mut u8> {
+fn alloc_large(heap: &mut Heap, size: usize) -> Option<*mut u8> {
     let total = size.checked_add(HEADER)?;
     let rounded = total.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
     let base = map_anonymous(rounded)?;
+    large_ghost_forget_range(heap, base, rounded);
     // SAFETY: `base` is a fresh mapping of `rounded >= HEADER` bytes, page aligned.
     unsafe {
         base.cast::<Header>().write(Header {
@@ -422,6 +447,84 @@ fn alloc_large(size: usize) -> Option<*mut u8> {
     }
     // SAFETY: `HEADER` bytes into a mapping of `rounded > HEADER` bytes.
     Some(unsafe { base.add(HEADER) })
+}
+
+fn large_ghost_contains(heap: &Heap, payload: *mut u8) -> bool {
+    heap.large_ghost[..heap.large_ghost_n].contains(&payload.addr())
+}
+
+/// Drop ghosts whose user pointers fall inside a freshly mapped region so a
+/// recycled VA used by a small arena (or a new large block) is not mistaken
+/// for a stale large free.
+fn large_ghost_forget_range(heap: &mut Heap, base: *mut u8, len: usize) {
+    let start = base.addr();
+    let end = start.saturating_add(len);
+    let mut i = 0usize;
+    while i < heap.large_ghost_n {
+        let addr = heap.large_ghost[i];
+        if addr >= start && addr < end {
+            let last = heap.large_ghost_n - 1;
+            heap.large_ghost[i] = heap.large_ghost[last];
+            heap.large_ghost_n = last;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn large_ghost_push(heap: &mut Heap, payload: *mut u8) {
+    let addr = payload.addr();
+    const GHOST_CAP: usize = LARGE_HOLD * 2;
+    if heap.large_ghost_n < GHOST_CAP {
+        heap.large_ghost[heap.large_ghost_n] = addr;
+        heap.large_ghost_n += 1;
+        return;
+    }
+    // Drop the oldest entry when the ring is full.
+    heap.large_ghost.copy_within(1..GHOST_CAP, 0);
+    heap.large_ghost[GHOST_CAP - 1] = addr;
+}
+
+fn flush_oldest_large(heap: &mut Heap) {
+    if heap.large_hold_n == 0 {
+        return;
+    }
+    let payload = heap.large_hold[0];
+    let len = heap.large_hold_len[0];
+    let alias = heap.large_hold_alias[0];
+    let n = heap.large_hold_n - 1;
+    for i in 0..n {
+        heap.large_hold[i] = heap.large_hold[i + 1];
+        heap.large_hold_len[i] = heap.large_hold_len[i + 1];
+        heap.large_hold_alias[i] = heap.large_hold_alias[i + 1];
+    }
+    heap.large_hold_n = n;
+    // SAFETY: `payload` was a live large block we marked freed and still hold mapped.
+    let header = unsafe { header_of(payload) };
+    // SAFETY: mapping base/length recorded at allocation time.
+    if unsafe { !unmap_region(header.cast::<u8>(), len) } {
+        fatal(b"purelibc: munmap failed while freeing a block\n");
+    }
+    large_ghost_push(heap, payload);
+    if !alias.is_null() {
+        large_ghost_push(heap, alias);
+    }
+}
+
+fn quarantine_large(
+    heap: &mut Heap,
+    payload: *mut u8,
+    mapping_len: usize,
+    alias: Option<*mut u8>,
+) {
+    if heap.large_hold_n == LARGE_HOLD {
+        flush_oldest_large(heap);
+    }
+    let i = heap.large_hold_n;
+    heap.large_hold[i] = payload;
+    heap.large_hold_len[i] = mapping_len;
+    heap.large_hold_alias[i] = alias.unwrap_or(null_mut());
+    heap.large_hold_n = i + 1;
 }
 
 /// Allocates `size` usable bytes, choosing a small or direct block.
@@ -434,7 +537,7 @@ fn alloc_block(heap: &mut Heap, size: usize) -> Option<*mut u8> {
     }
     match class_for(size) {
         Some(class) => alloc_small(heap, class),
-        None => alloc_large(size),
+        None => alloc_large(heap, size),
     }
 }
 
@@ -503,7 +606,35 @@ fn forward_base(payload: *mut u8, offset: usize) -> *mut u8 {
     if offset < HEADER {
         fatal(b"purelibc: heap metadata corrupted\n");
     }
-    payload.wrapping_sub(offset)
+    let base = payload.wrapping_sub(offset);
+    // SAFETY: `base` is a candidate real user pointer; we validate the header
+    // and that `payload` sits inside that block before trusting the forward.
+    let hdr = unsafe { header_of(base) };
+    // SAFETY: `hdr` points at the allocator header immediately before `base`.
+    let (tag, extra) = unsafe { ((*hdr).tag, (*hdr).extra) };
+    if (tag & STATE_MASK) != STATE_LIVE {
+        fatal(b"purelibc: heap metadata corrupted\n");
+    }
+    let kind = tag & !STATE_MASK;
+    let total = if kind == KIND_LARGE {
+        extra
+    } else if kind <= MAX_BLOCK_LOG2 as usize {
+        1usize << kind
+    } else {
+        fatal(b"purelibc: heap metadata corrupted\n");
+    };
+    let map_start = hdr.addr();
+    let map_end = map_start.saturating_add(total);
+    let fwd_hdr = payload.addr().saturating_sub(HEADER);
+    let user_end = base.addr().saturating_add(total.saturating_sub(HEADER));
+    if payload.addr() < base.addr().saturating_add(HEADER)
+        || payload.addr() > user_end
+        || fwd_hdr < map_start
+        || fwd_hdr.saturating_add(HEADER) > map_end
+    {
+        fatal(b"purelibc: heap metadata corrupted\n");
+    }
+    base
 }
 
 /// Releases the block at `payload`.
@@ -513,6 +644,29 @@ fn forward_base(payload: *mut u8, offset: usize) -> *mut u8 {
 /// `payload` must be a user pointer currently allocated by this allocator. Using it
 /// after this call is undefined behavior.
 unsafe fn free_block(heap: &mut Heap, payload: *mut u8) {
+    // SAFETY: same contract as [`free_block_inner`] with no aligned alias.
+    unsafe { free_block_inner(heap, payload, None) };
+}
+
+/// Releases `payload`, optionally recording `alias` (the over-aligned user
+/// pointer) so a later free/realloc of that address is still detected after
+/// the base mapping is `munmap`'d.
+///
+/// # Safety
+///
+/// `payload` must be a live user pointer from this allocator; `alias`, when
+/// present, must be the forwarding user pointer that named this base.
+unsafe fn free_block_inner(heap: &mut Heap, payload: *mut u8, alias: Option<*mut u8>) {
+    // Check before touching the header: after `munmap` the mapping is gone, but
+    // the ghost table still names the user pointer until VA reuse.
+    if large_ghost_contains(heap, payload) {
+        fatal(b"purelibc: double free detected\n");
+    }
+    if let Some(a) = alias
+        && large_ghost_contains(heap, a)
+    {
+        fatal(b"purelibc: double free detected\n");
+    }
     // SAFETY: the caller guarantees `payload` came from this allocator.
     let header = unsafe { header_of(payload) };
     // SAFETY: as above.
@@ -529,8 +683,8 @@ unsafe fn free_block(heap: &mut Heap, payload: *mut u8) {
                 (*header).tag = STATE_FREED;
                 (*header).extra = 0;
             }
-            // SAFETY: `base` is the real block named by the forwarding header.
-            return unsafe { free_block(heap, base) };
+            // SAFETY: `base` is the real block; `payload` is the aligned alias.
+            return unsafe { free_block_inner(heap, base, Some(payload)) };
         }
         STATE_FREED => fatal(b"purelibc: double free detected\n"),
         _ => fatal(b"purelibc: free() of a pointer not returned by malloc\n"),
@@ -538,11 +692,11 @@ unsafe fn free_block(heap: &mut Heap, payload: *mut u8) {
 
     let kind = tag & !STATE_MASK;
     if kind == KIND_LARGE {
-        // SAFETY: `header` is the base of the mapping made in `alloc_large`, whose length
-        // is recorded in `extra`.
-        if unsafe { !unmap_region(header.cast::<u8>(), extra) } {
-            fatal(b"purelibc: munmap failed while freeing a block\n");
-        }
+        // Tombstone while still mapped, then quarantine. Immediate munmap would
+        // leave a second free racing a reused mapping with no detectable tag.
+        // SAFETY: the header is in a block we own.
+        unsafe { (*header).tag = STATE_FREED | KIND_LARGE };
+        quarantine_large(heap, payload, extra, alias);
     } else if kind <= MAX_BLOCK_LOG2 as usize {
         let next = heap.free_lists[kind];
         // SAFETY: existing freelist head must still look like a freed node of this class.
@@ -616,6 +770,11 @@ pub extern "C" fn purelibc_calloc(nmemb: size_t, size: size_t) -> *mut c_void {
 ///
 /// `payload` must be a live user pointer returned by this allocator.
 unsafe fn realloc_block(heap: &mut Heap, payload: *mut u8, size: usize) -> Option<*mut u8> {
+    // Same ghost gate as `free`: after quarantine `munmap`, touching the header
+    // would be use-after-unmap.
+    if large_ghost_contains(heap, payload) {
+        fatal(b"purelibc: realloc of freed pointer\n");
+    }
     // SAFETY: the caller guarantees `payload` is live.
     let old = unsafe { usable_size(payload) };
     if size <= old {
@@ -749,9 +908,27 @@ pub unsafe extern "C" fn purelibc_reallocarray(
 }
 
 /// Internal `memalign` implementation exposed as `purelibc_memalign`.
+///
+/// Legacy GNU API: unlike C11 [`purelibc_aligned_alloc`], `size` need not be a
+/// multiple of `alignment` (glibc accepts `memalign(64, 100)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn purelibc_memalign(alignment: size_t, size: size_t) -> *mut c_void {
-    aligned_alloc(alignment, size)
+    if alignment == 0 || !alignment.is_power_of_two() {
+        set_errno(EINVAL);
+        return null_mut();
+    }
+    let ptr = {
+        let mut heap = HEAP.lock();
+        match aligned_block(&mut heap, alignment, size) {
+            Some(payload) => payload.cast(),
+            None => {
+                set_errno(ENOMEM);
+                null_mut()
+            }
+        }
+    };
+    crate::mtrace::on_alloc(ptr, size);
+    ptr
 }
 
 #[cfg(all(feature = "export-symbols", target_arch = "x86_64"))]

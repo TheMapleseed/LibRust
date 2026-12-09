@@ -24,6 +24,12 @@ fn at_secure_latched() -> bool {
         2 => true,
         1 => false,
         _ => {
+            // `getauxval` returns 0 while the CRT has not installed the vector.
+            // Latched "clear" in that window would permanently skip file-capability
+            // / LSM `AT_SECURE` when real and effective ids match.
+            if !crate::sys::auxv::is_installed() {
+                return false;
+            }
             let set = getauxval(AT_SECURE) != 0;
             AT_SECURE_LATCH.store(if set { 2 } else { 1 }, Ordering::Release);
             set

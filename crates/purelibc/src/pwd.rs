@@ -6,7 +6,7 @@ use core::ptr::null_mut;
 pub use purelibc_core::pwd_grp::passwd;
 use purelibc_core::pwd_grp::{PasswdEntry, pack_cstr_into, parse_passwd_line};
 
-use crate::errno::{EINVAL, ERANGE, set_errno};
+use crate::errno::{EINVAL, ENOSYS, ERANGE, set_errno};
 use crate::ffi::{SyncCell, cstr};
 use crate::owned::OwnedBytes;
 use crate::stdio::printf::fprintf;
@@ -111,6 +111,8 @@ unsafe fn lookup_passwd_r(
         stop_on_notfound: false,
     }; purelibc_core::nsswitch::MAX_NSS_SOURCES];
     let nsrc = crate::nss::passwd_sources(&mut sources);
+    let mut last_unavail = 0;
+    let mut saw_notfound = false;
     for entry in sources.iter().take(nsrc) {
         match entry.source {
             purelibc_core::nsswitch::NssSource::Files
@@ -122,11 +124,13 @@ unsafe fn lookup_passwd_r(
                         return 0;
                     }
                     Ok(false) => {
+                        saw_notfound = true;
                         if entry.stop_on_notfound {
                             return 0;
                         }
                     }
                     Err(err) => {
+                        last_unavail = err;
                         if entry.stop_on_unavail {
                             return err;
                         }
@@ -135,15 +139,20 @@ unsafe fn lookup_passwd_r(
             }
             purelibc_core::nsswitch::NssSource::Dns
             | purelibc_core::nsswitch::NssSource::Unsupported => {
-                // No in-process plugin loader — treat as unavailable and continue
-                // unless the nsswitch line demands return.
+                // No in-process plugin loader — UNAVAIL with a real errno.
+                last_unavail = ENOSYS;
                 if entry.stop_on_unavail {
-                    return 0;
+                    return ENOSYS;
                 }
             }
         }
     }
-    0
+    // All sources UNAVAIL (no clean NOTFOUND) → surface the last error.
+    if !saw_notfound && last_unavail != 0 {
+        last_unavail
+    } else {
+        0
+    }
 }
 
 /// Reentrant lookup of user database entry by username (`getpwnam_r(3)`).

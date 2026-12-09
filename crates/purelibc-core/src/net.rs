@@ -1623,9 +1623,20 @@ pub fn decode_dns_response_ex(
         first_q = false;
     }
 
+    // Owner of each answer RR must match the question (or the current CNAME
+    // target). Skipping this lets a matching TXID/question carry an address
+    // for a different name.
+    let mut active_owner = [0u8; 256];
+    let mut active_len = 0usize;
+    if let Some(q) = expected_qname {
+        let n = q.len().min(active_owner.len());
+        active_owner[..n].copy_from_slice(&q[..n]);
+        active_len = n;
+    }
     let mut found = 0usize;
     for _ in 0..ancount {
-        let Some(next) = skip_dns_name(pkt, pos) else {
+        let mut owner = [0u8; 256];
+        let Some((owner_len, next)) = decode_dns_name(pkt, pos, &mut owner) else {
             return DnsStatus::Fail;
         };
         if next + 10 > pkt.len() {
@@ -1642,14 +1653,27 @@ pub fn decode_dns_response_ex(
             return DnsStatus::Fail;
         }
         if rclass == DNS_CLASS_IN {
+            let owner_ok = active_len == 0
+                || dns_qname_eq(&owner[..owner_len], &active_owner[..active_len]);
             if rtype == DNS_TYPE_CNAME && !canon_out.is_empty() {
-                // Follow in-packet CNAME chain: last target wins.
-                if let Some((n, _)) = decode_dns_name(pkt, rdata_start, canon_out) {
-                    *canon_len = n;
-                } else {
-                    return DnsStatus::Fail;
+                if owner_ok {
+                    // Follow in-packet CNAME chain: last target becomes the
+                    // active owner for subsequent A/AAAA records.
+                    if let Some((n, _)) = decode_dns_name(pkt, rdata_start, canon_out) {
+                        // A root/empty CNAME target would clear `active_len` and
+                        // disable owner matching for subsequent A/AAAA RRs.
+                        if n == 0 {
+                            return DnsStatus::Fail;
+                        }
+                        *canon_len = n;
+                        let copy = n.min(active_owner.len());
+                        active_owner[..copy].copy_from_slice(&canon_out[..copy]);
+                        active_len = copy;
+                    } else {
+                        return DnsStatus::Fail;
+                    }
                 }
-            } else if rtype == expected_qtype {
+            } else if rtype == expected_qtype && owner_ok {
                 if rtype == DNS_TYPE_A && rdlen == 4 && found < out.len() {
                     out[found] = ResolvedAddr::V4([
                         pkt[rdata_start],

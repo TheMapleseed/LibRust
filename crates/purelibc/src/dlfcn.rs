@@ -101,10 +101,14 @@ const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
 const DT_INIT: i64 = 12;
 const DT_FINI: i64 = 13;
+/// `DT_RPATH`: library search path (ignored when `DT_RUNPATH` is present).
+const DT_RPATH: i64 = 15;
 const DT_INIT_ARRAY: i64 = 25;
 const DT_FINI_ARRAY: i64 = 26;
 const DT_INIT_ARRAYSZ: i64 = 27;
 const DT_FINI_ARRAYSZ: i64 = 28;
+/// `DT_RUNPATH`: library search path consulted after `LD_LIBRARY_PATH`.
+const DT_RUNPATH: i64 = 29;
 const DT_GNU_HASH: i64 = 0x6fff_fef5;
 /// `DT_VERSYM`: per-symbol version index table (`u16` per `.dynsym` entry).
 const DT_VERSYM: i64 = 0x6fff_fff0;
@@ -381,6 +385,12 @@ struct DlModule {
     /// Direct `DT_NEEDED` dependencies this module holds a reference on.
     needed: [*mut DlModule; MAX_NEEDED],
     needed_count: usize,
+    /// `DT_RPATH` string bytes in `strtab` (`rpath_len` when non-null).
+    rpath: *const u8,
+    rpath_len: usize,
+    /// `DT_RUNPATH` string bytes in `strtab` (`runpath_len` when non-null).
+    runpath: *const u8,
+    runpath_len: usize,
 }
 
 fn set_dlerror_locked(msg: Option<&'static CStr>) {
@@ -2145,6 +2155,27 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
             m.strtab_len = map_base_u.saturating_add(map_len).saturating_sub(s);
         }
     }
+    // `DT_RPATH` / `DT_RUNPATH` are strtab offsets (like `DT_NEEDED` names).
+    let rpath_off = unsafe { dyn_lookup(dyn_, DT_RPATH, map_base_u, map_len) };
+    if rpath_off > 0
+        && rpath_off <= u32::MAX as u64
+        && let Some(bytes) = unsafe { sym_name_bytes(m, rpath_off as u32) }
+    {
+        let ptr = bytes.as_ptr();
+        let len = bytes.len();
+        m.rpath = ptr;
+        m.rpath_len = len;
+    }
+    let runpath_off = unsafe { dyn_lookup(dyn_, DT_RUNPATH, map_base_u, map_len) };
+    if runpath_off > 0
+        && runpath_off <= u32::MAX as u64
+        && let Some(bytes) = unsafe { sym_name_bytes(m, runpath_off as u32) }
+    {
+        let ptr = bytes.as_ptr();
+        let len = bytes.len();
+        m.runpath = ptr;
+        m.runpath_len = len;
+    }
     let gnu = unsafe { dyn_lookup(dyn_, DT_GNU_HASH, map_base_u, map_len) } as usize;
     m.gnu_hash = if gnu == 0 {
         null()
@@ -2381,7 +2412,10 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
                         unsafe { (*existing).refcount += 1 };
                         existing.cast()
                     } else {
-                        resolve_and_load_library(name, RTLD_GLOBAL)
+                        // Honor this object's DT_RPATH/DT_RUNPATH/$ORIGIN.
+                        // Use `mod_mem` so `m`'s mutable borrow is not held across
+                        // the recursive load (which may allocate new modules).
+                        resolve_and_load_library_from(name, RTLD_GLOBAL, Some(mod_mem))
                     };
                     if dep.is_null() {
                         module_store(modid, null_mut());
@@ -2714,8 +2748,16 @@ fn soname_provided_by_libc(name: &[u8]) -> bool {
         || name == b"linux-gate.so.1"
 }
 
-/// Caller must hold [`DL_LOCK`]. Resolves a bare or absolute library path and loads it.
-fn resolve_and_load_library(name: &[u8], flags: c_int) -> *mut c_void {
+/// Caller must hold [`DL_LOCK`]. Resolves a bare or absolute library path and
+/// loads it, optionally consulting `parent`'s `DT_RPATH` / `DT_RUNPATH` and
+/// resolving `$ORIGIN` relative to that object.
+///
+/// `parent` must be a live module under [`DL_LOCK`] when `Some`.
+fn resolve_and_load_library_from(
+    name: &[u8],
+    flags: c_int,
+    parent: Option<*const DlModule>,
+) -> *mut c_void {
     if name.contains(&b'/') {
         // Absolute paths are fine under secure-exec; cwd-relative are not.
         if !name.starts_with(b"/") && crate::secure::is_secure_execution() {
@@ -2726,7 +2768,7 @@ fn resolve_and_load_library(name: &[u8], flags: c_int) -> *mut c_void {
         }
         return open_candidate_under_lock(name, flags);
     }
-    try_library_search_paths(name, flags)
+    try_library_search_paths(name, flags, parent)
 }
 
 /// Writes the directory of the running executable (with a trailing `/`) into
@@ -2751,12 +2793,18 @@ fn executable_dir(out: &mut [u8; MAX_PATH]) -> usize {
     len
 }
 
-/// Expands a leading `$ORIGIN` / `${ORIGIN}` token of `path` into `out`.
+/// Expands a leading `$ORIGIN` / `${ORIGIN}` token of `path` into `out`, using
+/// `origin_dir` (directory of the object that owns the tag, with trailing `/`)
+/// when non-empty; otherwise the executable directory.
 ///
 /// Returns `Ok(None)` when `path` has no such token (use it as given), or the
 /// length of the expanded path in `out`. The token is refused under secure
-/// execution, where the executable's location is not trusted (glibc behaviour).
-fn expand_origin(path: &[u8], out: &mut [u8; MAX_PATH]) -> Result<Option<usize>, &'static CStr> {
+/// execution, where object locations are not trusted (glibc behaviour).
+fn expand_origin_with(
+    path: &[u8],
+    origin_dir: &[u8],
+    out: &mut [u8; MAX_PATH],
+) -> Result<Option<usize>, &'static CStr> {
     let rest = if let Some(r) = path.strip_prefix(b"$ORIGIN") {
         r
     } else if let Some(r) = path.strip_prefix(b"${ORIGIN}") {
@@ -2771,7 +2819,13 @@ fn expand_origin(path: &[u8], out: &mut [u8; MAX_PATH]) -> Result<Option<usize>,
     if crate::secure::is_secure_execution() {
         return Err(c"dlopen: $ORIGIN refused under secure execution");
     }
-    let dir_len = executable_dir(out);
+    let dir_len = if !origin_dir.is_empty() {
+        let n = origin_dir.len().min(MAX_PATH);
+        out[..n].copy_from_slice(&origin_dir[..n]);
+        n
+    } else {
+        executable_dir(out)
+    };
     if dir_len == 0 {
         return Err(c"dlopen: cannot determine $ORIGIN");
     }
@@ -2786,9 +2840,104 @@ fn expand_origin(path: &[u8], out: &mut [u8; MAX_PATH]) -> Result<Option<usize>,
     Ok(Some(total))
 }
 
-fn try_library_search_paths(soname: &[u8], flags: c_int) -> *mut c_void {
-    // `$ORIGIN` (executable directory) — ignored under secure execution (glibc).
+/// Expands `$ORIGIN` relative to the running executable (top-level `dlopen`).
+fn expand_origin(path: &[u8], out: &mut [u8; MAX_PATH]) -> Result<Option<usize>, &'static CStr> {
+    expand_origin_with(path, &[], out)
+}
+
+/// Directory portion of a module path, including a trailing `/` (or empty).
+fn module_origin_dir(path: &[u8; MAX_PATH]) -> &[u8] {
+    let mut end = 0usize;
+    while end < MAX_PATH && path[end] != 0 {
+        end += 1;
+    }
+    let bytes = &path[..end];
+    let mut slash = end;
+    while slash > 0 {
+        slash -= 1;
+        if bytes[slash] == b'/' {
+            return &bytes[..=slash];
+        }
+    }
+    &[]
+}
+
+/// Tries each colon-separated directory in `list`, expanding `$ORIGIN` with
+/// `origin_dir`. Empty components are skipped (never cwd).
+fn try_colon_search_paths(
+    list: &[u8],
+    origin_dir: &[u8],
+    soname: &[u8],
+    flags: c_int,
+) -> *mut c_void {
+    for dir in list.split(|&b| b == b':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let mut expanded = [0u8; MAX_PATH];
+        let dir_bytes = match expand_origin_with(dir, origin_dir, &mut expanded) {
+            Ok(Some(n)) => &expanded[..n],
+            Ok(None) => dir,
+            Err(_) => continue,
+        };
+        // glibc: under AT_SECURE / setxid, only absolute rpath/runpath dirs
+        // are searched — relative components (`.`, `lib`, …) would load from cwd.
+        if crate::secure::is_secure_execution() && !dir_bytes.starts_with(b"/") {
+            continue;
+        }
+        if let Some(h) = try_dir_soname(dir_bytes, soname, flags) {
+            return h;
+        }
+    }
+    null_mut()
+}
+
+fn try_library_search_paths(
+    soname: &[u8],
+    flags: c_int,
+    parent: Option<*const DlModule>,
+) -> *mut c_void {
+    let (parent_rpath, parent_runpath, parent_origin) = if let Some(p) = parent {
+        // SAFETY: `parent` is a live module under `DL_LOCK`.
+        let m = unsafe { &*p };
+        let rpath = if m.rpath.is_null() || m.rpath_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: `rpath`/`rpath_len` were taken from this module's strtab.
+            unsafe { core::slice::from_raw_parts(m.rpath, m.rpath_len) }
+        };
+        let runpath = if m.runpath.is_null() || m.runpath_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: `runpath`/`runpath_len` were taken from this module's strtab.
+            unsafe { core::slice::from_raw_parts(m.runpath, m.runpath_len) }
+        };
+        (rpath, runpath, module_origin_dir(&m.path))
+    } else {
+        (&[][..], &[][..], &[][..])
+    };
+
+    // glibc: DT_RPATH is used only when DT_RUNPATH is absent; both resolve
+    // `$ORIGIN` relative to the object that carries the tag.
+    if parent_runpath.is_empty() && !parent_rpath.is_empty() {
+        let h = try_colon_search_paths(parent_rpath, parent_origin, soname, flags);
+        if !h.is_null() {
+            return h;
+        }
+    }
+
+    // `$ORIGIN` (executable directory) for top-level bare names — ignored under
+    // secure execution (glibc). For DT_NEEDED, also try the parent's directory.
     if !crate::secure::is_secure_execution() {
+        if !parent_origin.is_empty() && parent_origin.len() + soname.len() < MAX_PATH {
+            let mut cand = [0u8; MAX_PATH];
+            cand[..parent_origin.len()].copy_from_slice(parent_origin);
+            cand[parent_origin.len()..parent_origin.len() + soname.len()].copy_from_slice(soname);
+            let h = open_candidate_under_lock(&cand[..parent_origin.len() + soname.len()], flags);
+            if !h.is_null() {
+                return h;
+            }
+        }
         let mut origin = [0u8; MAX_PATH];
         let origin_len = executable_dir(&mut origin);
         if origin_len > 0 && origin_len + soname.len() < MAX_PATH {
@@ -2814,6 +2963,14 @@ fn try_library_search_paths(soname: &[u8], flags: c_int) -> *mut c_void {
                     return h;
                 }
             }
+        }
+    }
+
+    // DT_RUNPATH after LD_LIBRARY_PATH (glibc).
+    if !parent_runpath.is_empty() {
+        let h = try_colon_search_paths(parent_runpath, parent_origin, soname, flags);
+        if !h.is_null() {
+            return h;
         }
     }
 
@@ -3685,7 +3842,7 @@ unsafe fn dlopen_in(filename: *const c_char, flags: c_int, lmid: usize) -> *mut 
     // `LD_LIBRARY_PATH` (non-secure), then standard system directories.
     let _g = DL_LOCK.lock();
     CURRENT_LMID.store(lmid, Ordering::Release);
-    let h = try_library_search_paths(path, flags);
+    let h = try_library_search_paths(path, flags, None);
     CURRENT_LMID.store(0, Ordering::Release);
     drop(_g);
     if h.is_null() {

@@ -842,43 +842,72 @@ pub unsafe extern "C" fn asprintf(strp: *mut *mut c_char, format: *const c_char,
 }
 
 pub(crate) fn format_has_percent_n(format: *const c_char) -> bool {
-    // SAFETY: `format` is NUL-terminated for C printf callers.
+    // Mirror `purelibc-core` scanf conversion parsing so fortify rejects every
+    // `%n` form the scanner would honor (`%1$n`, `%'n`, `%In`, `%w32n`, …).
+    // SAFETY: `format` is NUL-terminated for C scanf callers.
     let Some(bytes) = (unsafe { crate::ffi::cstr(format) }) else {
         return false;
     };
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'%' {
+        if bytes[i] != b'%' {
             i += 1;
-            if i < bytes.len() && bytes[i] == b'%' {
-                i += 1;
-                continue;
-            }
-            while i < bytes.len()
-                && matches!(
-                    bytes[i],
-                    b'0'..=b'9'
-                        | b'-'
-                        | b'+'
-                        | b' '
-                        | b'#'
-                        | b'.'
-                        | b'*'
-                        | b'l'
-                        | b'h'
-                        | b'j'
-                        | b'z'
-                        | b't'
-                        | b'L'
-                )
-            {
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == b'n' {
-                return true;
-            }
+            continue;
         }
         i += 1;
+        if i < bytes.len() && bytes[i] == b'%' {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && matches!(bytes[i], b'*' | b'\'' | b'I') {
+            i += 1;
+        }
+        let digits_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > digits_start && i < bytes.len() && bytes[i] == b'$' {
+            i += 1;
+            while i < bytes.len() && matches!(bytes[i], b'*' | b'\'' | b'I') {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if i < bytes.len() {
+            match bytes[i] {
+                b'h' => {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'h' {
+                        i += 1;
+                    }
+                }
+                b'l' => {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'l' {
+                        i += 1;
+                    }
+                }
+                b'j' | b'z' | b't' | b'L' => i += 1,
+                b'w' => {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'f' {
+                        i += 1;
+                    }
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if i < bytes.len() && bytes[i] == b'n' {
+            return true;
+        }
+        if i < bytes.len() {
+            i += 1;
+        }
     }
     false
 }

@@ -51,6 +51,9 @@ const F_MEM: u32 = 0x0100;
 const F_MEM_GROW: u32 = 0x0200;
 const F_WMEM: u32 = 0x0400;
 const F_COOKIE: u32 = 0x0800;
+/// `fmemopen(NULL, …)` owns `mem_buf` until `fclose`. Distinct from
+/// [`F_OWNED_BUF`] (stdio bounce buffer) so `setvbuf` cannot free content.
+const F_MEM_OWNED: u32 = 0x1000;
 
 /// Cookie I/O callbacks (`cookie_io_functions_t` / `_IO_cookie_io_functions_t`).
 #[allow(non_camel_case_types)]
@@ -542,10 +545,15 @@ impl StreamRegistry {
         }
     }
 
-    fn register(&mut self, f: *mut FILE) {
+    /// Registers `f`. Returns `false` when the table is full (caller must
+    /// fail the open with `ENOMEM` rather than returning an untracked stream).
+    fn try_register(&mut self, f: *mut FILE) -> bool {
         if self.len < MAX_OPEN_FILES {
             self.slots[self.len] = f as usize;
             self.len += 1;
+            true
+        } else {
+            false
         }
     }
 
@@ -693,8 +701,10 @@ pub(crate) fn flush_all_streams() -> c_int {
 /// fixed to byte orientation so the wide functions can no longer claim it.
 fn unbuffer_locked(f: &mut FILE) {
     if f.buf_mode != _IONBF && f.orient != 0 {
-        if (f.flags & F_OWNED_BUF) != 0 && !f.buf.is_null() {
-            // SAFETY: an owned buffer came from `malloc` and is dropped here.
+        // Never free `mem_buf` here — memory-stream content is separate from
+        // the stdio bounce buffer (`F_OWNED_BUF`).
+        if (f.flags & F_OWNED_BUF) != 0 && !f.buf.is_null() && f.buf != f.mem_buf {
+            // SAFETY: an owned bounce buffer came from `malloc`.
             unsafe { free(f.buf.cast()) };
             f.flags &= !F_OWNED_BUF;
         }
@@ -720,36 +730,45 @@ fn unbuffer_all_streams() {
             (*std_stream).unlock();
         }
     }
-    let mut snap = [0usize; MAX_OPEN_FILES];
-    let mut snap_len = 0usize;
-    {
-        let reg = STREAMS.lock();
-        for &addr in reg.slots.iter().take(reg.len) {
-            if addr != 0 && snap_len < MAX_OPEN_FILES {
-                snap[snap_len] = addr;
-                snap_len += 1;
-            }
-        }
-    }
-    for &addr in &snap[..snap_len] {
-        let f = {
-            // Same discipline as [`flush_all_streams`]: `STREAMS` + `try_lock`.
+    // Same retry discipline as [`flush_all_streams`]: a busy lock must not leave
+    // a stream buffered across `fcloseall` / exit cleanup.
+    loop {
+        let mut snap = [0usize; MAX_OPEN_FILES];
+        let mut snap_len = 0usize;
+        {
             let reg = STREAMS.lock();
-            if !reg.slots.iter().take(reg.len).any(|&a| a == addr) {
-                continue;
+            for &addr in reg.slots.iter().take(reg.len) {
+                if addr != 0 && snap_len < MAX_OPEN_FILES {
+                    snap[snap_len] = addr;
+                    snap_len += 1;
+                }
             }
-            let f = core::ptr::with_exposed_provenance_mut::<FILE>(addr);
-            // SAFETY: still registered under `STREAMS`; `try_lock` is non-blocking.
-            if unsafe { !(*f).try_lock() } {
-                continue;
-            }
-            f
-        };
-        // SAFETY: `f` is locked above; `fclose` cannot free it until we unlock.
-        unsafe {
-            unbuffer_locked(&mut *f);
-            (*f).unlock();
         }
+        let mut missed = false;
+        for &addr in &snap[..snap_len] {
+            let f = {
+                let reg = STREAMS.lock();
+                if !reg.slots.iter().take(reg.len).any(|&a| a == addr) {
+                    continue;
+                }
+                let f = core::ptr::with_exposed_provenance_mut::<FILE>(addr);
+                // SAFETY: still registered under `STREAMS`; `try_lock` is non-blocking.
+                if unsafe { !(*f).try_lock() } {
+                    missed = true;
+                    continue;
+                }
+                f
+            };
+            // SAFETY: `f` is locked above; `fclose` cannot free it until we unlock.
+            unsafe {
+                unbuffer_locked(&mut *f);
+                (*f).unlock();
+            }
+        }
+        if !missed {
+            break;
+        }
+        let _ = crate::sched::sched_yield();
     }
 }
 
@@ -816,24 +835,45 @@ unsafe fn flush_unlocked(f: &mut FILE) -> c_int {
     if (f.flags & F_MEM) != 0 {
         if (f.flags & F_MEM_GROW) != 0 && !f.mem_user_bufp.is_null() {
             // `open_memstream` / `open_wmemstream`: publish current pointer and size.
-            // SAFETY: caller pointers provided to `open_[w]memstream` remain valid until close.
+            // Seek past end may leave `mem_pos` beyond `mem_cap`; grow and
+            // zero-fill before publishing so `*sizeloc` never exceeds the buffer.
+            // SAFETY: caller pointers from `open_[w]memstream` remain valid until close.
             unsafe {
                 if (f.flags & F_WMEM) != 0 {
-                    if !f.mem_buf.is_null() && f.mem_len + 4 <= f.mem_cap {
-                        core::ptr::copy_nonoverlapping(
-                            [0u8; 4].as_ptr(),
-                            f.mem_buf.add(f.mem_len),
-                            4,
+                    let need = f.mem_pos.saturating_add(4).max(f.mem_len.saturating_add(4));
+                    if !mem_ensure_cap(f, need) {
+                        return EOF;
+                    }
+                    if f.mem_pos > f.mem_len {
+                        crate::string::memset(
+                            f.mem_buf.add(f.mem_len).cast(),
+                            0,
+                            f.mem_pos - f.mem_len,
                         );
                     }
+                    core::ptr::copy_nonoverlapping(
+                        [0u8; 4].as_ptr(),
+                        f.mem_buf.add(f.mem_pos),
+                        4,
+                    );
                     *f.mem_user_bufp = f.mem_buf.cast();
                     if !f.mem_user_sizep.is_null() {
                         *f.mem_user_sizep = f.mem_pos / 4;
                     }
                 } else {
-                    if !f.mem_buf.is_null() && f.mem_len < f.mem_cap {
-                        *f.mem_buf.add(f.mem_len) = 0;
+                    let need = f.mem_pos.saturating_add(1).max(f.mem_len.saturating_add(1));
+                    if !mem_ensure_cap(f, need) {
+                        return EOF;
                     }
+                    if f.mem_pos > f.mem_len {
+                        crate::string::memset(
+                            f.mem_buf.add(f.mem_len).cast(),
+                            0,
+                            f.mem_pos - f.mem_len,
+                        );
+                    }
+                    // NUL immediately after the published region (`mem_pos`).
+                    *f.mem_buf.add(f.mem_pos) = 0;
                     *f.mem_user_bufp = f.mem_buf.cast();
                     if !f.mem_user_sizep.is_null() {
                         *f.mem_user_sizep = f.mem_pos;
@@ -1018,6 +1058,12 @@ pub(crate) unsafe fn fgetc_unlocked_inner(f: &mut FILE) -> c_int {
             f.flags |= F_EOF;
             return EOF;
         }
+        // Cookie callbacks can lie; never publish a length past the buffer.
+        if (n as usize) > f.buf_cap {
+            f.flags |= F_ERR;
+            set_errno(EINVAL);
+            return EOF;
+        }
         f.rpos = 1;
         f.rlen = n as usize;
         // SAFETY: `n >= 1`, so byte 0 is valid.
@@ -1039,22 +1085,30 @@ pub(crate) unsafe fn fputc_unlocked_inner(f: &mut FILE, c: c_int) -> c_int {
         }
         let pos = f.mem_pos;
         if (f.flags & F_MEM_GROW) != 0 {
+            // Need room for the byte and a trailing NUL (open_memstream contract).
             // SAFETY: `f` is a growable memory stream.
-            if !unsafe { mem_ensure_cap(f, pos + 1) } {
+            if !unsafe { mem_ensure_cap(f, pos + 2) } {
                 return EOF;
             }
-            // SAFETY: `pos < f.mem_cap`.
+            if pos > f.mem_len {
+                // Zero the seek gap before writing.
+                // SAFETY: `mem_len..pos` is inside the grown buffer.
+                unsafe {
+                    crate::string::memset(
+                        f.mem_buf.add(f.mem_len).cast(),
+                        0,
+                        pos - f.mem_len,
+                    );
+                }
+            }
+            // SAFETY: `pos + 1 < f.mem_cap` after ensure.
             unsafe { *f.mem_buf.add(pos) = byte };
             f.mem_pos = pos + 1;
             if f.mem_pos > f.mem_len {
                 f.mem_len = f.mem_pos;
             }
-            // SAFETY: `f.mem_len < f.mem_cap` verified before writing NUL sentinel.
-            unsafe {
-                if f.mem_len < f.mem_cap {
-                    *f.mem_buf.add(f.mem_len) = 0;
-                }
-            }
+            // SAFETY: spare byte reserved above.
+            unsafe { *f.mem_buf.add(f.mem_len) = 0 };
             return c_int::from(byte);
         } else {
             if pos >= f.mem_cap {
@@ -1198,7 +1252,14 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut FILE {
         );
         (*mem).flags &= !F_PERM;
     }
-    STREAMS.lock().register(mem);
+    if !STREAMS.lock().try_register(mem) {
+        // SAFETY: `fd` stays with the caller on `fdopen` failure (POSIX); free
+        // only the unused `FILE` allocation.
+        // SAFETY: `mem` is the unused `malloc` block from above.
+        unsafe { free(mem.cast()) };
+        set_errno(ENOMEM);
+        return null_mut();
+    }
     mem
 }
 
@@ -1238,7 +1299,14 @@ pub unsafe extern "C" fn fopen(pathname: *const c_char, mode: *const c_char) -> 
         );
         (*mem).flags &= !F_PERM;
     }
-    STREAMS.lock().register(mem);
+    if !STREAMS.lock().try_register(mem) {
+        // SAFETY: `fd` opened above; stream never published.
+        let _ = unsafe { close(fd) };
+        // SAFETY: `mem` is the unused `malloc` block from above.
+        unsafe { free(mem.cast()) };
+        set_errno(ENOMEM);
+        return null_mut();
+    }
     mem
 }
 
@@ -1394,10 +1462,23 @@ pub unsafe extern "C" fn fclose(stream: *mut FILE) -> c_int {
             }
             f.cookie = null_mut();
             f.cookie_io = cookie_io_functions_t::empty();
-        } else if (f.flags & F_MEM) == 0 && f.fd >= 0 && close(f.fd) < 0 {
-            rc = EOF;
+        } else if (f.flags & F_MEM) == 0 && f.fd >= 0 {
+            if close(f.fd) < 0 {
+                rc = EOF;
+            }
+            // Permanent streams survive `fclose`; poison the descriptor so a
+            // later `open` reclaiming 0/1/2 cannot be written via printf/fwrite,
+            // and a second `fclose` cannot close an unrelated fd.
+            f.fd = -1;
+            f.flags &= !(F_READ | F_WRITE);
         }
-        if (f.flags & F_OWNED_BUF) != 0 && !f.buf.is_null() {
+        // `fmemopen(NULL)` content lives in `mem_buf` (`F_MEM_OWNED`). Do not
+        // free it via `F_OWNED_BUF`/`buf` — that aliasing caused UAF with setvbuf.
+        if (f.flags & F_MEM_OWNED) != 0 && !f.mem_buf.is_null() {
+            free(f.mem_buf.cast());
+            f.mem_buf = null_mut();
+        }
+        if (f.flags & F_OWNED_BUF) != 0 && !f.buf.is_null() && f.buf != f.mem_buf {
             free(f.buf.cast());
             f.buf = null_mut();
         }
@@ -1436,34 +1517,36 @@ pub unsafe extern "C" fn setvbuf(
     unsafe {
         (*stream).lock();
         let f = &mut *stream;
-        if (f.flags & F_OWNED_BUF) != 0 && !f.buf.is_null() {
-            free(f.buf.cast());
-            f.flags &= !F_OWNED_BUF;
-        }
-        f.buf_mode = mode;
-        f.rpos = 0;
-        f.rlen = 0;
-        f.wpos = 0;
-        if mode == _IONBF {
-            f.buf = null_mut();
-            f.buf_cap = 0;
+        // POSIX: a failed `setvbuf` must leave buffering unchanged. Allocate
+        // (when needed) before releasing the old owned buffer.
+        let (new_buf, new_cap, new_owned) = if mode == _IONBF {
+            (null_mut(), 0usize, false)
         } else if !buf.is_null() && size > 0 {
-            f.buf = buf.cast::<u8>();
-            f.buf_cap = size;
+            (buf.cast::<u8>(), size, false)
         } else {
             let cap = if size > 0 { size } else { BUFSIZ };
             let mem = malloc(cap).cast::<u8>();
             if mem.is_null() {
-                f.buf = null_mut();
-                f.buf_cap = 0;
-                f.buf_mode = _IONBF;
                 f.unlock();
                 return -1;
             }
-            f.buf = mem;
-            f.buf_cap = cap;
+            (mem, cap, true)
+        };
+        // Never free `mem_buf` here: memory-stream I/O uses it, and for
+        // `fmemopen(NULL)` it is owned via `F_MEM_OWNED` until `fclose`.
+        if (f.flags & F_OWNED_BUF) != 0 && !f.buf.is_null() && f.buf != f.mem_buf {
+            free(f.buf.cast());
+        }
+        f.flags &= !F_OWNED_BUF;
+        if new_owned {
             f.flags |= F_OWNED_BUF;
         }
+        f.buf = new_buf;
+        f.buf_cap = new_cap;
+        f.buf_mode = mode;
+        f.rpos = 0;
+        f.rlen = 0;
+        f.wpos = 0;
         f.unlock();
     }
     0
@@ -2851,7 +2934,7 @@ pub unsafe extern "C" fn fmemopen(
         }
         // SAFETY: `p` is freshly allocated for `alloc_sz` bytes.
         unsafe { crate::string::memset(p.cast(), 0, alloc_sz) };
-        owned = F_OWNED_BUF;
+        owned = F_MEM_OWNED;
         p
     } else {
         buf.cast::<u8>()
@@ -2890,19 +2973,27 @@ pub unsafe extern "C" fn fmemopen(
     unsafe {
         let mut st = FILE::new_std(-1, sflags | F_MEM, _IONBF, null_mut(), 0);
         st.flags &= !F_PERM;
-        st.mem_buf = if owned != 0 {
-            st.buf = mem_ptr;
-            st.flags |= F_OWNED_BUF;
-            mem_ptr
-        } else {
-            mem_ptr
-        };
+        st.mem_buf = mem_ptr;
+        // Own via `F_MEM_OWNED`, not `F_OWNED_BUF`/`buf`, so `setvbuf` cannot
+        // free the content buffer while mem I/O still references `mem_buf`.
+        if owned != 0 {
+            st.flags |= F_MEM_OWNED;
+        }
         st.mem_len = initial_len;
         st.mem_cap = size;
         st.mem_pos = start_pos;
         core::ptr::write(f, st);
     }
-    STREAMS.lock().register(f);
+    if !STREAMS.lock().try_register(f) {
+        if owned != 0 {
+            // SAFETY: `mem_ptr` came from `malloc`.
+            unsafe { free(mem_ptr.cast()) };
+        }
+        // SAFETY: `f` came from `malloc` above.
+        unsafe { free(f.cast()) };
+        set_errno(ENOMEM);
+        return null_mut();
+    }
     f
 }
 
@@ -2944,7 +3035,12 @@ pub unsafe extern "C" fn fopencookie(
         st.cookie_io = io_funcs;
         core::ptr::write(f, st);
     }
-    STREAMS.lock().register(f);
+    if !STREAMS.lock().try_register(f) {
+        // SAFETY: `f` came from `malloc`; cookie ownership returns to the caller.
+        unsafe { free(f.cast()) };
+        set_errno(ENOMEM);
+        return null_mut();
+    }
     f
 }
 
@@ -2990,7 +3086,16 @@ pub unsafe extern "C" fn open_memstream(ptr: *mut *mut c_char, sizeloc: *mut siz
         st.mem_user_sizep = sizeloc;
         core::ptr::write(f, st);
     }
-    STREAMS.lock().register(f);
+    if !STREAMS.lock().try_register(f) {
+        // SAFETY: `buf` and `f` came from `malloc`; clear published pointer.
+        unsafe {
+            *ptr = null_mut();
+            free(buf.cast());
+            free(f.cast());
+        }
+        set_errno(ENOMEM);
+        return null_mut();
+    }
     f
 }
 
@@ -3040,7 +3145,16 @@ pub(crate) unsafe fn open_wmemstream_file(
         st.mem_user_sizep = sizeloc;
         core::ptr::write(f, st);
     }
-    STREAMS.lock().register(f);
+    if !STREAMS.lock().try_register(f) {
+        // SAFETY: `buf` and `f` came from `malloc`; clear published pointer.
+        unsafe {
+            *ptr = null_mut();
+            free(buf.cast());
+            free(f.cast());
+        }
+        set_errno(ENOMEM);
+        return null_mut();
+    }
     f
 }
 

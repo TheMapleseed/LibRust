@@ -16,7 +16,19 @@ pub use purelibc_core::io_events::{
     SPLICE_F_GIFT, SPLICE_F_MORE, SPLICE_F_MOVE, SPLICE_F_NONBLOCK,
 };
 
-use crate::types::{mode_t, off_t, size_t, ssize_t};
+use crate::errno::set_errno;
+use crate::types::{mode_t, off_t, pid_t, size_t, ssize_t};
+
+/// Linux `F_GETOWN_EX` — returns owner via [`f_owner_ex`] (avoids negative-pgid errno clash).
+const F_GETOWN_EX: c_int = 16;
+/// `f_owner_ex.type`: process-group owner (`F_OWNER_PGRP`).
+const F_OWNER_PGRP: c_int = 2;
+
+#[repr(C)]
+struct f_owner_ex {
+    type_: c_int,
+    pid: pid_t,
+}
 
 /// Internal `openat` taking a resolved `mode`.
 pub(crate) unsafe fn openat_raw(
@@ -185,11 +197,41 @@ const F_SETPIPE_SZ: c_int = 1031;
 const F_ADD_SEALS: c_int = 1033;
 
 unsafe fn vfcntl(fd: c_int, cmd: c_int, mut ap: VaList<'_>) -> c_int {
+    // `F_GETOWN` returns a negative value for process-group owners. Going through
+    // `decode` would treat that as errno; use `F_GETOWN_EX` and map the type.
+    if cmd == F_GETOWN {
+        let mut owner = f_owner_ex {
+            type_: 0,
+            pid: 0,
+        };
+        // SAFETY: kernel writes one `f_owner_ex` at `owner`.
+        let raw = unsafe {
+            syscall3(
+                nr::FCNTL,
+                fd as usize,
+                F_GETOWN_EX as usize,
+                (&raw mut owner) as *mut _ as usize,
+            )
+        };
+        return match decode(raw) {
+            Ok(_) => {
+                if owner.type_ == F_OWNER_PGRP {
+                    -owner.pid
+                } else {
+                    owner.pid
+                }
+            }
+            Err(err) => {
+                set_errno(err.0);
+                -1
+            }
+        };
+    }
     // Cascade rule: never invent a vararg for no-arg commands. Unknown cmds
     // still take a pointer/long (lock ops, `F_GETOWN_EX`, …) as before so
     // existing callers keep working.
     let arg: usize = match cmd {
-        F_GETFD | F_GETFL | F_GETOWN | F_GETSIG | F_GETLEASE | F_GETPIPE_SZ | F_GET_SEALS => 0,
+        F_GETFD | F_GETFL | F_GETSIG | F_GETLEASE | F_GETPIPE_SZ | F_GET_SEALS => 0,
         F_DUPFD | F_DUPFD_CLOEXEC | F_SETFD | F_SETFL | F_SETOWN | F_SETSIG | F_SETLEASE
         | F_NOTIFY | F_SETPIPE_SZ | F_ADD_SEALS => {
             // SAFETY: caller supplies an `int` for integer-argument commands.

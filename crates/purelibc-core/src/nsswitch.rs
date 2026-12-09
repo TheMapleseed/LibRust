@@ -60,6 +60,9 @@ fn map_source(name: &[u8]) -> NssSource {
 
 fn parse_actions(token: &[u8], entry: &mut NssEntry) {
     // Forms: `[!]STATUS=ACTION` inside `[...]`.
+    // glibc: `[!UNAVAIL=return]` means return (stop) when the status is *not*
+    // UNAVAIL — i.e. stop on NOTFOUND (and SUCCESS, already default), while
+    // UNAVAIL continues. Stripping `!` and treating it as positive inverts that.
     let inner = token
         .strip_prefix(b"[")
         .and_then(|t| t.strip_suffix(b"]"))
@@ -68,15 +71,32 @@ fn parse_actions(token: &[u8], entry: &mut NssEntry) {
         if part.is_empty() {
             continue;
         }
-        let (status, action) = match part.iter().position(|&b| b == b'=') {
+        let (status_tok, action) = match part.iter().position(|&b| b == b'=') {
             Some(i) => (&part[..i], &part[i + 1..]),
             None => continue,
         };
-        let status = status.strip_prefix(b"!").unwrap_or(status);
+        let negated = status_tok.first() == Some(&b'!');
+        let status = status_tok.strip_prefix(b"!").unwrap_or(status_tok);
         let stop = matches!(action, b"return" | b"RETURN");
         match status {
-            b"UNAVAIL" | b"unavail" => entry.stop_on_unavail = stop,
-            b"NOTFOUND" | b"notfound" => entry.stop_on_notfound = stop,
+            b"UNAVAIL" | b"unavail" => {
+                if negated {
+                    if stop {
+                        entry.stop_on_notfound = true;
+                    }
+                } else {
+                    entry.stop_on_unavail = stop;
+                }
+            }
+            b"NOTFOUND" | b"notfound" => {
+                if negated {
+                    if stop {
+                        entry.stop_on_unavail = true;
+                    }
+                } else {
+                    entry.stop_on_notfound = stop;
+                }
+            }
             _ => {}
         }
     }
@@ -122,13 +142,43 @@ pub fn sources_for(file: &[u8], db: &[u8], out: &mut [NssEntry; MAX_NSS_SOURCES]
             rest = r;
         }
         let mut pending: Option<NssEntry> = None;
+        // Tokens are whitespace-split, but action brackets may contain spaces
+        // (`[NOTFOUND=return UNAVAIL=continue]`). Reassemble until `]`.
+        let mut action_buf = [0u8; 128];
+        let mut action_len = 0usize;
+        let mut in_action = false;
         for tok in rest.split(|&b| b == b' ' || b == b'\t') {
             if tok.is_empty() {
                 continue;
             }
+            if in_action {
+                if action_len + 1 + tok.len() > action_buf.len() {
+                    in_action = false;
+                    action_len = 0;
+                    continue;
+                }
+                action_buf[action_len] = b' ';
+                action_len += 1;
+                action_buf[action_len..action_len + tok.len()].copy_from_slice(tok);
+                action_len += tok.len();
+                if tok.ends_with(b"]") {
+                    if let Some(ref mut e) = pending {
+                        parse_actions(&action_buf[..action_len], e);
+                    }
+                    in_action = false;
+                    action_len = 0;
+                }
+                continue;
+            }
             if tok.starts_with(b"[") {
-                if let Some(ref mut e) = pending {
-                    parse_actions(tok, e);
+                if tok.ends_with(b"]") {
+                    if let Some(ref mut e) = pending {
+                        parse_actions(tok, e);
+                    }
+                } else if tok.len() <= action_buf.len() {
+                    action_buf[..tok.len()].copy_from_slice(tok);
+                    action_len = tok.len();
+                    in_action = true;
                 }
                 continue;
             }
@@ -183,11 +233,25 @@ shadow:         files
         assert_eq!(n, 3);
         assert_eq!(out[0].source, NssSource::Files);
         assert_eq!(out[1].source, NssSource::Dns);
-        assert!(out[1].stop_on_unavail);
+        // `[!UNAVAIL=return]`: continue on UNAVAIL, stop on NOTFOUND.
+        assert!(!out[1].stop_on_unavail);
+        assert!(out[1].stop_on_notfound);
         assert_eq!(out[2].source, NssSource::Unsupported);
 
         let n = sources_for(b"", b"passwd", &mut out);
         assert_eq!(n, 1);
         assert_eq!(out[0].source, NssSource::Files);
+
+        // Multi-status brackets must not be split into fake sources.
+        let n = sources_for(
+            b"hosts: files dns [NOTFOUND=return UNAVAIL=continue]\n",
+            b"hosts",
+            &mut out,
+        );
+        assert_eq!(n, 2);
+        assert_eq!(out[0].source, NssSource::Files);
+        assert_eq!(out[1].source, NssSource::Dns);
+        assert!(out[1].stop_on_notfound);
+        assert!(!out[1].stop_on_unavail);
     }
 }

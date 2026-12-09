@@ -883,34 +883,44 @@ unsafe extern "C" fn sigsetxid_handler(sig: c_int, info: *mut siginfo_t, _uctx: 
 }
 
 fn ensure_setxid_handler() {
-    match SETXID_HANDLER_INIT.load(Ordering::Acquire) {
-        2 => (),
-        0 if SETXID_HANDLER_INIT
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok() =>
-        {
-            let kact = CancelKernelSigAction {
-                handler: sigsetxid_handler as *const () as usize,
-                flags: (SA_SIGINFO | SA_RESTORER | SA_RESTART) as c_uint as c_ulong,
-                restorer: purelibc_restore_rt,
-                mask: 0,
-            };
-            // SAFETY: `kact` is a valid kernel `rt_sigaction` descriptor for internal `SIGSETXID`.
-            let _ = unsafe {
-                syscall4(
-                    nr::RT_SIGACTION,
-                    SIGSETXID as usize,
-                    (&raw const kact) as usize,
-                    0,
-                    core::mem::size_of::<u64>(),
-                )
-            };
-            SETXID_HANDLER_INIT.store(2, Ordering::Release);
-        }
-        _ => {
-            while SETXID_HANDLER_INIT.load(Ordering::Acquire) != 2 {
-                core::hint::spin_loop();
+    // Mirror [`ensure_cancel_handler`]: waiters must not spin forever on `!= 2`,
+    // and a failed install must not latch as armed (default terminate on SIGSETXID).
+    loop {
+        match SETXID_HANDLER_INIT.load(Ordering::Acquire) {
+            2 => return,
+            0 if SETXID_HANDLER_INIT
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok() =>
+            {
+                let kact = CancelKernelSigAction {
+                    handler: sigsetxid_handler as *const () as usize,
+                    flags: (SA_SIGINFO | SA_RESTORER | SA_RESTART) as c_uint as c_ulong,
+                    restorer: purelibc_restore_rt,
+                    mask: 0,
+                };
+                // SAFETY: `kact` is a valid kernel `rt_sigaction` descriptor for internal `SIGSETXID`.
+                let raw = unsafe {
+                    syscall4(
+                        nr::RT_SIGACTION,
+                        SIGSETXID as usize,
+                        (&raw const kact) as usize,
+                        0,
+                        core::mem::size_of::<u64>(),
+                    )
+                };
+                if decode(raw).is_ok() {
+                    SETXID_HANDLER_INIT.store(2, Ordering::Release);
+                } else {
+                    SETXID_HANDLER_INIT.store(0, Ordering::Release);
+                }
+                return;
             }
+            1 => {
+                while SETXID_HANDLER_INIT.load(Ordering::Acquire) == 1 {
+                    core::hint::spin_loop();
+                }
+            }
+            _ => core::hint::spin_loop(),
         }
     }
 }
@@ -946,7 +956,9 @@ fn setxid_target_tid(rec: &ThreadRecord) -> Option<c_int> {
     } else {
         rec.tid_futex.load(Ordering::Acquire)
     };
-    (tid > 1).then_some(tid)
+    // `tid > 0`: allow PID 1's main thread (`tid == 1`). Rejecting `<= 1`
+    // would skip credential changes on init while still returning success.
+    (tid > 0).then_some(tid)
 }
 
 /// Calls `f` for every record of a live thread other than the caller.
@@ -998,13 +1010,21 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
     // SAFETY: credential system calls take integer ids (or, for `setgroups`,
     // a list the caller keeps alive across this call).
     let direct = || unsafe { syscall3(nr, ids[0], ids[1], ids[2]) };
+    // Take the create gate before sampling the thread count so `pthread_create`
+    // cannot clone a sibling that still holds the old credentials after a
+    // single-thread fast-path `set*id`.
+    let _gate = CreateGateExclusive::enter();
     if ACTIVE_THREAD_COUNT.load(Ordering::Acquire) <= 1 {
         return crate::ret_c_int(direct());
     }
     ensure_setxid_handler();
+    // Fail closed: signalling SIGSETXID without a handler terminates the process.
+    if SETXID_HANDLER_INIT.load(Ordering::Acquire) != 2 {
+        crate::errno::set_errno(EAGAIN);
+        return -1;
+    }
     // Resolved before `REGISTRY` is held: an uncached lookup takes that lock.
     let me = current_thread_record();
-    let _gate = CreateGateExclusive::enter();
     let reg = REGISTRY.lock();
     let pid = crate::unistd::getpid();
 
@@ -2982,7 +3002,59 @@ pub unsafe extern "C" fn pthread_setname_np(thread: pthread_t, name: *const c_ch
             Err(e) => e.0,
         };
     }
-    0
+    let tid = match thread_tid_of(thread) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    // Other threads: write `/proc/self/task/<tid>/comm` (glibc).
+    let mut path = [0u8; 64];
+    let prefix = b"/proc/self/task/";
+    path[..prefix.len()].copy_from_slice(prefix);
+    let mut n = tid as u32;
+    let mut tmp = [0u8; 10];
+    let mut i = 0;
+    loop {
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        i += 1;
+        if n == 0 {
+            break;
+        }
+    }
+    let mut p = prefix.len();
+    while i > 0 {
+        i -= 1;
+        path[p] = tmp[i];
+        p += 1;
+    }
+    let suffix = b"/comm";
+    path[p..p + suffix.len()].copy_from_slice(suffix);
+    path[p + suffix.len()] = 0;
+    // SAFETY: `name` is NUL-terminated; length capped like `PR_SET_NAME` (15 + NUL).
+    let name_bytes = unsafe { crate::ffi::cstr(name) }.unwrap_or(&[]);
+    let write_len = name_bytes.len().min(15);
+    // SAFETY: path is NUL-terminated.
+    let fd = unsafe {
+        crate::fcntl::openat_raw(
+            crate::fcntl::AT_FDCWD,
+            path.as_ptr().cast(),
+            crate::fcntl::O_WRONLY | crate::fcntl::O_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return crate::errno::get_errno();
+    }
+    // SAFETY: `fd` open; `name` readable for `write_len`.
+    let w = unsafe { crate::unistd::write(fd, name.cast(), write_len) };
+    let err = if w < 0 {
+        crate::errno::get_errno()
+    } else {
+        0
+    };
+    // SAFETY: `fd` was opened above and is not otherwise closed.
+    let _ = unsafe { crate::unistd::close(fd) };
+    err
 }
 
 fn thread_tid_of(thread: pthread_t) -> Result<c_int, c_int> {
@@ -3007,6 +3079,10 @@ fn thread_tid_of(thread: pthread_t) -> Result<c_int, c_int> {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn pthread_cancel(thread: pthread_t) -> c_int {
     ensure_cancel_handler();
+    // Fail closed: signalling SIGCANCEL without a handler terminates the process.
+    if CANCEL_HANDLER_INIT.load(Ordering::Acquire) != 2 {
+        return EAGAIN;
+    }
     let ptr = thread as usize;
     let tid = if ptr == MAIN_RECORD.as_ptr() as usize {
         // SAFETY: `MAIN_RECORD` lives statically for the lifetime of the process.

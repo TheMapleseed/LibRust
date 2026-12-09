@@ -385,11 +385,30 @@ fn send_dns_tcp(
     }
     framed[0..2].copy_from_slice(&(pkt.len() as u16).to_be_bytes());
     framed[2..2 + pkt.len()].copy_from_slice(pkt);
-    // SAFETY: connected stream; framed query is readable.
-    let sent = unsafe { send(fd, framed.as_ptr().cast(), 2 + pkt.len(), 0) };
-    if sent < 0 {
-        let _ = unsafe { close(fd) };
-        return Ok(false);
+    let total = 2 + pkt.len();
+    let mut sent_total = 0usize;
+    while sent_total < total {
+        // SAFETY: connected stream; remaining framed query is readable.
+        let n = unsafe {
+            send(
+                fd,
+                framed.as_ptr().add(sent_total).cast(),
+                total - sent_total,
+                0,
+            )
+        };
+        if n < 0 {
+            if get_errno() == crate::errno::EINTR {
+                continue;
+            }
+            let _ = unsafe { close(fd) };
+            return Ok(false);
+        }
+        if n == 0 {
+            let _ = unsafe { close(fd) };
+            return Ok(false);
+        }
+        sent_total += n as usize;
     }
     let mut pfd = pollfd {
         fd,
@@ -999,11 +1018,17 @@ pub unsafe extern "C" fn getaddrinfo(
                                 );
                                 last_dns_rc = rc;
                                 if addr_cnt == 0 {
-                                    if rc != 0 && nss_ent.stop_on_unavail {
-                                        return rc;
-                                    }
-                                    if nss_ent.stop_on_notfound {
+                                    // Temporary / hard resolver failures are not
+                                    // NOTFOUND; `[NOTFOUND=return]` must not skip
+                                    // later sources on `EAI_AGAIN` / `EAI_FAIL`.
+                                    if rc == EAI_AGAIN || rc == EAI_FAIL || rc == EAI_SYSTEM {
+                                        if nss_ent.stop_on_unavail {
+                                            return rc;
+                                        }
+                                    } else if nss_ent.stop_on_notfound {
                                         break;
+                                    } else if rc != 0 && nss_ent.stop_on_unavail {
+                                        return rc;
                                     }
                                 }
                             }

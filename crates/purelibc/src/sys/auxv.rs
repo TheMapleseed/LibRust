@@ -66,6 +66,12 @@ pub(crate) unsafe fn install(auxv: *const c_ulong) {
     AUXV.store(auxv.cast_mut(), Ordering::Release);
 }
 
+/// Whether the CRT has installed the process auxiliary vector.
+#[must_use]
+pub(crate) fn is_installed() -> bool {
+    !AUXV.load(Ordering::Acquire).is_null()
+}
+
 /// Returns the value of the auxiliary-vector entry with type `kind`. Returns `0` and
 /// sets `errno` to `ENOENT` if there is no such entry.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]

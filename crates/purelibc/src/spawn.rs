@@ -850,22 +850,23 @@ unsafe fn child_setup(
             continue;
         }
         let bit = 1u64 << (sig - 1);
-        let handler = if (flags & POSIX_SPAWN_SETSIGDEF) != 0 && (attr.__sd.__val[0] & bit) != 0 {
+        // `CLONE_CLEAR_SIGHAND` resets caught handlers (including SIGCANCEL /
+        // SIGSETXID) to SIG_DFL. Keep internals ignored across exec, and never
+        // let SETSIGDEF force them back to default.
+        let handler = if (INTERNAL_SIG_MASK & bit) != 0 {
+            SIG_IGN
+        } else if (flags & POSIX_SPAWN_SETSIGDEF) != 0 && (attr.__sd.__val[0] & bit) != 0 {
             SIG_DFL
         } else if !args.use_clone3 && (hset & bit) != 0 {
-            if (INTERNAL_SIG_MASK & bit) != 0 {
-                SIG_IGN
-            } else {
-                match kernel_handler(sig) {
-                    Ok(SIG_IGN | SIG_DFL) => continue,
-                    Ok(_) => SIG_DFL,
-                    Err(e) => {
-                        // Signal sanitization is part of spawn's security
-                        // contract; soft-continuing would exec with unknown
-                        // handlers still installed in the parent's address space.
-                        errno.0 = e;
-                        return Err(());
-                    }
+            match kernel_handler(sig) {
+                Ok(SIG_IGN | SIG_DFL) => continue,
+                Ok(_) => SIG_DFL,
+                Err(e) => {
+                    // Signal sanitization is part of spawn's security
+                    // contract; soft-continuing would exec with unknown
+                    // handlers still installed in the parent's address space.
+                    errno.0 = e;
+                    return Err(());
                 }
             }
         } else {

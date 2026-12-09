@@ -232,7 +232,9 @@ fn maps_verdict(start: usize, end: usize) -> Readonly {
     };
     if fd < 0 {
         let e = crate::errno::get_errno();
-        return if e == crate::errno::ENOENT || e == crate::errno::EACCES {
+        // `ENOENT`: no procfs (match glibc fail-open). `EACCES`: procfs is
+        // present but locked down — fail closed so writable formats cannot use `%n`.
+        return if e == crate::errno::ENOENT {
             Readonly::ProcfsInaccessible
         } else {
             Readonly::ProcfsOpenFail

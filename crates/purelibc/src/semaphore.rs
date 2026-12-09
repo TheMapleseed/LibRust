@@ -15,7 +15,7 @@ use crate::pthread::{
     __purelibc_cleanup_pop, __purelibc_cleanup_push, CleanupNode, pthread_testcancel, syscall_cp,
 };
 use crate::sys::mman::{MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, mmap, munmap};
-use crate::sys::stat::fstat;
+use crate::sys::stat::{S_IFMT, S_IFREG, fstat};
 use crate::types::{dev_t, ino_t, mode_t, off_t, stat, timespec};
 use crate::unistd::{close, link, unlink, write};
 
@@ -556,9 +556,9 @@ pub unsafe extern "C" fn sem_open(name: *const c_char, oflag: c_int, mut ap: ...
         unsafe { close(fd) };
         return SEM_FAILED;
     }
-    // Refuse truncated/corrupt semaphore files before mmap so we never map
-    // less than one `sem_t` and then touch past EOF (SIGBUS).
-    if st.st_size < core::mem::size_of::<sem_t>() as off_t {
+    // Refuse non-regular / truncated semaphore files before mmap so we never
+    // map less than one `sem_t` and then touch past EOF (SIGBUS).
+    if (st.st_mode & S_IFMT) != S_IFREG || st.st_size < core::mem::size_of::<sem_t>() as off_t {
         // SAFETY: `fd` is open.
         unsafe { close(fd) };
         set_errno(EINVAL);
@@ -589,10 +589,26 @@ pub unsafe extern "C" fn sem_open(name: *const c_char, oflag: c_int, mut ap: ...
         )
     };
     let map_err = get_errno();
+    if mapped == MAP_FAILED {
+        // SAFETY: `fd` is open.
+        unsafe { close(fd) };
+        set_errno(map_err);
+        return SEM_FAILED;
+    }
+    // Re-check after map so a truncate between the first `fstat` and `mmap`
+    // cannot leave a short object under a full-sized mapping.
+    let mut st_after = stat::default();
+    // SAFETY: `fd` still open; `st_after` is writable.
+    let st_rc = unsafe { fstat(fd, &mut st_after) };
     // SAFETY: `fd` is open.
     unsafe { close(fd) };
-    if mapped == MAP_FAILED {
-        set_errno(map_err);
+    if st_rc < 0
+        || (st_after.st_mode & S_IFMT) != S_IFREG
+        || st_after.st_size < core::mem::size_of::<sem_t>() as off_t
+    {
+        // SAFETY: `mapped` was just created with `size_of::<sem_t>()`.
+        unsafe { munmap(mapped, core::mem::size_of::<sem_t>()) };
+        set_errno(EINVAL);
         return SEM_FAILED;
     }
     let sem_ptr = mapped.cast::<sem_t>();

@@ -9,7 +9,7 @@ use purelibc_core::pwd_grp::{
     GroupEntry, collect_group_members, group_has_member, pack_cstr_into, parse_group_line,
 };
 
-use crate::errno::{EINVAL, ENOMEM, ERANGE, get_errno, set_errno};
+use crate::errno::{EINVAL, ENOMEM, ENOSYS, ERANGE, get_errno, set_errno};
 use crate::ffi::{SyncCell, cstr};
 use crate::owned::OwnedBytes;
 use crate::stdio::printf::fprintf;
@@ -143,6 +143,8 @@ unsafe fn lookup_group_r(
         stop_on_notfound: false,
     }; purelibc_core::nsswitch::MAX_NSS_SOURCES];
     let nsrc = crate::nss::group_sources(&mut sources);
+    let mut last_unavail = 0;
+    let mut saw_notfound = false;
     for entry in sources.iter().take(nsrc) {
         match entry.source {
             purelibc_core::nsswitch::NssSource::Files
@@ -154,11 +156,13 @@ unsafe fn lookup_group_r(
                         return 0;
                     }
                     Ok(false) => {
+                        saw_notfound = true;
                         if entry.stop_on_notfound {
                             return 0;
                         }
                     }
                     Err(err) => {
+                        last_unavail = err;
                         if entry.stop_on_unavail {
                             return err;
                         }
@@ -167,13 +171,18 @@ unsafe fn lookup_group_r(
             }
             purelibc_core::nsswitch::NssSource::Dns
             | purelibc_core::nsswitch::NssSource::Unsupported => {
+                last_unavail = ENOSYS;
                 if entry.stop_on_unavail {
-                    return 0;
+                    return ENOSYS;
                 }
             }
         }
     }
-    0
+    if !saw_notfound && last_unavail != 0 {
+        last_unavail
+    } else {
+        0
+    }
 }
 
 /// Reentrant lookup of group database entry by name (`getgrnam_r(3)`).
