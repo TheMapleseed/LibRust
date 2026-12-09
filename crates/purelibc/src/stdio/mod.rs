@@ -16,7 +16,8 @@ use purelibc_core::fcntl::{F_APPEND, F_READ, F_WRITE, parse_fopen_mode};
 
 use crate::errno::{EBADF, EINVAL, EISDIR, ENOMEM, EOVERFLOW, ESPIPE, get_errno, set_errno};
 use crate::fcntl::{
-    AT_FDCWD, F_GETFL, F_SETFL, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, fcntl, openat_raw,
+    AT_FDCWD, FD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL,
+    O_RDWR, O_TRUNC, fcntl, openat_raw,
 };
 use crate::ffi::{SyncCell, cstr};
 use crate::malloc::{free, malloc, realloc};
@@ -903,16 +904,25 @@ unsafe fn flush_unlocked(f: &mut FILE) -> c_int {
         let unread = f.rlen - f.rpos + usize::from(f.unget_len);
         if unread > 0 {
             if (f.flags & F_COOKIE) != 0 {
-                if let Some(seek_fn) = f.cookie_io.seek {
-                    let mut pos = -(unread as off_t);
-                    // SAFETY: cookie seek with relative rewind of unread bytes.
-                    if unsafe { seek_fn(f.cookie, &raw mut pos, SEEK_CUR) } != 0 {
-                        f.flags |= F_ERR;
-                        return EOF;
-                    }
+                let Some(seek_fn) = f.cookie_io.seek else {
+                    // No seek callback: cannot restore the cookie position.
+                    f.flags |= F_ERR;
+                    set_errno(crate::errno::ESPIPE);
+                    return EOF;
+                };
+                let mut pos = -(unread as off_t);
+                // SAFETY: cookie seek with relative rewind of unread bytes.
+                if unsafe { seek_fn(f.cookie, &raw mut pos, SEEK_CUR) } != 0 {
+                    f.flags |= F_ERR;
+                    return EOF;
                 }
             } else if f.fd >= 0 {
-                let _ = lseek(f.fd, -(unread as off_t), SEEK_CUR);
+                // Discarding unread data without a successful rewind loses input
+                // on pipes/sockets; surface the error instead (glibc/`musl`).
+                if lseek(f.fd, -(unread as off_t), SEEK_CUR) < 0 {
+                    f.flags |= F_ERR;
+                    return EOF;
+                }
             }
         }
         f.rpos = 0;
@@ -1227,16 +1237,29 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut FILE {
         return null_mut();
     }
     // SAFETY: `mode` is NUL-terminated.
-    let Some((sflags, _oflags)) = (unsafe { parse_mode(mode) }) else {
+    let Some((sflags, oflags)) = (unsafe { parse_mode(mode) }) else {
         set_errno(EINVAL);
         return null_mut();
     };
     if (sflags & F_APPEND) != 0 {
         // SAFETY: `F_GETFL` takes no extra args.
         let fl = unsafe { fcntl(fd, F_GETFL) };
-        if fl >= 0 && (fl & O_APPEND) == 0 {
+        if fl < 0 {
+            return null_mut();
+        }
+        if (fl & O_APPEND) == 0 {
+            // Fail closed: do not advertise append mode the FD does not have.
             // SAFETY: `F_SETFL` takes one `c_int`.
-            let _ = unsafe { fcntl(fd, F_SETFL, fl | O_APPEND) };
+            if unsafe { fcntl(fd, F_SETFL, fl | O_APPEND) } < 0 {
+                return null_mut();
+            }
+        }
+    }
+    // Mode `e` means close-on-exec; `fdopen` must honor it the same as `fopen`.
+    if (oflags & O_CLOEXEC) != 0 {
+        // SAFETY: `F_SETFD` takes one `c_int`.
+        if unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } < 0 {
+            return null_mut();
         }
     }
     let mem = malloc(core::mem::size_of::<FILE>()).cast::<FILE>();
@@ -1351,22 +1374,115 @@ pub unsafe extern "C" fn freopen(
     f.rpos = 0;
     f.rlen = 0;
     f.last_op = 0;
-    if !pathname.is_null() {
-        if f.fd >= 0 {
-            // SAFETY: replacing the open stream's descriptor.
-            let _ = unsafe { close(f.fd) };
+    // Tear down cookie / memory associations before rebuilding flags so we do
+    // not leak `F_MEM_OWNED` buffers or skip cookie `close`.
+    if (f.flags & F_COOKIE) != 0 {
+        if let Some(close_fn) = f.cookie_io.close {
+            // SAFETY: cookie close under stream lock before dissociation.
+            let _ = unsafe { close_fn(f.cookie) };
         }
+        f.cookie = null_mut();
+        f.cookie_io = cookie_io_functions_t::empty();
+    }
+    if (f.flags & F_MEM_OWNED) != 0 && !f.mem_buf.is_null() {
+        // SAFETY: `fmemopen(NULL)` buffer owned until dissociation.
+        unsafe { free(f.mem_buf.cast()) };
+        f.mem_buf = null_mut();
+    } else if (f.flags & F_MEM_GROW) != 0 {
+        // `open_[w]memstream`: buffer already published to the caller; drop our
+        // pointers without freeing.
+        f.mem_buf = null_mut();
+        f.mem_user_bufp = null_mut();
+        f.mem_user_sizep = null_mut();
+    } else if (f.flags & F_MEM) != 0 {
+        // Caller-supplied `fmemopen` buffer; just forget the association.
+        f.mem_buf = null_mut();
+    }
+    f.mem_len = 0;
+    f.mem_cap = 0;
+    f.mem_pos = 0;
+    if !pathname.is_null() {
+        // Keep the stream on its original descriptor number (glibc/musl):
+        // close-then-open can move stdout/stderr off 1/2 and leave the old
+        // slot free for a later open. Open first, then `dup2` onto `old_fd`.
+        let old_fd = f.fd;
         // SAFETY: `pathname` is NUL-terminated.
         let new_fd = unsafe { openat_raw(AT_FDCWD, pathname, oflags, 0o666) };
         if new_fd < 0 {
-            f.fd = -1;
+            // Leave the prior fd associated; fail the reopen.
             f.unlock();
             return null_mut();
         }
-        f.fd = new_fd;
+        if old_fd >= 0 {
+            if new_fd != old_fd {
+                // SAFETY: relocate the new open onto the stream's fd slot.
+                if crate::unistd::dup2(new_fd, old_fd) < 0 {
+                    // SAFETY: `new_fd` was opened above and is not the stream fd.
+                    let _ = unsafe { close(new_fd) };
+                    f.unlock();
+                    return null_mut();
+                }
+                // SAFETY: spare descriptor from `open`.
+                let _ = unsafe { close(new_fd) };
+            }
+            f.fd = old_fd;
+        } else {
+            f.fd = new_fd;
+        }
+    } else if f.fd >= 0 {
+        // Null pathname: same descriptor, update open-file status to match mode.
+        // Fail closed on attribute errors so the stream does not advertise a mode
+        // the descriptor does not actually have.
+        // SAFETY: `F_GETFL` takes no extra args.
+        let fl = unsafe { fcntl(f.fd, F_GETFL) };
+        if fl < 0 {
+            f.unlock();
+            return null_mut();
+        }
+        let mut nfl = fl;
+        if (oflags & O_APPEND) != 0 {
+            nfl |= O_APPEND;
+        } else {
+            nfl &= !O_APPEND;
+        }
+        if nfl != fl {
+            // SAFETY: `F_SETFL` takes one `c_int`.
+            if unsafe { fcntl(f.fd, F_SETFL, nfl) } < 0 {
+                f.unlock();
+                return null_mut();
+            }
+        }
+        // SAFETY: `F_GETFD` takes no extra args.
+        let fdflags = unsafe { fcntl(f.fd, F_GETFD) };
+        if fdflags < 0 {
+            f.unlock();
+            return null_mut();
+        }
+        let want_cloexec = (oflags & O_CLOEXEC) != 0;
+        let have_cloexec = (fdflags & FD_CLOEXEC) != 0;
+        if want_cloexec != have_cloexec {
+            let new_fdflags = if want_cloexec {
+                fdflags | FD_CLOEXEC
+            } else {
+                fdflags & !FD_CLOEXEC
+            };
+            // SAFETY: `F_SETFD` takes one `c_int`.
+            if unsafe { fcntl(f.fd, F_SETFD, new_fdflags) } < 0 {
+                f.unlock();
+                return null_mut();
+            }
+        }
+        if (oflags & O_TRUNC) != 0 {
+            // `"w"` / `"w+"` truncate the existing open file (glibc/musl).
+            if crate::unistd::ftruncate(f.fd, 0) != 0 {
+                f.unlock();
+                return null_mut();
+            }
+        }
     }
     let perm = f.flags & F_PERM;
     let owned = f.flags & F_OWNED_BUF;
+    // Drop MEM/COOKIE/MEM_OWNED/MEM_GROW/WMEM; keep permanent + bounce ownership.
     f.flags = sflags | perm | owned;
     f.orient = 0;
     f.unlock();
@@ -2885,17 +3001,18 @@ pub unsafe extern "C" fn rename(oldpath: *const c_char, newpath: *const c_char) 
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tmpfile() -> *mut FILE {
     let mut tmpl = *b"/tmp/purelibc-tmpfile-XXXXXX\0";
+    // POSIX requires the `tmpfile` descriptor to be close-on-exec.
     // SAFETY: `tmpl` is a valid mutable template.
-    let fd = unsafe { crate::stdlib::mkstemp(tmpl.as_mut_ptr().cast()) };
+    let fd = unsafe { crate::stdlib::mkostemp(tmpl.as_mut_ptr().cast(), O_CLOEXEC) };
     if fd < 0 {
         return null_mut();
     }
     // SAFETY: `tmpl` is NUL-terminated.
     let _ = unsafe { unlink(tmpl.as_ptr().cast()) };
-    // SAFETY: valid `"w+"` mode literal.
-    let f = unsafe { fdopen(fd, c"w+".as_ptr()) };
+    // SAFETY: valid `"w+e"` mode literal (`e` is idempotent with `O_CLOEXEC`).
+    let f = unsafe { fdopen(fd, c"w+e".as_ptr()) };
     if f.is_null() {
-        // SAFETY: `fd` was opened by `mkstemp` above and `fdopen` failed.
+        // SAFETY: `fd` was opened by `mkostemp` above and `fdopen` failed.
         let _ = unsafe { close(fd) };
     }
     f
@@ -3576,9 +3693,11 @@ pub unsafe extern "C" fn popen(command: *const c_char, type_mode: *const c_char)
         set_errno(EINVAL);
         return null_mut();
     };
-    let is_read = match mode {
-        b"r" | b"re" => true,
-        b"w" | b"we" => false,
+    let (is_read, want_cloexec) = match mode {
+        b"r" => (true, false),
+        b"re" => (true, true),
+        b"w" => (false, false),
+        b"we" => (false, true),
         _ => {
             set_errno(EINVAL);
             return null_mut();
@@ -3586,7 +3705,9 @@ pub unsafe extern "C" fn popen(command: *const c_char, type_mode: *const c_char)
     };
 
     let mut fds = [0 as c_int; 2];
-    // SAFETY: `fds` has space for 2 descriptors.
+    // SAFETY: `fds` has space for 2 descriptors. Always CLOEXEC across `fork`
+    // so the child's unused end cannot leak into `exec`; the parent end is
+    // adjusted below when the mode lacks `e`.
     if unsafe { crate::unistd::pipe2(fds.as_mut_ptr(), crate::fcntl::O_CLOEXEC) } < 0 {
         return null_mut();
     }
@@ -3612,12 +3733,16 @@ pub unsafe extern "C" fn popen(command: *const c_char, type_mode: *const c_char)
         };
         // SAFETY: closing unused end and duplicating active end onto stdio fd in child.
         unsafe {
-            let _ = close(drop_fd);
+            if close(drop_fd) < 0 {
+                crate::unistd::_exit(127);
+            }
             if keep_fd != target_fd {
-                let _ = crate::unistd::dup2(keep_fd, target_fd);
+                if crate::unistd::dup2(keep_fd, target_fd) < 0 {
+                    crate::unistd::_exit(127);
+                }
                 let _ = close(keep_fd);
-            } else {
-                let _ = fcntl(target_fd, crate::fcntl::F_SETFD, 0);
+            } else if fcntl(target_fd, F_SETFD, 0) < 0 {
+                crate::unistd::_exit(127);
             }
             let mut argv = [
                 c"sh".as_ptr().cast_mut(),
@@ -3647,6 +3772,19 @@ pub unsafe extern "C" fn popen(command: *const c_char, type_mode: *const c_char)
             let _ = crate::sys::wait::waitpid(pid, &mut st, 0);
         }
         return null_mut();
+    }
+    // glibc: modes without `e` leave the pipe end inheritable across `exec`.
+    if !want_cloexec {
+        // SAFETY: `parent_fd` is the live stream descriptor.
+        if unsafe { fcntl(parent_fd, F_SETFD, 0) } < 0 {
+            // SAFETY: roll back stream + child on attribute failure.
+            unsafe {
+                let _ = fclose(stream);
+                let mut st: c_int = 0;
+                let _ = crate::sys::wait::waitpid(pid, &mut st, 0);
+            }
+            return null_mut();
+        }
     }
     if !POPEN_PROCS.lock().insert(stream, pid) {
         // SAFETY: registry full; close stream and reap child.

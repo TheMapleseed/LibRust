@@ -7,8 +7,8 @@ use purelibc_alloc::{free, malloc};
 use purelibc_core::net::{
     AF_INET, AF_INET6, AF_UNSPEC, DNS_TYPE_A, DNS_TYPE_AAAA, DnsStatus, IPPROTO_TCP, IPPROTO_UDP,
     ResolvedAddr, SOCK_DGRAM, SOCK_STREAM, decode_dns_response_ex, encode_dns_query, format_ipv4,
-    format_ipv6, gai_error_str, htons_u16, lookup_hosts, lookup_hosts_canon, lookup_services,
-    ntohs_u16, parse_ipv4, parse_ipv6, parse_port, parse_resolv_conf, reverse_hosts,
+    format_ipv6, gai_error_str, htons_u16, lookup_hosts_canon, lookup_hosts_ex, lookup_services,
+    ntohs_u16, parse_ipv4, parse_ipv6, parse_port, parse_resolv_conf_ex, reverse_hosts,
     reverse_services, split_ipv6_scope,
 };
 pub use purelibc_core::net::{
@@ -32,7 +32,10 @@ use crate::unistd::close;
 const MAX_CANDIDATES: usize = 32;
 const MAX_DNS_NAMESERVERS: usize = 3;
 
-/// True when `family` appears locally configured (UDP connect route probe).
+/// True when the local system has the address family available (`AI_ADDRCONFIG`).
+///
+/// Uses bind-to-unspecified rather than a TEST-NET/`2001:db8::` route probe, so
+/// loopback-only and no-default-route hosts still count as configured (POSIX).
 fn family_configured(family: c_int) -> bool {
     let fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if fd < 0 {
@@ -42,16 +45,13 @@ fn family_configured(family: c_int) -> bool {
         AF_INET => {
             let sa = sockaddr_in {
                 sin_family: AF_INET as sa_family_t,
-                sin_port: htons_u16(53),
-                // 192.0.2.1 (TEST-NET-1); connect does not send for UDP.
-                sin_addr: in_addr {
-                    s_addr: u32::from_be_bytes([192, 0, 2, 1]),
-                },
+                sin_port: 0,
+                sin_addr: in_addr { s_addr: 0 },
                 sin_zero: [0; 8],
             };
-            // SAFETY: `sa` is a valid `sockaddr_in`.
+            // SAFETY: `sa` is a valid `sockaddr_in` for INADDR_ANY.
             unsafe {
-                connect(
+                bind(
                     fd,
                     (&raw const sa).cast::<sockaddr>(),
                     core::mem::size_of::<sockaddr_in>() as socklen_t,
@@ -59,22 +59,16 @@ fn family_configured(family: c_int) -> bool {
             }
         }
         AF_INET6 => {
-            let mut sa = sockaddr_in6 {
+            let sa = sockaddr_in6 {
                 sin6_family: AF_INET6 as sa_family_t,
-                sin6_port: htons_u16(53),
+                sin6_port: 0,
                 sin6_flowinfo: 0,
                 sin6_addr: in6_addr { s6_addr: [0; 16] },
                 sin6_scope_id: 0,
             };
-            // 2001:db8::1 (documentation prefix).
-            sa.sin6_addr.s6_addr[0] = 0x20;
-            sa.sin6_addr.s6_addr[1] = 0x01;
-            sa.sin6_addr.s6_addr[2] = 0x0d;
-            sa.sin6_addr.s6_addr[3] = 0xb8;
-            sa.sin6_addr.s6_addr[15] = 1;
-            // SAFETY: `sa` is a valid `sockaddr_in6`.
+            // SAFETY: `sa` is a valid `sockaddr_in6` for in6addr_any.
             unsafe {
-                connect(
+                bind(
                     fd,
                     (&raw const sa).cast::<sockaddr>(),
                     core::mem::size_of::<sockaddr_in6>() as socklen_t,
@@ -193,6 +187,13 @@ fn is_localhost_ascii(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"localhost") || name.eq_ignore_ascii_case(b"localhost.")
 }
 
+/// RFC 6762 link-local multicast DNS name (`.local` / `.local.`).
+fn is_mdns_local_name(name: &[u8]) -> bool {
+    let n = name.strip_suffix(b".").unwrap_or(name);
+    (n.len() >= 6 && n[n.len() - 6..].eq_ignore_ascii_case(b".local"))
+        || n.eq_ignore_ascii_case(b"local")
+}
+
 #[allow(clippy::undocumented_unsafe_blocks)]
 fn ephemeral_port() -> Option<u16> {
     let mut b = [0u8; 2];
@@ -205,10 +206,14 @@ fn ephemeral_port() -> Option<u16> {
     Some(49152 + (v % (65535 - 49152 + 1)))
 }
 
-/// Bind an ephemeral source port with collision retries; fall back to kernel port 0.
+/// Bind an explicit ephemeral source port with collision retries.
+///
+/// Never falls back to kernel port `0`: that drops the random source-port
+/// entropy used as Kaminsky mitigation. Extra retries keep bind success rate
+/// without weakening the client port.
 #[allow(clippy::undocumented_unsafe_blocks)]
 fn bind_ephemeral(fd: c_int, family: c_int) -> bool {
-    for _ in 0..16 {
+    for _ in 0..64 {
         let Some(sport) = ephemeral_port() else {
             return false;
         };
@@ -246,40 +251,10 @@ fn bind_ephemeral(fd: c_int, family: c_int) -> bool {
             return true;
         }
         if get_errno() != EADDRINUSE {
-            break;
+            return false;
         }
     }
-    // Kernel-chosen ephemeral port as last resort.
-    if family == AF_INET {
-        let bind_sa = sockaddr_in {
-            sin_family: AF_INET as sa_family_t,
-            sin_port: 0,
-            sin_addr: in_addr { s_addr: 0 },
-            sin_zero: [0; 8],
-        };
-        unsafe {
-            bind(
-                fd,
-                (&raw const bind_sa).cast(),
-                core::mem::size_of::<sockaddr_in>() as socklen_t,
-            ) == 0
-        }
-    } else {
-        let bind_sa = sockaddr_in6 {
-            sin6_family: AF_INET6 as sa_family_t,
-            sin6_port: 0,
-            sin6_flowinfo: 0,
-            sin6_addr: in6_addr { s6_addr: [0; 16] },
-            sin6_scope_id: 0,
-        };
-        unsafe {
-            bind(
-                fd,
-                (&raw const bind_sa).cast(),
-                core::mem::size_of::<sockaddr_in6>() as socklen_t,
-            ) == 0
-        }
-    }
+    false
 }
 
 #[allow(clippy::undocumented_unsafe_blocks)]
@@ -616,7 +591,7 @@ fn query_dns_nameservers(
     let mut ns_list = [ResolvedAddr::None; MAX_DNS_NAMESERVERS];
     let mut ns_cnt = 0usize;
     if let Some(resolv) = crate::owned::OwnedBytes::read_path_opt(c"/etc/resolv.conf", 8192) {
-        ns_cnt = parse_resolv_conf(resolv.as_slice(), &mut ns_list);
+        ns_cnt = parse_resolv_conf_ex(resolv.as_slice(), &mut ns_list, parse_scope_id);
     }
     if ns_cnt == 0 {
         ns_list[0] = ResolvedAddr::V4([127, 0, 0, 1]);
@@ -624,28 +599,37 @@ fn query_dns_nameservers(
     }
 
     // Independent random transaction IDs per query (A and AAAA are uncorrelated).
-    // Fail closed if the kernel cannot provide entropy.
-    let mut id_bytes = [0u8; 4];
-    if !crate::sys::random::fill_exact(&mut id_bytes) {
+    // Fail closed if the kernel cannot provide entropy; redraw zeros instead of
+    // substituting fixed constants.
+    let mut a_id = 0u16;
+    let mut aaaa_id = 0u16;
+    for _ in 0..8 {
+        let mut id_bytes = [0u8; 4];
+        if !crate::sys::random::fill_exact(&mut id_bytes) {
+            return EAI_AGAIN;
+        }
+        a_id = u16::from_ne_bytes([id_bytes[0], id_bytes[1]]);
+        aaaa_id = u16::from_ne_bytes([id_bytes[2], id_bytes[3]]);
+        if a_id != 0 && aaaa_id != 0 && a_id != aaaa_id {
+            break;
+        }
+    }
+    if a_id == 0 || aaaa_id == 0 {
         return EAI_AGAIN;
-    }
-    let mut a_id = u16::from_ne_bytes([id_bytes[0], id_bytes[1]]);
-    let mut aaaa_id = u16::from_ne_bytes([id_bytes[2], id_bytes[3]]);
-    if a_id == 0 {
-        a_id = 0xA5A5;
-    }
-    if aaaa_id == 0 {
-        aaaa_id = 0x5A5A;
     }
     if aaaa_id == a_id {
         aaaa_id = aaaa_id.wrapping_add(0x9E37);
+        if aaaa_id == 0 {
+            aaaa_id = 1;
+        }
     }
 
     let mut any_nxdomain = false;
     let mut any_fail = false;
-    // Cap nameserver fan-out so a hostile resolv.conf cannot stall forever
-    // (each NS does ≤2 UDP attempts at ≤1.2s plus optional TCP).
-    for (idx, &ns) in ns_list.iter().take(ns_cnt.min(2)).enumerate() {
+    // Fan out across the configured nameserver list (capped at
+    // `MAX_DNS_NAMESERVERS`); each NS does ≤2 UDP attempts at ≤1.2s plus
+    // optional TCP.
+    for (idx, &ns) in ns_list.iter().take(ns_cnt).enumerate() {
         let mut answered = false;
         // Mix nameserver index without correlating A and AAAA.
         let q_a = a_id.wrapping_add((idx as u16).wrapping_mul(0x9E37));
@@ -677,6 +661,11 @@ fn query_dns_nameservers(
         }
         if answered || *out_len > 0 {
             return 0;
+        }
+        // Authoritative NXDOMAIN must not be overridden by a later nameserver
+        // (split-horizon / blocklist bypass). Transport failures still continue.
+        if any_nxdomain {
+            return EAI_NONAME;
         }
     }
 
@@ -895,16 +884,20 @@ pub unsafe extern "C" fn getaddrinfo(
     let mut want_v6 = hint.ai_family == AF_UNSPEC || hint.ai_family == AF_INET6;
     let v4mapped = hint.ai_family == AF_INET6 && (hint.ai_flags & AI_V4MAPPED) != 0;
     let ai_all = (hint.ai_flags & AI_ALL) != 0;
-    if (hint.ai_flags & AI_ADDRCONFIG) != 0 {
-        if !family_configured(AF_INET) {
+    let addrconfig = (hint.ai_flags & AI_ADDRCONFIG) != 0;
+    let v4_configured = family_configured(AF_INET);
+    if addrconfig {
+        if !v4_configured {
             want_v4 = false;
         }
         if !family_configured(AF_INET6) {
             want_v6 = false;
         }
     }
-    // `AI_V4MAPPED` may still need A-record queries even when only AF_INET6 is requested.
-    let dns_want_v4 = want_v4 || v4mapped;
+    // `AI_V4MAPPED` may still need A-record queries when only AF_INET6 is
+    // requested, but not when `AI_ADDRCONFIG` reports IPv4 unavailable.
+    let allow_v4mapped_a = v4mapped && (!addrconfig || v4_configured);
+    let dns_want_v4 = want_v4 || allow_v4mapped_a;
 
     let mut addrs = [ResolvedAddr::None; MAX_CANDIDATES];
     let mut addr_cnt = 0usize;
@@ -933,7 +926,7 @@ pub unsafe extern "C" fn getaddrinfo(
         }
         Some(host) => {
             if let Some(ip4) = parse_ipv4(host) {
-                if hint.ai_family == AF_INET6 && (hint.ai_flags & AI_V4MAPPED) != 0 {
+                if allow_v4mapped_a {
                     let mut mapped = [0u8; 16];
                     mapped[10] = 0xff;
                     mapped[11] = 0xff;
@@ -969,6 +962,7 @@ pub unsafe extern "C" fn getaddrinfo(
                         purelibc_core::nsswitch::MAX_NSS_SOURCES];
                     let nsrc = crate::nss::hosts_sources(&mut sources);
                     let mut last_dns_rc = 0;
+                    let mut soft_nss_unavail = false;
                     for nss_ent in sources.iter().take(nsrc) {
                         if addr_cnt != 0 {
                             break;
@@ -978,17 +972,38 @@ pub unsafe extern "C" fn getaddrinfo(
                             | purelibc_core::nsswitch::NssSource::Compat => {
                                 if let Some(hosts_file) = crate::owned::OwnedBytes::read_path_opt(
                                     c"/etc/hosts",
-                                    64 * 1024,
+                                    // Large enough for real-world hosts files so
+                                    // pinned names are not soft-continued to DNS.
+                                    8 * 1024 * 1024,
                                 ) {
+                                    soft_nss_unavail = false;
                                     let mut raw_hosts = [ResolvedAddr::None; 16];
-                                    let hcnt = lookup_hosts(
+                                    // `AI_V4MAPPED` still needs A lines from hosts
+                                    // when IPv4 is usable; `apply_v4mapped` converts.
+                                    let hosts_family = if allow_v4mapped_a {
+                                        AF_UNSPEC
+                                    } else {
+                                        hint.ai_family
+                                    };
+                                    let hcnt = lookup_hosts_ex(
                                         hosts_file.as_slice(),
                                         host,
-                                        hint.ai_family,
+                                        hosts_family,
                                         &mut raw_hosts,
+                                        parse_scope_id,
                                     );
                                     for &rec in raw_hosts.iter().take(hcnt) {
-                                        push_unique(&mut addrs, &mut addr_cnt, rec);
+                                        // Honor `AI_ADDRCONFIG` / family wants:
+                                        // do not let a hosts A satisfy the lookup
+                                        // when IPv4 is not configured.
+                                        let keep = match rec {
+                                            ResolvedAddr::V4(_) => want_v4 || allow_v4mapped_a,
+                                            ResolvedAddr::V6(_, _) => want_v6,
+                                            ResolvedAddr::None => false,
+                                        };
+                                        if keep {
+                                            push_unique(&mut addrs, &mut addr_cnt, rec);
+                                        }
                                     }
                                     if (hint.ai_flags & AI_CANONNAME) != 0
                                         && let Some(n) = lookup_hosts_canon(
@@ -1001,6 +1016,8 @@ pub unsafe extern "C" fn getaddrinfo(
                                     }
                                 } else if nss_ent.stop_on_unavail {
                                     return EAI_AGAIN;
+                                } else {
+                                    soft_nss_unavail = true;
                                 }
                                 if addr_cnt == 0 && nss_ent.stop_on_notfound {
                                     break;
@@ -1025,17 +1042,32 @@ pub unsafe extern "C" fn getaddrinfo(
                                         if nss_ent.stop_on_unavail {
                                             return rc;
                                         }
+                                        soft_nss_unavail = true;
                                     } else if nss_ent.stop_on_notfound {
                                         break;
                                     } else if rc != 0 && nss_ent.stop_on_unavail {
                                         return rc;
                                     }
+                                } else {
+                                    soft_nss_unavail = false;
                                 }
                             }
                             purelibc_core::nsswitch::NssSource::Unsupported => {
                                 if nss_ent.stop_on_unavail {
+                                    // Unavailable module must not look like a
+                                    // definitive NXDOMAIN / empty answer.
+                                    if addr_cnt == 0 {
+                                        return EAI_AGAIN;
+                                    }
                                     break;
                                 }
+                                // `mdns*_minimal [NOTFOUND=return]`: without the
+                                // plugin, still must not forward `*.local` to
+                                // unicast DNS (RFC 6762).
+                                if nss_ent.stop_on_notfound && is_mdns_local_name(host) {
+                                    break;
+                                }
+                                soft_nss_unavail = true;
                             }
                         }
                     }
@@ -1056,6 +1088,9 @@ pub unsafe extern "C" fn getaddrinfo(
                     if addr_cnt == 0 && last_dns_rc != 0 {
                         return last_dns_rc;
                     }
+                    if addr_cnt == 0 && soft_nss_unavail {
+                        return EAI_AGAIN;
+                    }
                 }
             }
             // Fall back to the query name when no CNAME / hosts canon was found.
@@ -1067,7 +1102,7 @@ pub unsafe extern "C" fn getaddrinfo(
         }
     }
 
-    if v4mapped {
+    if allow_v4mapped_a {
         apply_v4mapped(&mut addrs, &mut addr_cnt, ai_all);
     }
 

@@ -391,22 +391,81 @@ pub unsafe extern "C" fn getgrouplist(
     };
 
     consider(group);
-    match read_group_db() {
-        Ok(file) => {
-            for raw_line in file.as_slice().split(|&b| b == b'\n') {
-                if let Some(entry) = parse_group_line(raw_line)
-                    && entry.gid != group
-                    && group_has_member(entry.members_raw, uname)
-                {
-                    consider(entry.gid);
+    // Honor nsswitch `group:` sources (do not always read `/etc/group`).
+    let mut sources = [purelibc_core::nsswitch::NssEntry {
+        source: purelibc_core::nsswitch::NssSource::Files,
+        stop_on_unavail: false,
+        stop_on_notfound: false,
+    }; purelibc_core::nsswitch::MAX_NSS_SOURCES];
+    let nsrc = crate::nss::group_sources(&mut sources);
+    // Empty `group:` in nsswitch yields zero sources (not the files default).
+    // Succeeding with only the primary gid would be the same `initgroups`
+    // privilege-drop hole as an all-remote config.
+    if nsrc == 0 {
+        // SAFETY: `seen` was allocated above.
+        unsafe { free(seen.cast()) };
+        set_errno(ENOSYS);
+        return -1;
+    }
+    // Track whether any source successfully contributed membership data, and
+    // whether a soft UNAVAIL left us without a readable database. Returning
+    // success with only the primary gid after an unreadable `/etc/group` would
+    // let `initgroups` install an incomplete set (privilege-drop hole).
+    let mut any_db_ok = false;
+    let mut soft_unavail: Option<c_int> = None;
+    for entry in sources.iter().take(nsrc) {
+        match entry.source {
+            purelibc_core::nsswitch::NssSource::Files
+            | purelibc_core::nsswitch::NssSource::Compat => {
+                match read_group_db() {
+                    Ok(file) => {
+                        any_db_ok = true;
+                        soft_unavail = None;
+                        for raw_line in file.as_slice().split(|&b| b == b'\n') {
+                            if let Some(gentry) = parse_group_line(raw_line)
+                                && gentry.gid != group
+                                && group_has_member(gentry.members_raw, uname)
+                            {
+                                consider(gentry.gid);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if entry.stop_on_unavail {
+                            if any_db_ok {
+                                // Prior source succeeded; UNAVAIL=return stops
+                                // further sources without discarding results.
+                                break;
+                            }
+                            // SAFETY: `seen` was allocated above.
+                            unsafe { free(seen.cast()) };
+                            set_errno(err);
+                            return -1;
+                        }
+                        soft_unavail = Some(err);
+                    }
                 }
             }
-        }
-        Err(err) => {
-            // SAFETY: `seen` was allocated above.
-            unsafe { free(seen.cast()) };
-            set_errno(err);
-            return -1;
+            purelibc_core::nsswitch::NssSource::Dns
+            | purelibc_core::nsswitch::NssSource::Unsupported => {
+                // No in-process plugin loader — treat as UNAVAIL (`ENOSYS`),
+                // matching `getpw*_r` / `getspnam_r`. Soft-continue still
+                // records the error so an all-remote config cannot succeed
+                // with a primary-only list for `initgroups`.
+                if entry.stop_on_unavail {
+                    if any_db_ok {
+                        // Keep groups already found; stop walking sources.
+                        break;
+                    }
+                    // SAFETY: `seen` was allocated above.
+                    unsafe { free(seen.cast()) };
+                    set_errno(ENOSYS);
+                    return -1;
+                }
+                if !any_db_ok {
+                    soft_unavail = Some(ENOSYS);
+                }
+            }
         }
     }
 
@@ -416,9 +475,23 @@ pub unsafe extern "C" fn getgrouplist(
         set_errno(ENOMEM);
         return -1;
     }
+    if !any_db_ok
+        && let Some(err) = soft_unavail
+    {
+        // No source yielded a readable database — fail closed rather than
+        // reporting a primary-only membership list.
+        set_errno(err);
+        return -1;
+    }
     // SAFETY: `ngroups` is writable.
     unsafe { *ngroups = found as c_int };
-    if found <= cap { found as c_int } else { -1 }
+    if found <= cap {
+        found as c_int
+    } else {
+        // POSIX: buffer too small — `*ngroups` holds the needed count.
+        set_errno(ERANGE);
+        -1
+    }
 }
 
 /// Initializes supplementary group access list for `user` (`initgroups(3)`).

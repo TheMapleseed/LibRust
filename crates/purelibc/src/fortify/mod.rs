@@ -311,7 +311,9 @@ pub(crate) fn readonly_area(ptr: *const u8, size: usize) -> Readonly {
         crate::link::dl_iterate_phdr(Some(object_area_cb), (&raw mut q).cast::<c_void>())
     };
     match q.result {
-        ObjectArea::Readonly => Readonly::Yes,
+        // ELF/`RELRO` alone can go stale after `mprotect(PROT_WRITE)` — confirm
+        // with `/proc/self/maps` before allowing `%n`.
+        ObjectArea::Readonly => maps_verdict(start, end),
         ObjectArea::Writable => Readonly::Writable,
         ObjectArea::NotFound => maps_verdict(start, end),
     }
@@ -323,7 +325,10 @@ pub(crate) fn check_percent_n_format(format: *const u8, size: usize) {
     match readonly_area(format, size) {
         Readonly::Writable => libc_fatal(b"*** %n in writable segments detected ***\n"),
         Readonly::ProcfsOpenFail => libc_fatal(b"*** procfs could not open ***\n"),
-        Readonly::Yes | Readonly::ProcfsInaccessible => {}
+        // Fail closed when procfs is absent: we cannot prove the format is
+        // read-only, so `%n` must not proceed.
+        Readonly::ProcfsInaccessible => libc_fatal(b"*** procfs inaccessible for %n check ***\n"),
+        Readonly::Yes => {}
     }
 }
 

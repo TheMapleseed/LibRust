@@ -972,6 +972,19 @@ pub fn split_ipv6_scope(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
     }
 }
 
+/// Parses a numeric `%scope` token into a scope id, or `None` if non-numeric.
+#[must_use]
+pub fn parse_scope_numeric(scope: &[u8]) -> Option<u32> {
+    if scope.is_empty() || !scope.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut val: u32 = 0;
+    for &b in scope {
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
 /// Formats `bytes` in RFC 5952 canonical compressed lowercase IPv6 notation
 /// (including `::ffff:a.b.c.d` IPv4-mapped notation per POSIX `inet_ntop`).
 #[must_use]
@@ -1139,6 +1152,43 @@ fn split_ws_tokens<'a>(line: &'a [u8], out: &mut [&'a [u8]]) -> usize {
     count
 }
 
+/// First whitespace-delimited token and the remainder of `line`.
+fn split_first_ws_token(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut i = 0usize;
+    while i < line.len() && line[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= line.len() {
+        return None;
+    }
+    let start = i;
+    while i < line.len() && !line[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    Some((&line[start..i], &line[i..]))
+}
+
+/// True when any whitespace token in `aliases` matches `name` (ASCII case-insensitive).
+fn hosts_aliases_match(aliases: &[u8], name: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < aliases.len() {
+        while i < aliases.len() && aliases[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= aliases.len() {
+            break;
+        }
+        let start = i;
+        while i < aliases.len() && !aliases[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if eq_ascii_icase(&aliases[start..i], name) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Looks up the canonical hostname for `name` in an `/etc/hosts` buffer.
 ///
 /// Returns the first hostname token on a matching line (POSIX AI_CANONNAME).
@@ -1148,23 +1198,17 @@ pub fn lookup_hosts_canon(hosts_data: &[u8], name: &[u8], out: &mut [u8]) -> Opt
         if line.is_empty() {
             continue;
         }
-        let mut tokens = [b"".as_slice(); 8];
-        let n = split_ws_tokens(line, &mut tokens);
-        if n < 2 {
+        let Some((_addr, rest)) = split_first_ws_token(line) else {
+            continue;
+        };
+        if !hosts_aliases_match(rest, name) {
             continue;
         }
-        let mut matched = false;
-        for tok in tokens.iter().take(n).skip(1) {
-            if eq_ascii_icase(tok, name) {
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
+        // Canonical name is the first hostname token on the line.
+        let Some((canon, _)) = split_first_ws_token(rest) else {
             continue;
-        }
-        let canon = tokens[1];
-        if canon.len() >= out.len() {
+        };
+        if canon.is_empty() || canon.len() >= out.len() {
             return None;
         }
         out[..canon.len()].copy_from_slice(canon);
@@ -1174,11 +1218,25 @@ pub fn lookup_hosts_canon(hosts_data: &[u8], name: &[u8], out: &mut [u8]) -> Opt
 }
 
 /// Searches an `/etc/hosts`-formatted buffer for `name` matching `family`.
+///
+/// `resolve_scope` maps a `%scope` token (interface name or digits) to a scope
+/// id; return `None` when the scope cannot be resolved (entry is skipped).
 pub fn lookup_hosts(
     hosts_data: &[u8],
     name: &[u8],
     family: c_int,
     out: &mut [ResolvedAddr],
+) -> usize {
+    lookup_hosts_ex(hosts_data, name, family, out, parse_scope_numeric)
+}
+
+/// Like [`lookup_hosts`], with a caller-supplied scope resolver (for `%iface`).
+pub fn lookup_hosts_ex(
+    hosts_data: &[u8],
+    name: &[u8],
+    family: c_int,
+    out: &mut [ResolvedAddr],
+    mut resolve_scope: impl FnMut(&[u8]) -> Option<u32>,
 ) -> usize {
     let mut found = 0usize;
     for raw_line in hosts_data.split(|&b| b == b'\n') {
@@ -1186,16 +1244,15 @@ pub fn lookup_hosts(
         if line.is_empty() {
             continue;
         }
-        let mut tokens = [b"".as_slice(); 16];
-        let n = split_ws_tokens(line, &mut tokens);
-        if n < 2 {
+        // Stream tokens so long alias lists are not truncated by a fixed array.
+        let Some((addr, rest)) = split_first_ws_token(line) else {
             continue;
-        }
-        if !tokens[1..n].iter().any(|&tok| eq_ascii_icase(tok, name)) {
+        };
+        if !hosts_aliases_match(rest, name) {
             continue;
         }
         if (family == AF_UNSPEC || family == AF_INET)
-            && let Some(v4) = parse_ipv4(tokens[0])
+            && let Some(v4) = parse_ipv4(addr)
         {
             if found < out.len() {
                 out[found] = ResolvedAddr::V4(v4);
@@ -1203,12 +1260,21 @@ pub fn lookup_hosts(
             }
             continue;
         }
-        if (family == AF_UNSPEC || family == AF_INET6)
-            && let Some(v6) = parse_ipv6(split_ipv6_scope(tokens[0]).0)
-            && found < out.len()
-        {
-            out[found] = ResolvedAddr::V6(v6, 0);
-            found += 1;
+        if family == AF_UNSPEC || family == AF_INET6 {
+            let (ip_part, scope_part) = split_ipv6_scope(addr);
+            if let Some(v6) = parse_ipv6(ip_part)
+                && found < out.len()
+            {
+                let scope = match scope_part {
+                    None => 0,
+                    Some(s) => match resolve_scope(s) {
+                        Some(id) => id,
+                        None => continue,
+                    },
+                };
+                out[found] = ResolvedAddr::V6(v6, scope);
+                found += 1;
+            }
         }
     }
     found
@@ -1244,8 +1310,20 @@ pub fn reverse_hosts(hosts_data: &[u8], target: ResolvedAddr, out: &mut [u8]) ->
     None
 }
 
-/// Parses `nameserver` entries from `/etc/resolv.conf` into `(addr_bytes, is_v6)` slots.
+/// Parses `nameserver` entries from `/etc/resolv.conf` into address slots.
 pub fn parse_resolv_conf(data: &[u8], out: &mut [ResolvedAddr]) -> usize {
+    parse_resolv_conf_ex(data, out, parse_scope_numeric)
+}
+
+/// Like [`parse_resolv_conf`], with a caller-supplied scope resolver.
+///
+/// `resolve_scope` returns `None` for an unresolvable `%scope` (that nameserver
+/// line is skipped).
+pub fn parse_resolv_conf_ex(
+    data: &[u8],
+    out: &mut [ResolvedAddr],
+    mut resolve_scope: impl FnMut(&[u8]) -> Option<u32>,
+) -> usize {
     let mut count = 0usize;
     for raw_line in data.split(|&b| b == b'\n') {
         if count >= out.len() {
@@ -1261,9 +1339,19 @@ pub fn parse_resolv_conf(data: &[u8], out: &mut [ResolvedAddr]) -> usize {
             if let Some(v4) = parse_ipv4(tokens[1]) {
                 out[count] = ResolvedAddr::V4(v4);
                 count += 1;
-            } else if let Some(v6) = parse_ipv6(split_ipv6_scope(tokens[1]).0) {
-                out[count] = ResolvedAddr::V6(v6, 0);
-                count += 1;
+            } else {
+                let (ip_part, scope_part) = split_ipv6_scope(tokens[1]);
+                if let Some(v6) = parse_ipv6(ip_part) {
+                    let scope = match scope_part {
+                        None => 0,
+                        Some(s) => match resolve_scope(s) {
+                            Some(id) => id,
+                            None => continue,
+                        },
+                    };
+                    out[count] = ResolvedAddr::V6(v6, scope);
+                    count += 1;
+                }
             }
         }
     }
@@ -1567,25 +1655,15 @@ pub fn decode_dns_response_ex(
     if (flags & 0x8000) == 0 {
         return DnsStatus::Fail;
     }
-    if (flags & 0x0200) != 0 {
-        return DnsStatus::Truncated;
-    }
-    let rcode = flags & 0x000f;
-    if rcode == 3 {
-        return DnsStatus::NxDomain;
-    }
-    if rcode == 2 {
-        return DnsStatus::TryAgain;
-    }
-    if rcode != 0 {
-        return DnsStatus::Fail;
-    }
 
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
     let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
     // Bound work from hostile ancount fields.
     let ancount = ancount.min(64);
 
+    // Validate the echoed question BEFORE trusting RCODE / TC. A spoofed
+    // NXDOMAIN/SERVFAIL with a matching TXID but wrong/missing QNAME must not
+    // become a definitive `EAI_NONAME` / failure.
     if expected_qname.is_some() && qdcount == 0 {
         return DnsStatus::Fail;
     }
@@ -1621,6 +1699,20 @@ pub fn decode_dns_response_ex(
         }
         pos = next + 4;
         first_q = false;
+    }
+
+    if (flags & 0x0200) != 0 {
+        return DnsStatus::Truncated;
+    }
+    let rcode = flags & 0x000f;
+    if rcode == 3 {
+        return DnsStatus::NxDomain;
+    }
+    if rcode == 2 {
+        return DnsStatus::TryAgain;
+    }
+    if rcode != 0 {
+        return DnsStatus::Fail;
     }
 
     // Owner of each answer RR must match the question (or the current CNAME

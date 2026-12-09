@@ -2520,7 +2520,13 @@ pub unsafe extern "C" fn pthread_create(
         }
         if guard > 0 {
             // SAFETY: `mb` is page-aligned and spans at least `guard` bytes.
-            let _ = unsafe { crate::sys::mman::mprotect(mb, guard, PROT_NONE) };
+            let mp = unsafe { crate::sys::mman::mprotect(mb, guard, PROT_NONE) };
+            if mp != 0 {
+                // Fail closed: an R/W "guard" is not a guard.
+                // SAFETY: rollback the fresh stack mapping.
+                let _ = unsafe { crate::sys::mman::munmap(mb, total) };
+                return EAGAIN;
+            }
         }
         // SAFETY: `mb + total` is the high end of the writable stack mapping.
         let top = unsafe { mb.cast::<u8>().add(total).cast::<c_void>() };
@@ -2571,8 +2577,10 @@ pub unsafe extern "C" fn pthread_create(
         (*rec)
             .start_gate
             .store(i32::from(needs_sched), Ordering::Release);
-        // Initialize non-zero sentinel before clone in case child exits fast.
-        (*rec).tid_futex.store(1, Ordering::Release);
+        // Creating sentinel must not equal a live tid. `1` collides with PID 1's
+        // main thread; `-1` is never a Linux tid, and `tid > 0` checks in
+        // kill/cancel treat it as not yet live until `CLONE_PARENT_SETTID`.
+        (*rec).tid_futex.store(-1, Ordering::Release);
         if cfg.extension != 0 {
             // SAFETY: extension is a live `AttrExtension` owned by the attribute.
             let ext = &*core::ptr::with_exposed_provenance::<AttrExtension>(cfg.extension);
@@ -2602,10 +2610,6 @@ pub unsafe extern "C" fn pthread_create(
         }
     }
 
-    // SAFETY: `thread` is non-null and writable; set handle before clone so child
-    // sees it immediately if shared.
-    unsafe { *thread = rec as pthread_t };
-
     let flags = CLONE_VM
         | CLONE_FS
         | CLONE_FILES
@@ -2620,6 +2624,7 @@ pub unsafe extern "C" fn pthread_create(
     let tid_ptr = unsafe { (*rec).tid_futex.as_ptr() };
     ACTIVE_THREAD_COUNT.fetch_add(1, Ordering::AcqRel);
     // SAFETY: `stack_top` has writable bytes; `tid_ptr` stays valid until exit; `thread_trampoline` never returns.
+    // The child receives `rec` via the trampoline argument (not `*thread`).
     let raw = unsafe {
         purelibc_clone_thread(
             flags,
@@ -2690,6 +2695,10 @@ pub unsafe extern "C" fn pthread_create(
                     futex_wake(&(*rec).start_gate, 1);
                 }
             }
+            // Publish only after the thread is fully created (and any sched
+            // setup succeeded). The trampoline receives `rec` as an argument.
+            // SAFETY: `thread` is non-null and writable.
+            unsafe { *thread = rec as pthread_t };
             0
         }
         Err(err) => {
@@ -4997,12 +5006,29 @@ pub unsafe extern "C" fn pthread_once(
                     .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
+                    // POSIX: if `init_routine` is cancelled, restore once-control
+                    // so a later waiter can retry (otherwise state stays at 1 forever).
+                    let mut cleanup = CleanupNode::new();
+                    // SAFETY: `cleanup` lives on this stack until popped below;
+                    // `state` outlives the once call.
+                    unsafe {
+                        __purelibc_cleanup_push(
+                            &raw mut cleanup,
+                            Some(pthread_once_cancel_restore),
+                            once_control.cast(),
+                        );
+                    }
                     if let Some(func) = init_routine {
                         // SAFETY: caller guarantees `init_routine` is valid for one call.
                         unsafe { func() };
                     }
+                    // Publish completion before popping cleanup so an async
+                    // cancel in the pop window cannot leave state stuck at 1
+                    // (cleanup only rolls back state `1` → `0`).
                     state.store(2, Ordering::Release);
                     futex_wake(state, i32::MAX);
+                    // SAFETY: matches the push above; do not run the handler.
+                    unsafe { __purelibc_cleanup_pop(&raw mut cleanup, 0) };
                     return 0;
                 }
             }
@@ -5010,6 +5036,27 @@ pub unsafe extern "C" fn pthread_once(
                 let _ = futex_wait(state, 1, None);
             }
         }
+    }
+}
+
+/// Cleanup for [`pthread_once`]: reset once-control after cancel of `init_routine`.
+///
+/// # Safety
+///
+/// `arg` must point at the live `pthread_once_t` / `AtomicI32` once-control.
+unsafe extern "C" fn pthread_once_cancel_restore(arg: *mut c_void) {
+    if arg.is_null() {
+        return;
+    }
+    // SAFETY: installed only with the once-control pointer from `pthread_once`.
+    let state = unsafe { &*arg.cast::<AtomicI32>() };
+    // Only roll back an in-progress init. If completion already published
+    // state `2`, leave it alone (async-cancel race after successful init).
+    if state
+        .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        futex_wake(state, i32::MAX);
     }
 }
 

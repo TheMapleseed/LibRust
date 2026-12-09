@@ -2040,7 +2040,7 @@ pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
 
     use crate::signal::{
         SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIGCHLD, SIGINT, SIGQUIT, sigaction, sigaddset,
-        sigemptyset, sigprocmask,
+        sigemptyset, sigfillset, sigprocmask,
     };
     use crate::types::{sigaction as SigAction, sigset_t};
 
@@ -2085,8 +2085,13 @@ pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
         return -1;
     }
     if pid == 0 {
-        // SAFETY: child restores default dispositions and the original mask.
+        // Block all signals while installing DFL dispositions so a handler
+        // cannot run against locks held by threads that vanished at fork.
+        // SAFETY: child-only; stack sets are local.
         unsafe {
+            let mut all = sigset_t::default();
+            let _ = sigfillset(&mut all);
+            let _ = sigprocmask(SIG_SETMASK, &all, null_mut());
             let dfl = SigAction {
                 sa_handler: SIG_DFL,
                 sa_mask: sigset_t::default(),

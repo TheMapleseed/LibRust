@@ -12,8 +12,8 @@ use crate::errno::{
     get_errno, set_errno,
 };
 use crate::fcntl::{
-    AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, F_GETLK, F_SETLK,
-    F_SETLKW, F_UNLCK, F_WRLCK, O_CLOEXEC, O_NOFOLLOW, O_PATH, fcntl,
+    AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, FD_CLOEXEC, F_GETFD,
+    F_GETLK, F_SETFD, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK, O_CLOEXEC, O_NOFOLLOW, O_PATH, fcntl,
 };
 use crate::ffi::{SyncCell, cstr};
 use crate::signal::SIGCHLD;
@@ -1169,8 +1169,13 @@ unsafe fn faccessat_fallback(
         }
         // `/proc/self/fd/N` + plain `faccessat` follows the proc symlink, so
         // `AT_SYMLINK_NOFOLLOW` would check the target. `fstat` the fd itself
-        // instead (honours an `O_PATH|O_NOFOLLOW` open).
+        // instead (honours an `O_PATH|O_NOFOLLOW` open). Mode bits ignore
+        // ACLs — fail closed for R/W/X (same as the non-empty NOFOLLOW path).
         if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            if (mode & 0o7) != 0 {
+                set_errno(ENOSYS);
+                return -1;
+            }
             let mut st = crate::sys::stat::stat::default();
             // SAFETY: `dirfd` is open; `st` is a local buffer.
             if unsafe { crate::sys::stat::fstat(dirfd, &mut st) } != 0 {
@@ -1219,9 +1224,10 @@ unsafe fn faccessat_fallback(
         if st_rc != 0 {
             return -1;
         }
-        // Mode bits ignore ACLs/capabilities. When `AT_EACCESS` was requested
-        // and `faccessat2` is unavailable, fail closed rather than forge allow.
-        if flags & AT_EACCESS != 0 {
+        // Mode bits ignore ACLs/capabilities. Without `faccessat2`, any R/W/X
+        // check can forge allow under a denying ACL — fail closed. `F_OK`
+        // (existence) is still answered from the inode we opened.
+        if flags & AT_EACCESS != 0 || (mode & 0o7) != 0 {
             set_errno(ENOSYS);
             return -1;
         }
@@ -1267,10 +1273,19 @@ fn access_mode_against_stat(
     }
     let granted = if uid == st.st_uid {
         (st_mode & (need << 6)) >> 6
-    } else if gid == st.st_gid || group_member(st.st_gid) != 0 {
+    } else if gid == st.st_gid {
         (st_mode & (need << 3)) >> 3
     } else {
-        st_mode & need
+        // Fail closed when supplementary groups cannot be read: falling through
+        // to "other" can forge allow if other is broader than group.
+        match group_member_checked(st.st_gid) {
+            Some(true) => (st_mode & (need << 3)) >> 3,
+            Some(false) => st_mode & need,
+            None => {
+                set_errno(EACCES);
+                return -1;
+            }
+        }
     };
     if granted == need {
         return 0;
@@ -2657,42 +2672,30 @@ pub unsafe extern "C" fn getlogin_r(buf: *mut c_char, bufsize: size_t) -> c_int 
     if bufsize == 0 {
         return ERANGE;
     }
-    // Under secure execution, never trust attacker-controlled `LOGNAME`/`USER`.
-    if !crate::secure::is_secure_execution() {
-        // SAFETY: static NUL-terminated env names.
-        for key in [c"LOGNAME", c"USER"] {
-            // SAFETY: static key.
-            let v = unsafe { crate::stdlib::getenv(key.as_ptr()) };
-            // SAFETY: `v` is null or NUL-terminated.
-            if let Some(bytes) = unsafe { cstr(v) }
-                && !bytes.is_empty()
-            {
-                if bytes.len() + 1 > bufsize {
-                    return ERANGE;
-                }
-                // SAFETY: `buf` is writable for `bufsize >= bytes.len() + 1` bytes.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        bytes.as_ptr().cast::<c_char>(),
-                        buf,
-                        bytes.len(),
-                    );
-                    *buf.add(bytes.len()) = 0;
-                }
-                return 0;
-            }
-        }
-    }
+    // Never trust `LOGNAME`/`USER`: they are attacker-controlled in the
+    // caller's environment. Resolve via controlling tty owner (else real uid)
+    // and the passwd database — glibc/`utmp` spirit without env forgery.
 
     let mut uid = getuid();
-    let mut tty_path = [0 as c_char; 256];
-    // SAFETY: `tty_path` has 256 writable bytes.
-    if unsafe { ttyname_r(STDIN_FILENO, tty_path.as_mut_ptr(), tty_path.len()) } == 0 {
+    // Prefer the controlling terminal (`/dev/tty`), not stdin — a redirected
+    // stdin tty must not select a different login name.
+    // SAFETY: static NUL-terminated path; close-on-exec for the probe window.
+    let tty_fd = unsafe {
+        crate::fcntl::openat_raw(
+            crate::fcntl::AT_FDCWD,
+            c"/dev/tty".as_ptr(),
+            crate::fcntl::O_RDONLY | crate::fcntl::O_CLOEXEC,
+            0,
+        )
+    };
+    if tty_fd >= 0 {
         let mut st = stat::default();
-        // SAFETY: `tty_path` is NUL-terminated and `st` is writable.
-        if unsafe { stat(tty_path.as_ptr(), &raw mut st) } == 0 {
+        // SAFETY: `tty_fd` is open; `st` is writable.
+        if unsafe { crate::sys::stat::fstat(tty_fd, &mut st) } == 0 {
             uid = st.st_uid;
         }
+        // SAFETY: `tty_fd` opened above.
+        let _ = unsafe { close(tty_fd) };
     }
 
     let mut pw = crate::pwd::passwd {
@@ -3101,11 +3104,12 @@ pub extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
     let devnull = if noclose == 0 {
         // SAFETY: `c"/dev/null"` is a static NUL-terminated path; opened before `fork` so fd
         // exhaustion (`EMFILE`/`ENFILE`) fails in the parent without spawning an orphan.
+        // `O_CLOEXEC` closes the window where a concurrent `exec` would inherit it.
         let fd = unsafe {
             crate::fcntl::openat_raw(
                 crate::fcntl::AT_FDCWD,
                 c"/dev/null".as_ptr(),
-                crate::fcntl::O_RDWR,
+                crate::fcntl::O_RDWR | crate::fcntl::O_CLOEXEC,
                 0,
             )
         };
@@ -3153,9 +3157,43 @@ pub extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
         }
     }
     if devnull >= 0 {
-        let _ = dup2(devnull, 0);
-        let _ = dup2(devnull, 1);
-        let _ = dup2(devnull, 2);
+        // Fail closed: a session leader whose stdio still points at the
+        // original terminal is not a successful daemonize.
+        if dup2(devnull, 0) < 0 || dup2(devnull, 1) < 0 || dup2(devnull, 2) < 0 {
+            let saved = crate::errno::get_errno();
+            // SAFETY: `devnull` is still owned by this child.
+            let _ = unsafe { close(devnull) };
+            set_errno(saved);
+            return -1;
+        }
+        // Linux `dup2(fd, fd)` is a no-op that leaves `FD_CLOEXEC` set. Clear
+        // it on 0..=2 so a later `exec` does not drop the daemon's stdio
+        // (same policy as `popen`'s child path).
+        for stdfd in [0, 1, 2] {
+            // SAFETY: `F_GETFD` takes no extra args.
+            let fdflags = unsafe { fcntl(stdfd, F_GETFD) };
+            if fdflags < 0 {
+                let saved = crate::errno::get_errno();
+                if devnull > 2 {
+                    // SAFETY: spare `/dev/null` fd still open.
+                    let _ = unsafe { close(devnull) };
+                }
+                set_errno(saved);
+                return -1;
+            }
+            if (fdflags & FD_CLOEXEC) != 0 {
+                // SAFETY: `F_SETFD` takes one `c_int`.
+                if unsafe { fcntl(stdfd, F_SETFD, fdflags & !FD_CLOEXEC) } < 0 {
+                    let saved = crate::errno::get_errno();
+                    if devnull > 2 {
+                        // SAFETY: spare `/dev/null` fd still open.
+                        let _ = unsafe { close(devnull) };
+                    }
+                    set_errno(saved);
+                    return -1;
+                }
+            }
+        }
         if devnull > 2 {
             // SAFETY: `devnull` has been duplicated onto descriptors 0..=2.
             let _ = unsafe { close(devnull) };
@@ -3164,29 +3202,29 @@ pub extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int {
     0
 }
 
-/// Returns 1 if `gid` is among the caller's supplementary groups, else 0.
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub extern "C" fn group_member(gid: gid_t) -> c_int {
+/// Returns `Some(true/false)` when the supplementary group list is readable,
+/// or `None` when `getgroups`/`malloc` fails (caller should fail closed).
+fn group_member_checked(gid: gid_t) -> Option<bool> {
     let mut small = [0 as gid_t; 64];
     loop {
         // SAFETY: a zero size asks only for the count.
         let count = unsafe { getgroups(0, null_mut()) };
         let Ok(len) = usize::try_from(count) else {
-            return 0;
+            return None;
         };
         let (buf, heap) = if len <= small.len() {
             (small.as_mut_ptr(), false)
         } else {
             let p = crate::malloc::malloc(len * size_of::<gid_t>()).cast::<gid_t>();
             if p.is_null() {
-                return 0;
+                return None;
             }
             (p, true)
         };
         let capacity = if heap { count } else { small.len() as c_int };
         // SAFETY: `buf` holds `capacity` group IDs.
         let got = unsafe { getgroups(capacity, buf) };
-        let found = usize::try_from(got).is_ok_and(|n| {
+        let found = usize::try_from(got).ok().map(|n| {
             // SAFETY: the kernel filled the first `n` entries.
             unsafe { core::slice::from_raw_parts(buf, n) }.contains(&gid)
         });
@@ -3195,10 +3233,21 @@ pub extern "C" fn group_member(gid: gid_t) -> c_int {
             unsafe { crate::malloc::free(buf.cast()) };
         }
         // The group list can grow between the two calls; retry on EINVAL.
-        if got >= 0 || get_errno() != EINVAL {
-            return c_int::from(found);
+        if got >= 0 {
+            return found;
+        }
+        if get_errno() != EINVAL {
+            return None;
         }
     }
+}
+
+/// Returns 1 if `gid` is among the caller's supplementary groups, else 0.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn group_member(gid: gid_t) -> c_int {
+    // POSIX has no error channel; map undetermined → 0 (not a member).
+    // Callers that must not forge allow use [`group_member_checked`].
+    c_int::from(group_member_checked(gid) == Some(true))
 }
 
 /// Makes the caller the leader of a new process group (`setpgid(0, 0)`).

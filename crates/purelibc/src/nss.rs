@@ -96,23 +96,83 @@ pub(crate) unsafe fn unlock_for_fork() {
 
 use core::ffi::{c_char, c_int, c_void};
 
-use crate::errno::{ENOSYS, set_errno};
+use crate::errno::{EINVAL, ENOSYS, set_errno};
+use crate::ffi::cstr;
 
 /// glibc NSS status codes used by the exported stubs below.
 const NSS_STATUS_TRYAGAIN: c_int = -2;
 const NSS_STATUS_UNAVAIL: c_int = -1;
 const NSS_STATUS_NOTFOUND: c_int = 0;
 
-/// Configures an NSS override lookup (`__nss_configure_lookup`); accepted no-op.
+/// Configures an NSS override lookup (`__nss_configure_lookup`).
+///
+/// Replaces the cached source list for `dbname` with the sources parsed from
+/// `service_line` (same syntax as the right-hand side of an `nsswitch.conf`
+/// database line).
 ///
 /// # Safety
 ///
 /// `dbname`/`service_line` must be null or NUL-terminated.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn __nss_configure_lookup(
-    _dbname: *const c_char,
-    _service_line: *const c_char,
+    dbname: *const c_char,
+    service_line: *const c_char,
 ) -> c_int {
+    // SAFETY: pointers are null or NUL-terminated per caller contract.
+    let (Some(db), Some(services)) = (unsafe { cstr(dbname) }, unsafe { cstr(service_line) })
+    else {
+        set_errno(EINVAL);
+        return -1;
+    };
+    if db.is_empty() || services.len() > 512 || db.len() > 32 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // Build a one-line synthetic `nsswitch.conf` fragment: `dbname: services`.
+    let mut frag = [0u8; 576];
+    let need = db.len() + 2 + services.len() + 1;
+    if need > frag.len() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    frag[..db.len()].copy_from_slice(db);
+    frag[db.len()] = b':';
+    frag[db.len() + 1] = b' ';
+    frag[db.len() + 2..db.len() + 2 + services.len()].copy_from_slice(services);
+    frag[db.len() + 2 + services.len()] = b'\n';
+    let frag_len = db.len() + 2 + services.len() + 1;
+
+    let mut entries = [empty_entry(); MAX_NSS_SOURCES];
+    let n = sources_for(&frag[..frag_len], db, &mut entries);
+    if n == 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+
+    let mut guard = NSS_STATE.lock();
+    let cache = guard.get_or_insert_with(load_cache);
+    match db {
+        b"passwd" => {
+            cache.passwd.0 = entries;
+            cache.passwd.1 = n;
+        }
+        b"group" => {
+            cache.group.0 = entries;
+            cache.group.1 = n;
+        }
+        b"shadow" => {
+            cache.shadow.0 = entries;
+            cache.shadow.1 = n;
+        }
+        b"hosts" => {
+            cache.hosts.0 = entries;
+            cache.hosts.1 = n;
+        }
+        _ => {
+            set_errno(EINVAL);
+            return -1;
+        }
+    }
     0
 }
 

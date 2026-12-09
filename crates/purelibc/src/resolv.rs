@@ -8,11 +8,14 @@ use purelibc_core::resolv::{
 };
 
 use crate::arpa::inet::htons;
-use crate::errno::{EADDRINUSE, EINVAL, EMSGSIZE, ENOSYS, get_errno, set_errno};
-use crate::netinet::in_::{in_addr, sockaddr_in};
+use crate::errno::{EADDRINUSE, EINTR, EINVAL, EMSGSIZE, ENOSYS, get_errno, set_errno};
+use crate::netinet::in_::{in6_addr, in_addr, sockaddr_in, sockaddr_in6, IPPROTO_TCP};
 use crate::poll::{POLLIN, poll, pollfd};
 use crate::sync::SpinLock;
-use crate::sys::socket::{AF_INET, SOCK_CLOEXEC, SOCK_DGRAM, bind, connect, recv, send, socket};
+use crate::sys::socket::{
+    AF_INET, AF_INET6, MSG_TRUNC, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_STREAM, bind, connect, recv, send,
+    socket,
+};
 use crate::types::{size_t, socklen_t};
 use crate::unistd::close;
 
@@ -256,6 +259,109 @@ fn parse_ipv4(s: &[u8]) -> Option<u32> {
     Some(u32::from_ne_bytes(parts))
 }
 
+/// Nameserver endpoint used by the internal `res_send` path (IPv4 ABI list +
+/// IPv6 packed into `__res_state._u`).
+#[derive(Clone, Copy)]
+enum ResNs {
+    V4(sockaddr_in),
+    V6(sockaddr_in6),
+}
+
+/// `_u` private layout for IPv6 nameservers (56 bytes):
+/// `count:u8`, then up to [`MAXNS`] × (`addr:[u8;16]` + `scope:u16`).
+const NS6_REC: usize = 18;
+const NS6_HDR: usize = 1;
+
+fn clear_ns6(st: &mut __res_state) {
+    st._u = [0; 7];
+}
+
+fn ns6_count(st: &__res_state) -> usize {
+    // SAFETY: `_u` is a plain byte pad we own for IPv6 NS storage.
+    let bytes =
+        unsafe { core::slice::from_raw_parts(core::ptr::from_ref(&st._u).cast::<u8>(), 56) };
+    (bytes[0] as usize).min(MAXNS)
+}
+
+fn push_ns6(st: &mut __res_state, addr: [u8; 16], scope: u32) -> bool {
+    let n = ns6_count(st);
+    if n >= MAXNS {
+        return false;
+    }
+    // SAFETY: exclusive writer under `RES_LOCK` / per-state owner.
+    let bytes =
+        unsafe { core::slice::from_raw_parts_mut(core::ptr::from_mut(&mut st._u).cast::<u8>(), 56) };
+    let off = NS6_HDR + n * NS6_REC;
+    if off + NS6_REC > 56 {
+        return false;
+    }
+    bytes[off..off + 16].copy_from_slice(&addr);
+    let Ok(scope16) = u16::try_from(scope) else {
+        // Reject scopes that cannot be represented — do not clamp.
+        return false;
+    };
+    bytes[off + 16..off + 18].copy_from_slice(&scope16.to_ne_bytes());
+    bytes[0] = (n + 1) as u8;
+    true
+}
+
+fn collect_ns(st: &__res_state, out: &mut [ResNs; MAXNS]) -> usize {
+    let mut n = 0usize;
+    let v6_n = ns6_count(st).min(MAXNS);
+    let v4_n = (st.nscount as usize).min(MAXNS);
+    // Reserve slots for every packed IPv6 NS so three IPv4 lines cannot
+    // starve dual-stack `res_send` of configured IPv6 nameservers.
+    let v4_take = v4_n.min(MAXNS.saturating_sub(v6_n));
+    for sa in st.nsaddr_list.iter().take(v4_take) {
+        if sa.sin_family == AF_INET as u16 && n < MAXNS {
+            out[n] = ResNs::V4(*sa);
+            n += 1;
+        }
+    }
+    // SAFETY: `_u` layout written only by `push_ns6` / `clear_ns6`.
+    let bytes = unsafe { core::slice::from_raw_parts(core::ptr::from_ref(&st._u).cast::<u8>(), 56) };
+    for i in 0..v6_n {
+        if n >= MAXNS {
+            break;
+        }
+        let off = NS6_HDR + i * NS6_REC;
+        let mut addr = [0u8; 16];
+        addr.copy_from_slice(&bytes[off..off + 16]);
+        let scope = u16::from_ne_bytes([bytes[off + 16], bytes[off + 17]]) as u32;
+        out[n] = ResNs::V6(sockaddr_in6 {
+            sin6_family: AF_INET6 as _,
+            sin6_port: 53u16.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: in6_addr { s6_addr: addr },
+            sin6_scope_id: scope,
+        });
+        n += 1;
+    }
+    n
+}
+
+/// Resolve a `%scope` token to an interface index; `None` → skip the NS.
+fn resolve_ns6_scope(scope: &[u8]) -> Option<u32> {
+    if scope.is_empty() {
+        return None;
+    }
+    if scope.iter().all(|b| b.is_ascii_digit()) {
+        let mut val = 0u32;
+        for &b in scope {
+            val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+        }
+        return Some(val);
+    }
+    if scope.len() >= crate::net::if_::IF_NAMESIZE {
+        return None;
+    }
+    let mut buf = [0u8; crate::net::if_::IF_NAMESIZE];
+    buf[..scope.len()].copy_from_slice(scope);
+    // SAFETY: `buf` is NUL-terminated within `IF_NAMESIZE`.
+    let idx = unsafe { crate::net::if_::if_nametoindex(buf.as_ptr().cast()) };
+    if idx == 0 { None } else { Some(idx) }
+}
+
 /// Initializes resolver configuration from `/etc/resolv.conf` (`res_init(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn res_init() -> c_int {
@@ -275,6 +381,7 @@ fn res_init_unlocked() -> c_int {
         (*st).dnsrch = [null_mut(); MAXDNSRCH + 1];
         (*st).defdname = [0; 256];
         (*st).ndots_nsort = 1;
+        clear_ns6(&mut *st);
         // SAFETY: unique writer during `res_init`.
         core::ptr::write_bytes((&raw mut SEARCH_BUFS).cast::<u8>(), 0, MAXDNSRCH * 256);
     }
@@ -297,8 +404,9 @@ fn res_init_unlocked() -> c_int {
                         .iter()
                         .position(|c| matches!(c, b' ' | b'\t' | b'\r' | b'#'))
                         .unwrap_or(ip.len());
-                    if let Some(addr) = parse_ipv4(&ip[..end]) {
-                        // SAFETY: `_res` access.
+                    let token = &ip[..end];
+                    if let Some(addr) = parse_ipv4(token) {
+                        // SAFETY: `_res` access under `RES_LOCK`.
                         unsafe {
                             let idx = (*st).nscount as usize;
                             if idx < MAXNS {
@@ -309,6 +417,23 @@ fn res_init_unlocked() -> c_int {
                                     sin_zero: [0; 8],
                                 };
                                 (*st).nscount += 1;
+                            }
+                        }
+                    } else {
+                        let (ip_part, scope_part) = purelibc_core::net::split_ipv6_scope(token);
+                        if let Some(v6) = purelibc_core::net::parse_ipv6(ip_part) {
+                            // Unresolvable `%iface` scopes are skipped (same
+                            // fail-closed policy as `netdb`), not forced to 0.
+                            let scope = match scope_part {
+                                None => 0,
+                                Some(s) => match resolve_ns6_scope(s) {
+                                    Some(id) => id,
+                                    None => continue,
+                                },
+                            };
+                            // SAFETY: `_res` write under `RES_LOCK`.
+                            unsafe {
+                                let _ = push_ns6(&mut *st, v6, scope);
                             }
                         }
                     }
@@ -381,9 +506,9 @@ fn res_init_unlocked() -> c_int {
             }
         }
     }
-    // SAFETY: fallback to loopback 127.0.0.1:53 if none configured.
+    // SAFETY: fallback to loopback 127.0.0.1:53 only when neither IPv4 nor IPv6 NS.
     unsafe {
-        if (*st).nscount == 0 {
+        if (*st).nscount == 0 && ns6_count(&*st) == 0 {
             (*st).nsaddr_list[0] = sockaddr_in {
                 sin_family: AF_INET as u16,
                 sin_port: 53u16.to_be(),
@@ -540,9 +665,11 @@ fn ephemeral_sport() -> Option<u16> {
     Some(49152 + (v % (65535 - 49152 + 1)))
 }
 
-/// Bind an ephemeral IPv4 source port with collision retries; fall back to port 0.
+/// Bind an explicit ephemeral IPv4 source port with collision retries.
+///
+/// Never falls back to kernel port `0` (same Kaminsky policy as `netdb`).
 fn bind_ephemeral_v4(fd: c_int) -> bool {
-    for _ in 0..16 {
+    for _ in 0..64 {
         let Some(sport) = ephemeral_sport() else {
             return false;
         };
@@ -564,23 +691,41 @@ fn bind_ephemeral_v4(fd: c_int) -> bool {
             return true;
         }
         if get_errno() != EADDRINUSE {
-            break;
+            return false;
         }
     }
-    let bind_sa = sockaddr_in {
-        sin_family: AF_INET as _,
-        sin_port: 0,
-        sin_addr: in_addr { s_addr: 0 },
-        sin_zero: [0; 8],
-    };
-    // SAFETY: kernel-chosen ephemeral port fallback.
-    unsafe {
-        bind(
-            fd,
-            (&raw const bind_sa).cast(),
-            core::mem::size_of::<sockaddr_in>() as socklen_t,
-        ) == 0
+    false
+}
+
+/// Bind an explicit ephemeral IPv6 source port with collision retries.
+fn bind_ephemeral_v6(fd: c_int) -> bool {
+    for _ in 0..64 {
+        let Some(sport) = ephemeral_sport() else {
+            return false;
+        };
+        let bind_sa = sockaddr_in6 {
+            sin6_family: AF_INET6 as _,
+            sin6_port: htons(sport),
+            sin6_flowinfo: 0,
+            sin6_addr: in6_addr { s6_addr: [0; 16] },
+            sin6_scope_id: 0,
+        };
+        // SAFETY: `bind_sa` is a valid IPv6 sockaddr for this datagram socket.
+        let rc = unsafe {
+            bind(
+                fd,
+                (&raw const bind_sa).cast(),
+                core::mem::size_of::<sockaddr_in6>() as socklen_t,
+            )
+        };
+        if rc == 0 {
+            return true;
+        }
+        if get_errno() != EADDRINUSE {
+            return false;
+        }
     }
+    false
 }
 
 /// Builds a DNS query into `buf` once recurse/txid are known.
@@ -678,29 +823,20 @@ pub unsafe extern "C" fn res_send(
 /// # Safety
 ///
 /// `state` is null/`_res` or a live per-state object from [`res_ninit`].
-unsafe fn snapshot_ns(
-    state: res_state,
-    ns_copy: &mut [sockaddr_in; MAXNS],
-) -> (usize, i32) {
+unsafe fn snapshot_ns(state: res_state, ns_copy: &mut [ResNs; MAXNS]) -> (usize, i32) {
     if is_global_res_state(state) {
         let _guard = RES_LOCK.lock();
         res_ensure_init_locked();
-        // SAFETY: reading `_res` under `RES_LOCK`.
-        let (nscount, retrans) =
-            unsafe { (_res.nscount as usize, _res.retrans.max(1) * 1000) };
-        let ns_len = nscount.min(MAXNS);
-        // SAFETY: reading `ns_len <= MAXNS` entries of `_res.nsaddr_list`.
-        unsafe {
-            let ptr = (&raw const _res.nsaddr_list).cast::<sockaddr_in>();
-            core::ptr::copy_nonoverlapping(ptr, ns_copy.as_mut_ptr(), ns_len);
-        }
+        // SAFETY: `_res` is initialized; `RES_LOCK` held.
+        let retrans = unsafe { (*core::ptr::addr_of!(_res)).retrans.max(1) * 1000 };
+        // SAFETY: `_res` is initialized; `RES_LOCK` held.
+        let ns_len = unsafe { collect_ns(&*core::ptr::addr_of!(_res), ns_copy) };
         return (ns_len, retrans);
     }
     // SAFETY: per-state object is live; caller owns synchronization.
     let st = unsafe { &*state };
-    let ns_len = (st.nscount as usize).min(MAXNS);
     let retrans = st.retrans.max(1) * 1000;
-    ns_copy[..ns_len].copy_from_slice(&st.nsaddr_list[..ns_len]);
+    let ns_len = collect_ns(st, ns_copy);
     (ns_len, retrans)
 }
 
@@ -720,36 +856,65 @@ unsafe fn res_send_with(
         set_errno(EINVAL);
         return -1;
     }
-    let mut ns_copy = [sockaddr_in {
+    let mut ns_copy = [ResNs::V4(sockaddr_in {
         sin_family: 0,
         sin_port: 0,
         sin_addr: in_addr { s_addr: 0 },
         sin_zero: [0; 8],
-    }; MAXNS];
+    }); MAXNS];
     // SAFETY: `state` contract as documented.
     let (ns_len, retrans) = unsafe { snapshot_ns(state, &mut ns_copy) };
     // SAFETY: `msglen >= 12` checked above.
     let expected_id = u16::from_be_bytes(unsafe { [*msg, *msg.add(1)] });
-    for &ns in &ns_copy[..ns_len] {
-        let fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        if fd < 0 {
-            continue;
-        }
-        // Explicit ephemeral source port (Kaminsky: port + txid entropy).
-        if !bind_ephemeral_v4(fd) {
+    'ns: for &ns in &ns_copy[..ns_len] {
+        let (fd, bound, conn) = match ns {
+            ResNs::V4(sa) => {
+                let fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+                if fd < 0 {
+                    continue;
+                }
+                let bound = bind_ephemeral_v4(fd);
+                let conn = if bound {
+                    // SAFETY: `sa` is stack-allocated `sockaddr_in`.
+                    unsafe {
+                        connect(
+                            fd,
+                            (&raw const sa).cast(),
+                            core::mem::size_of::<sockaddr_in>() as socklen_t,
+                        )
+                    }
+                } else {
+                    -1
+                };
+                (fd, bound, conn)
+            }
+            ResNs::V6(sa) => {
+                let fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+                if fd < 0 {
+                    continue;
+                }
+                let bound = bind_ephemeral_v6(fd);
+                let conn = if bound {
+                    // SAFETY: `sa` is stack-allocated `sockaddr_in6`.
+                    unsafe {
+                        connect(
+                            fd,
+                            (&raw const sa).cast(),
+                            core::mem::size_of::<sockaddr_in6>() as socklen_t,
+                        )
+                    }
+                } else {
+                    -1
+                };
+                (fd, bound, conn)
+            }
+        };
+        if !bound {
             // SAFETY: `fd` was just opened.
             unsafe { close(fd) };
             set_errno(crate::errno::EAGAIN);
             return -1;
         }
-        // SAFETY: `ns` is stack-allocated `sockaddr_in`.
-        let conn = unsafe {
-            connect(
-                fd,
-                (&ns as *const sockaddr_in).cast(),
-                core::mem::size_of::<sockaddr_in>() as socklen_t,
-            )
-        };
         if conn < 0 {
             // SAFETY: `fd` was just opened.
             unsafe { close(fd) };
@@ -778,8 +943,9 @@ unsafe fn res_send_with(
             if pr <= 0 || (pfd.revents & POLLIN) == 0 {
                 break;
             }
-            // SAFETY: `answer` is writable for `anslen` bytes.
-            let r = unsafe { recv(fd, answer.cast(), anslen as usize, 0) };
+            // SAFETY: `answer` is writable for `anslen` bytes. `MSG_TRUNC`
+            // returns the wire length even when the datagram exceeds `anslen`.
+            let r = unsafe { recv(fd, answer.cast(), anslen as usize, MSG_TRUNC) };
             if r < 12 {
                 // Truncated or error: consume budget so floods cannot hang.
                 if r < 0 {
@@ -789,17 +955,30 @@ unsafe fn res_send_with(
                 remaining = remaining.saturating_sub(1);
                 continue;
             }
-            // SAFETY: `r >= 12` bytes were written into `answer`.
+            let copied = (r as usize).min(anslen as usize);
+            // SAFETY: at least 12 bytes were written into `answer`.
             let got_id = u16::from_be_bytes(unsafe { [*answer, *answer.add(1)] });
             // SAFETY: header bytes 2..4 are within the received datagram.
             let flags = u16::from_be_bytes(unsafe { [*answer.add(2), *answer.add(3)] });
             // Require matching TXID, QR=1, and echoed question (QNAME/type/class).
+            // Question check uses only the bytes present in `answer`.
             if got_id == expected_id
                 && (flags & 0x8000) != 0
-                && dns_question_matches(msg, msglen as usize, answer.cast_const(), r as usize)
+                && dns_question_matches(msg, msglen as usize, answer.cast_const(), copied)
             {
                 // SAFETY: `fd` was opened above.
                 unsafe { close(fd) };
+                // TC bit or a short caller buffer that clipped the datagram —
+                // retry over TCP rather than returning a partial RRset.
+                if (flags & 0x0200) != 0 || r > anslen as isize {
+                    // SAFETY: `msg`/`answer` bounds match `res_send_with` contract.
+                    let tcp =
+                        unsafe { res_send_tcp(ns, msg, msglen, answer, anslen, expected_id) };
+                    if let Some(n) = tcp {
+                        return n;
+                    }
+                    continue 'ns;
+                }
                 return r as c_int;
             }
             // Mismatched spoof: continue polling for the real answer.
@@ -811,6 +990,147 @@ unsafe fn res_send_with(
     }
     set_errno(crate::errno::EAGAIN);
     -1
+}
+
+/// TCP fallback for a truncated UDP DNS reply (`res_send` path).
+///
+/// # Safety
+///
+/// `msg` readable for `msglen`; `answer` writable for `anslen`.
+unsafe fn res_send_tcp(
+    ns: ResNs,
+    msg: *const c_uchar,
+    msglen: c_int,
+    answer: *mut c_uchar,
+    anslen: c_int,
+    expected_id: u16,
+) -> Option<c_int> {
+    if msglen < 12 || msglen as usize > 512 || anslen < 12 {
+        return None;
+    }
+    let (fd, conn) = match ns {
+        ResNs::V4(sa) => {
+            let fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+            if fd < 0 {
+                return None;
+            }
+            // SAFETY: `sa` is a stack `sockaddr_in`.
+            let conn = unsafe {
+                connect(
+                    fd,
+                    (&raw const sa).cast(),
+                    core::mem::size_of::<sockaddr_in>() as socklen_t,
+                )
+            };
+            (fd, conn)
+        }
+        ResNs::V6(sa) => {
+            let fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+            if fd < 0 {
+                return None;
+            }
+            // SAFETY: `sa` is a stack `sockaddr_in6`.
+            let conn = unsafe {
+                connect(
+                    fd,
+                    (&raw const sa).cast(),
+                    core::mem::size_of::<sockaddr_in6>() as socklen_t,
+                )
+            };
+            (fd, conn)
+        }
+    };
+    if conn < 0 {
+        // SAFETY: `fd` was just opened.
+        unsafe { close(fd) };
+        return None;
+    }
+    let mut framed = [0u8; 514];
+    framed[0..2].copy_from_slice(&(msglen as u16).to_be_bytes());
+    // SAFETY: `msg` is readable for `msglen` bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(msg, framed.as_mut_ptr().add(2), msglen as usize);
+    }
+    let total = 2 + msglen as usize;
+    let mut sent = 0usize;
+    while sent < total {
+        // SAFETY: remaining framed query is readable.
+        let n = unsafe { send(fd, framed.as_ptr().add(sent).cast(), total - sent, 0) };
+        if n <= 0 {
+            if n < 0 && get_errno() == EINTR {
+                continue;
+            }
+            // SAFETY: `fd` opened above.
+            unsafe { close(fd) };
+            return None;
+        }
+        sent += n as usize;
+    }
+    let mut hdr = [0u8; 2];
+    let mut hdr_got = 0usize;
+    while hdr_got < 2 {
+        let mut pfd = pollfd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is stack-allocated.
+        if unsafe { poll(&mut pfd, 1, 3000) } <= 0 {
+            // SAFETY: `fd` opened above.
+            unsafe { close(fd) };
+            return None;
+        }
+        // SAFETY: remainder of `hdr` is writable.
+        let n = unsafe { recv(fd, hdr.as_mut_ptr().add(hdr_got).cast(), 2 - hdr_got, 0) };
+        if n <= 0 {
+            // SAFETY: `fd` opened above.
+            unsafe { close(fd) };
+            return None;
+        }
+        hdr_got += n as usize;
+    }
+    let resp_len = u16::from_be_bytes(hdr) as usize;
+    if resp_len < 12 || resp_len > anslen as usize {
+        // SAFETY: `fd` opened above.
+        unsafe { close(fd) };
+        return None;
+    }
+    let mut got = 0usize;
+    while got < resp_len {
+        let mut pfd = pollfd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is stack-allocated.
+        if unsafe { poll(&mut pfd, 1, 3000) } <= 0 {
+            // SAFETY: `fd` opened above.
+            unsafe { close(fd) };
+            return None;
+        }
+        // SAFETY: `answer` has `anslen` writable bytes; `got < resp_len <= anslen`.
+        let n = unsafe { recv(fd, answer.add(got).cast(), resp_len - got, 0) };
+        if n <= 0 {
+            // SAFETY: `fd` opened above.
+            unsafe { close(fd) };
+            return None;
+        }
+        got += n as usize;
+    }
+    // SAFETY: `fd` opened above.
+    unsafe { close(fd) };
+    // SAFETY: full response is in `answer` for `resp_len >= 12` bytes.
+    let got_id = u16::from_be_bytes(unsafe { [*answer, *answer.add(1)] });
+    // SAFETY: header bytes 2..4 are within the received response.
+    let flags = u16::from_be_bytes(unsafe { [*answer.add(2), *answer.add(3)] });
+    if got_id == expected_id
+        && (flags & 0x8000) != 0
+        && dns_question_matches(msg, msglen as usize, answer.cast_const(), resp_len)
+    {
+        Some(resp_len as c_int)
+    } else {
+        None
+    }
 }
 
 /// Formats and sends a DNS query for `dname` (`res_query(3)`).

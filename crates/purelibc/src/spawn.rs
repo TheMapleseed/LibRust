@@ -36,7 +36,7 @@ use purelibc_core::pthread::{
 use purelibc_core::signal::{INTERNAL_SIG_MASK, NSIG, SIG_SETMASK, mask_for_procmask};
 
 use crate::errno::{
-    E2BIG, EBADF, ECHILD, EINTR, EINVAL, ENOMEM, ENOSYS, ENOTSUP, get_errno, set_errno,
+    E2BIG, EBADF, ECHILD, EINTR, EINVAL, EIO, ENOMEM, ENOSYS, ENOTSUP, get_errno, set_errno,
 };
 use crate::fcntl::{AT_FDCWD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, FD_CLOEXEC, O_CLOEXEC};
 use crate::malloc::{free, malloc, realloc};
@@ -735,14 +735,24 @@ fn is_report_fd(fd: c_int, report: c_int) -> bool {
 }
 
 /// Moves the report descriptor to the lowest free number so a file action can
-/// claim its old one. If it cannot be moved, reporting is given up rather
-/// than letting an action write into it.
-fn relocate_report_fd(report: &mut c_int) {
+/// claim its old one. Fail closed if it cannot be moved: dropping the report
+/// fd would let a later failed `exec` look like success to the parent.
+fn relocate_report_fd(report: &mut c_int, errno: &mut ChildErrno) -> Result<(), ()> {
     // SAFETY: `F_DUPFD_CLOEXEC` takes an integer argument.
     let moved =
         decode(unsafe { syscall3(nr::FCNTL, *report as usize, F_DUPFD_CLOEXEC as usize, 0) });
     let _ = raw_close(*report);
-    *report = moved.map_or(-1, |fd| fd as c_int);
+    match moved {
+        Ok(fd) => {
+            *report = fd as c_int;
+            Ok(())
+        }
+        Err(e) => {
+            *report = -1;
+            errno.0 = e.0;
+            Err(())
+        }
+    }
 }
 
 /// Closes every descriptor from `from` up except `keep` (or all when `keep`
@@ -903,14 +913,16 @@ unsafe fn child_setup(
         errno.check(unsafe { syscall2(nr::SETPGID, 0, attr.__pgrp as usize) })?;
     }
     if (flags & POSIX_SPAWN_RESETIDS) != 0 {
-        // The child is single-threaded: change its own credentials only
-        // (glibc `local_seteuid`/`local_setegid`), never broadcast them.
+        // Reset real, effective, and saved IDs to the real uid/gid (POSIX
+        // `posix_spawn` RESETIDS / glibc `setuid(getuid())` semantics). Leaving
+        // the saved ID elevated would let a setuid child `seteuid` back up.
+        // The child is single-threaded: change its own credentials only.
         // SAFETY: none of these calls takes pointer arguments.
         unsafe {
             let uid = syscall0(nr::GETUID) as usize;
-            errno.check(syscall3(nr::SETRESUID, usize::MAX, uid, usize::MAX))?;
+            errno.check(syscall3(nr::SETRESUID, uid, uid, uid))?;
             let gid = syscall0(nr::GETGID) as usize;
-            errno.check(syscall3(nr::SETRESGID, usize::MAX, gid, usize::MAX))?;
+            errno.check(syscall3(nr::SETRESGID, gid, gid, gid))?;
         }
     }
 
@@ -949,7 +961,7 @@ unsafe fn child_setup(
                     mode,
                 } => {
                     if is_report_fd(fd, *report) {
-                        relocate_report_fd(report);
+                        relocate_report_fd(report, errno)?;
                     }
                     // POSIX: an open `fd` is closed before the file is opened.
                     let _ = errno.check(raw_close(fd));
@@ -1000,7 +1012,7 @@ unsafe fn child_setup(
                         })?;
                     } else {
                         if is_report_fd(newfd, *report) {
-                            relocate_report_fd(report);
+                            relocate_report_fd(report, errno)?;
                         }
                         // SAFETY: `dup3` takes no pointer arguments.
                         let raw = unsafe { syscall3(nr::DUP3, fd as usize, newfd as usize, 0) };
@@ -1018,8 +1030,8 @@ unsafe fn child_setup(
                 SpawnAction::Closefrom { from } => {
                     if *report >= from {
                         // Below the range if there is a free number there;
-                        // otherwise it is skipped over.
-                        relocate_report_fd(report);
+                        // otherwise fail closed rather than lose the report.
+                        relocate_report_fd(report, errno)?;
                     }
                     close_from_except(from, *report, errno)?;
                 }
@@ -1459,9 +1471,18 @@ unsafe fn spawnix(
         let args = unsafe { &*args_ptr };
         if report[0] >= 0 {
             // The child runs on a copy of our memory: wait for its records.
-            let [err, child_errno] = receive_report(report[0]).unwrap_or([0, cur_errno]);
-            ec = err;
-            cur_errno = child_errno;
+            // Fail closed on a missing report — treating EOF as success would
+            // leave a failed/`exec`-error child unreaped and look like success.
+            match receive_report(report[0]) {
+                Some([err, child_errno]) => {
+                    ec = err;
+                    cur_errno = child_errno;
+                }
+                None => {
+                    ec = EIO;
+                    cur_errno = EIO;
+                }
+            }
         } else {
             ec = args.err.load(Ordering::Acquire);
             cur_errno = args.errno_out.load(Ordering::Acquire);

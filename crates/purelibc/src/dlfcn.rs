@@ -88,6 +88,8 @@ const PT_DYNAMIC: u32 = 2;
 const PT_TLS: u32 = 7;
 /// `PT_GNU_EH_FRAME` — eh_frame_hdr segment used by `_dl_find_object` / libgcc unwind.
 const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
+/// `PT_GNU_RELRO` — make relocated read-only pages non-writable after reloc.
+const PT_GNU_RELRO: u32 = 0x6474_e552;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -2620,6 +2622,34 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         }
     }
 
+    // Apply `PT_GNU_RELRO` (glibc `_dl_protect_relro`): start and end rounded
+    // down so partial pages that still need write stay writable.
+    for i in 0..phnum {
+        let ph = unsafe { *phdrs.add(i) };
+        if ph.p_type != PT_GNU_RELRO || ph.p_memsz == 0 {
+            continue;
+        }
+        let start = align_down(load_bias + ph.p_vaddr as usize, PAGE);
+        let end = align_down(
+            load_bias + ph.p_vaddr as usize + ph.p_memsz as usize,
+            PAGE,
+        );
+        if end > start
+            && unsafe { mprotect(start as *mut c_void, end - start, PROT_READ) } != 0
+        {
+            module_store(modid, null_mut());
+            abort_load(
+                modid,
+                map_base,
+                map_len,
+                file,
+                mod_mem,
+                c"dlopen: RELRO mprotect failed",
+            );
+            return None;
+        }
+    }
+
     // Snapshot relocated `.tdata` out of the DSO map so `dlclose` can `munmap`
     // while lock-free TLS init still has a stable, relocated template.
     if m.tls_filesz > 0 && !m.tls_image.is_null() {
@@ -2926,18 +2956,12 @@ fn try_library_search_paths(
         }
     }
 
-    // `$ORIGIN` (executable directory) for top-level bare names — ignored under
-    // secure execution (glibc). For DT_NEEDED, also try the parent's directory.
-    if !crate::secure::is_secure_execution() {
-        if !parent_origin.is_empty() && parent_origin.len() + soname.len() < MAX_PATH {
-            let mut cand = [0u8; MAX_PATH];
-            cand[..parent_origin.len()].copy_from_slice(parent_origin);
-            cand[parent_origin.len()..parent_origin.len() + soname.len()].copy_from_slice(soname);
-            let h = open_candidate_under_lock(&cand[..parent_origin.len() + soname.len()], flags);
-            if !h.is_null() {
-                return h;
-            }
-        }
+    // Top-level bare `dlopen` may search the executable directory (glibc
+    // `$ORIGIN` of the main program). Do NOT search a DT_NEEDED parent's
+    // directory unless `$ORIGIN` appears in that object's RPATH/RUNPATH
+    // (already handled by `try_colon_search_paths`) — a writable plugin
+    // directory must not supply `libcrypto.so.*` ahead of system paths.
+    if parent.is_none() && !crate::secure::is_secure_execution() {
         let mut origin = [0u8; MAX_PATH];
         let origin_len = executable_dir(&mut origin);
         if origin_len > 0 && origin_len + soname.len() < MAX_PATH {
