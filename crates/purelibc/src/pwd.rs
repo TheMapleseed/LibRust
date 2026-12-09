@@ -119,7 +119,13 @@ unsafe fn lookup_passwd_r(
     }
     let mut last_unavail = 0;
     let mut saw_notfound = false;
+    let mut found = false;
+    let mut continue_on_success = false;
     for entry in sources.iter().take(nsrc) {
+        if found && !continue_on_success {
+            break;
+        }
+        continue_on_success = false;
         match entry.source {
             purelibc_core::nsswitch::NssSource::Files
             | purelibc_core::nsswitch::NssSource::Compat => {
@@ -127,6 +133,11 @@ unsafe fn lookup_passwd_r(
                     Ok(true) => {
                         // SAFETY: `result` writable.
                         unsafe { *result = pwd };
+                        found = true;
+                        if entry.continue_on_success {
+                            continue_on_success = true;
+                            continue;
+                        }
                         return 0;
                     }
                     Ok(false) => {
@@ -145,7 +156,11 @@ unsafe fn lookup_passwd_r(
                         if err == crate::errno::EAGAIN && entry.stop_on_tryagain {
                             return err;
                         }
+                        // After a prior hit with `[SUCCESS=continue]`, keep it.
                         if entry.stop_on_unavail {
+                            if found {
+                                break;
+                            }
                             return err;
                         }
                     }
@@ -156,10 +171,16 @@ unsafe fn lookup_passwd_r(
                 // No in-process plugin loader — UNAVAIL with a real errno.
                 last_unavail = ENOSYS;
                 if entry.stop_on_unavail {
+                    if found {
+                        break;
+                    }
                     return ENOSYS;
                 }
             }
         }
+    }
+    if found {
+        return 0;
     }
     // All sources UNAVAIL (no clean NOTFOUND) → surface the last error.
     if !saw_notfound && last_unavail != 0 {

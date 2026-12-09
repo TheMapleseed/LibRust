@@ -98,7 +98,7 @@ pub(crate) unsafe fn unlock_for_fork() {
 
 use core::ffi::{c_char, c_int, c_void};
 
-use crate::errno::{EINVAL, ENOSYS, set_errno};
+use crate::errno::{EINVAL, ENOSYS, EPERM, set_errno};
 use crate::ffi::cstr;
 
 /// glibc NSS status codes used by the exported stubs below.
@@ -120,6 +120,12 @@ pub unsafe extern "C" fn __nss_configure_lookup(
     dbname: *const c_char,
     service_line: *const c_char,
 ) -> c_int {
+    // Under AT_SECURE / setxid, rewriting NSS must not drop `files` pins or
+    // force attacker-chosen `dns`-only resolution.
+    if crate::secure::is_secure_execution() {
+        set_errno(EPERM);
+        return -1;
+    }
     // SAFETY: pointers are null or NUL-terminated per caller contract.
     let (Some(db), Some(services)) = (unsafe { cstr(dbname) }, unsafe { cstr(service_line) })
     else {

@@ -121,7 +121,13 @@ pub unsafe extern "C" fn getspnam_r(
     }
     let mut last_unavail = 0;
     let mut saw_notfound = false;
+    let mut found_any = false;
+    let mut continue_on_success = false;
     for nss_ent in sources.iter().take(nsrc) {
+        if found_any && !continue_on_success {
+            break;
+        }
+        continue_on_success = false;
         match nss_ent.source {
             purelibc_core::nsswitch::NssSource::Files
             | purelibc_core::nsswitch::NssSource::Compat => {
@@ -133,6 +139,9 @@ pub unsafe extern "C" fn getspnam_r(
                         }
                         last_unavail = err;
                         if nss_ent.stop_on_unavail {
+                            if found_any {
+                                break;
+                            }
                             return err;
                         }
                         continue;
@@ -155,6 +164,11 @@ pub unsafe extern "C" fn getspnam_r(
                     break;
                 }
                 if found {
+                    found_any = true;
+                    if nss_ent.continue_on_success {
+                        continue_on_success = true;
+                        continue;
+                    }
                     return 0;
                 }
                 saw_notfound = true;
@@ -166,10 +180,16 @@ pub unsafe extern "C" fn getspnam_r(
             | purelibc_core::nsswitch::NssSource::Unsupported => {
                 last_unavail = ENOSYS;
                 if nss_ent.stop_on_unavail {
+                    if found_any {
+                        break;
+                    }
                     return ENOSYS;
                 }
             }
         }
+    }
+    if found_any {
+        return 0;
     }
     if !saw_notfound && last_unavail != 0 {
         last_unavail

@@ -1157,18 +1157,75 @@ fn setxid_tid_known(reg: &Registry, me: *mut ThreadRecord, tid: c_int) -> bool {
     known
 }
 
-fn setxid_orphan_tracked(signaled: &[c_int], tid: c_int) -> bool {
-    signaled.contains(&tid)
+/// Identity cookie for a live task: `/proc/self/task/<tid>` inode. Survives
+/// tid-number reuse after exit+`clone` (same tid, new task_struct → new ino).
+fn setxid_task_cookie(tid: c_int) -> Option<u64> {
+    let mut path = [0u8; 64];
+    let prefix = b"/proc/self/task/";
+    path[..prefix.len()].copy_from_slice(prefix);
+    let mut n = tid as u32;
+    let mut digits = [0u8; 10];
+    let mut d = 0usize;
+    loop {
+        digits[d] = b'0' + (n % 10) as u8;
+        d += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if prefix.len() + d >= path.len() {
+        return None;
+    }
+    let mut pos = prefix.len();
+    while d > 0 {
+        d -= 1;
+        path[pos] = digits[d];
+        pos += 1;
+    }
+    path[pos] = 0;
+    // SAFETY: `path` is a NUL-terminated `/proc/self/task/<tid>`.
+    let fd = match decode(unsafe {
+        syscall4(
+            nr::OPENAT,
+            crate::fcntl::AT_FDCWD as usize,
+            path.as_ptr() as usize,
+            (crate::fcntl::O_RDONLY | crate::fcntl::O_DIRECTORY | crate::fcntl::O_CLOEXEC)
+                as usize,
+            0,
+        )
+    }) {
+        Ok(fd) => fd as c_int,
+        Err(_) => return None,
+    };
+    let mut st = crate::types::stat::default();
+    // SAFETY: `fd` open; `st` writable.
+    let rc = unsafe { crate::sys::stat::fstat(fd, &raw mut st) };
+    // SAFETY: `fd` opened above.
+    let _ = unsafe { syscall1(nr::CLOSE, fd as usize) };
+    if rc != 0 {
+        return None;
+    }
+    Some(st.st_ino)
 }
 
-fn setxid_orphan_remember(signaled: &mut [c_int], len: &mut usize, tid: c_int) -> bool {
-    if setxid_orphan_tracked(&signaled[..*len], tid) {
+fn setxid_orphan_tracked(signaled: &[(c_int, u64)], tid: c_int, cookie: u64) -> bool {
+    signaled.iter().any(|&(t, c)| t == tid && c == cookie)
+}
+
+fn setxid_orphan_remember(
+    signaled: &mut [(c_int, u64)],
+    len: &mut usize,
+    tid: c_int,
+    cookie: u64,
+) -> bool {
+    if setxid_orphan_tracked(&signaled[..*len], tid, cookie) {
         return true;
     }
     if *len >= signaled.len() {
         return false;
     }
-    signaled[*len] = tid;
+    signaled[*len] = (tid, cookie);
     *len += 1;
     true
 }
@@ -1211,10 +1268,10 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
             if listed && kernel_tasks > 1 {
                 // Fall through to the broadcast path for foreign siblings.
             } else if !listed {
-                // No `/proc`: registry says single-threaded. Accept so proc-less
-                // single-thread programs keep working (pthread_create is still
-                // gated); multi-thread path below still requires `/proc`.
-                return crate::ret_c_int(direct());
+                // No `/proc`: cannot prove absence of raw-`clone` siblings.
+                // Same fail-closed policy as the multi-thread preflight below.
+                crate::errno::set_errno(EAGAIN);
+                return -1;
             }
         }
     }
@@ -1293,9 +1350,9 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
         }
     }
 
-    // Cover raw-`clone` / foreign siblings: signal each unknown tid once, then
-    // treat it as done so the sweep converges. Re-signal only brand-new births.
-    let mut signaled_orphans = [0i32; 512];
+    // Cover raw-`clone` / foreign siblings. Track (tid, task-inode) so a tid
+    // reused by a new clone after exit is re-signaled (same number, new cookie).
+    let mut signaled_orphans = [(0i32, 0u64); 512];
     let mut signaled_orphan_len = 0usize;
     let mut orphan_rounds = 0u8;
     loop {
@@ -1303,9 +1360,16 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
         let mut retry = false;
         let mut saw_new_unknown = false;
         let listed = for_each_kernel_tid(|tid| {
-            if setxid_tid_known(&reg, me, tid)
-                || setxid_orphan_tracked(&signaled_orphans[..signaled_orphan_len], tid)
-            {
+            if setxid_tid_known(&reg, me, tid) {
+                return;
+            }
+            let Some(cookie) = setxid_task_cookie(tid) else {
+                // Live in the listing but cookie unreadable — fail closed next.
+                saw_new_unknown = true;
+                retry = true;
+                return;
+            };
+            if setxid_orphan_tracked(&signaled_orphans[..signaled_orphan_len], tid, cookie) {
                 return;
             }
             saw_new_unknown = true;
@@ -1316,18 +1380,22 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
                         &mut signaled_orphans,
                         &mut signaled_orphan_len,
                         tid,
+                        cookie,
                     ) {
-                        // Cannot track more orphans — fail closed.
                         crate::stdlib::abort();
                     }
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    // ESRCH (exited between list and tgkill) is fine. A live
+                    // task that rejected the signal (EPERM, …) is not.
+                    if setxid_task_cookie(tid).is_some() {
+                        crate::stdlib::abort();
+                    }
+                }
                 Err(()) => retry = true,
             }
         });
         if !listed {
-            // `/proc` vanished mid-broadcast: registry threads may already hold
-            // new credentials. Abort rather than `direct()` with a silent hole.
             crate::stdlib::abort();
         }
         if !setxid_wait_pending() {
@@ -1338,9 +1406,33 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
         }
         orphan_rounds = orphan_rounds.saturating_add(1);
         if !signalled && !saw_new_unknown {
-            break;
+            // Final `/proc` rescan: a raw-`clone` birth between the last signal
+            // and `direct()` must not keep old credentials.
+            let mut born = false;
+            let confirm = for_each_kernel_tid(|tid| {
+                if setxid_tid_known(&reg, me, tid) {
+                    return;
+                }
+                let Some(cookie) = setxid_task_cookie(tid) else {
+                    born = true;
+                    return;
+                };
+                if !setxid_orphan_tracked(
+                    &signaled_orphans[..signaled_orphan_len],
+                    tid,
+                    cookie,
+                ) {
+                    born = true;
+                }
+            });
+            if !confirm {
+                crate::stdlib::abort();
+            }
+            if !born {
+                break;
+            }
+            // New sibling appeared — keep sweeping.
         }
-        // Bound a clone-bomb during set*id; never proceed with unknowns left.
         if orphan_rounds >= 64 {
             crate::stdlib::abort();
         }

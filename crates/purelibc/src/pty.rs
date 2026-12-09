@@ -4,7 +4,7 @@ use core::ffi::{c_char, c_int};
 use core::ptr::null_mut;
 
 use crate::errno::{EINVAL, set_errno};
-use crate::fcntl::{O_NOCTTY, O_RDWR, open};
+use crate::fcntl::{O_CLOEXEC, O_NOCTTY, O_NOFOLLOW, O_RDWR, open};
 use crate::stdlib::{grantpt, posix_openpt, ptsname_r, unlockpt};
 use crate::sys::ioctl::{TIOCSCTTY, TIOCSWINSZ, ioctl};
 use crate::termios::{TCSANOW, cfmakeraw, tcgetattr, tcsetattr, termios, winsize};
@@ -44,8 +44,9 @@ pub unsafe extern "C" fn openpty(
         let _ = unsafe { close(master) };
         return -1;
     }
-    // SAFETY: `path` is NUL-terminated.
-    let slave = unsafe { open(path.as_ptr(), O_RDWR | O_NOCTTY) };
+    // SAFETY: `path` is NUL-terminated. `O_NOFOLLOW` blocks path swap to a
+    // symlink; `O_CLOEXEC` keeps the slave out of unintended exec.
+    let slave = unsafe { open(path.as_ptr(), O_RDWR | O_NOCTTY | O_CLOEXEC | O_NOFOLLOW) };
     if slave < 0 {
         // SAFETY: `master` is open.
         let _ = unsafe { close(master) };

@@ -997,6 +997,10 @@ pub unsafe extern "C" fn getaddrinfo(
                     };
                         purelibc_core::nsswitch::MAX_NSS_SOURCES];
                     let nsrc = crate::nss::hosts_sources(&mut sources);
+                    // Empty / aborted nsswitch hosts line is UNAVAIL, not NXDOMAIN.
+                    if nsrc == 0 {
+                        return EAI_AGAIN;
+                    }
                     let mut last_dns_rc = 0;
                     let mut soft_nss_unavail = false;
                     let mut continue_on_success = false;

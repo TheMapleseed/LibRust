@@ -6,7 +6,7 @@ use core::ptr;
 use purelibc_alloc::{free, malloc};
 
 use crate::errno::{EBADF, EINVAL, ENOENT, ENOMEM, set_errno};
-use crate::fcntl::{O_RDONLY, open};
+use crate::fcntl::{O_CLOEXEC, O_RDONLY, open};
 use crate::secure::secure_getenv;
 use crate::sys::mman::{MAP_FAILED, MAP_PRIVATE, PROT_READ, mmap, munmap};
 use crate::sys::stat::fstat;
@@ -41,7 +41,7 @@ fn read_be_u32(slice: &[u8], off: usize) -> Option<u32> {
 
 unsafe fn open_catalog_path(path: *const c_char) -> nl_catd {
     // SAFETY: `path` is NUL-terminated.
-    let fd = unsafe { open(path, O_RDONLY, 0) };
+    let fd = unsafe { open(path, O_RDONLY | O_CLOEXEC, 0) };
     if fd < 0 {
         return (-1isize) as nl_catd;
     }

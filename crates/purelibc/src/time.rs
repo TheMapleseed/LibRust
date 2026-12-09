@@ -274,10 +274,14 @@ fn read_tz_file(path: &[u8]) -> Option<(*mut u8, usize)> {
     }
     let mut cpath = [0u8; 512];
     cpath[..path.len()].copy_from_slice(path);
-    // Under AT_SECURE, open relative to `/usr/share/zoneinfo` with
+    // Under AT_SECURE: `/etc/localtime` is the fixed system default (trusted
+    // path); other names open under `/usr/share/zoneinfo` with
     // `RESOLVE_BENEATH` so a planted symlink cannot escape that tree while
     // still allowing ordinary in-tree zone aliases (`US/Eastern` → …).
-    let fd = if crate::secure::is_secure_execution() {
+    let fd = if crate::secure::is_secure_execution() && path == b"/etc/localtime" {
+        // SAFETY: `cpath` is NUL-terminated `/etc/localtime`.
+        unsafe { openat_raw(AT_FDCWD, cpath.as_ptr().cast(), O_RDONLY | O_CLOEXEC, 0) }
+    } else if crate::secure::is_secure_execution() {
         const PREFIX: &[u8] = b"/usr/share/zoneinfo/";
         let rel = path.strip_prefix(PREFIX)?;
         if rel.is_empty() || rel.contains(&0) {

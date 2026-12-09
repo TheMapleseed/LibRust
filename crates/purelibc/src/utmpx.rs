@@ -8,7 +8,7 @@ use core::ptr::null_mut;
 use purelibc_alloc::sync::Mutex;
 
 use crate::errno::EINVAL;
-use crate::fcntl::{O_CREAT, O_RDONLY, O_RDWR, open};
+use crate::fcntl::{O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, open};
 use crate::types::{pid_t, timeval};
 use crate::unistd::{SEEK_CUR, SEEK_SET, close, lseek, read, write};
 
@@ -205,7 +205,11 @@ fn ensure_open(st: &mut UtmpxState, writable: bool) -> bool {
         return true;
     }
     let ptr = st.path.as_ptr().cast::<c_char>();
-    let flags = if writable { O_RDWR | O_CREAT } else { O_RDONLY };
+    let flags = if writable {
+        O_RDWR | O_CREAT | O_CLOEXEC
+    } else {
+        O_RDONLY | O_CLOEXEC
+    };
     // SAFETY: `st.path` is NUL-terminated.
     let fd = unsafe { open(ptr, flags, 0o644) };
     if fd >= 0 {

@@ -1624,16 +1624,9 @@ pub unsafe extern "C" fn fexecve(
             crate::fcntl::AT_EMPTY_PATH as usize,
         )
     };
+    // No `/proc/self/fd/<fd>` fallback: that path is a classic FD/path TOCTOU
+    // against `execveat(AT_EMPTY_PATH)`. Kernels without `execveat` get ENOSYS.
     if let Err(err) = decode(raw) {
-        if err.0 == ENOSYS {
-            if fd < 0 {
-                set_errno(crate::errno::EBADF);
-                return -1;
-            }
-            let name = purelibc_core::fcntl::FdFilename::new(fd as u32);
-            // SAFETY: `name` is the NUL-terminated `/proc/self/fd/<fd>`.
-            return unsafe { execve(name.as_c_str().as_ptr(), argv, envp) };
-        }
         set_errno(err.0);
     }
     -1

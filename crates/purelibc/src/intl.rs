@@ -287,8 +287,10 @@ impl State {
         if let Some(v) = self.output_charset {
             return v;
         }
-        // SAFETY: static NUL-terminated key; `getenv` returns null or a C string.
-        let value = unsafe { cstr(crate::stdlib::getenv(c"OUTPUT_CHARSET".as_ptr())) }
+        // Prefer `secure_getenv`: under AT_SECURE an attacker-controlled
+        // `OUTPUT_CHARSET` must not redirect catalog encoding.
+        // SAFETY: static NUL-terminated key.
+        let value = unsafe { cstr(crate::secure::secure_getenv(c"OUTPUT_CHARSET".as_ptr())) }
             .filter(|v| !v.is_empty())
             .and_then(|v| self.intern(v));
         self.output_charset = Some(value);
@@ -713,8 +715,9 @@ fn lookup(
         Some(e) => e,
         None => st.intern(loc.codeset_name().to_bytes())?,
     };
-    // SAFETY: static NUL-terminated key; `getenv` returns null or a C string.
-    let language = unsafe { cstr(crate::stdlib::getenv(c"LANGUAGE".as_ptr())) };
+    // Prefer `secure_getenv`: under AT_SECURE do not honor attacker `LANGUAGE`.
+    // SAFETY: static NUL-terminated key.
+    let language = unsafe { cstr(crate::secure::secure_getenv(c"LANGUAGE".as_ptr())) };
     let value = language.filter(|l| !l.is_empty()).unwrap_or(locale);
     let query = Query {
         domain,

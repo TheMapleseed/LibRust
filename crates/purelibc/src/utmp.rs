@@ -4,7 +4,7 @@ use core::ffi::{CStr, c_char, c_int, c_short};
 use core::ptr::{copy_nonoverlapping, null_mut};
 
 use crate::errno::{EINVAL, set_errno};
-use crate::fcntl::{O_APPEND, O_CREAT, O_WRONLY, open};
+use crate::fcntl::{O_APPEND, O_CLOEXEC, O_CREAT, O_WRONLY, open};
 use crate::types::timeval;
 use crate::unistd::{close, getpid, write};
 use crate::utmpx::{
@@ -48,7 +48,7 @@ pub unsafe extern "C" fn updwtmp(wtmp_file: *const c_char, ut: *const utmp) {
         return;
     }
     // SAFETY: pathname is NUL-terminated.
-    let fd = unsafe { open(wtmp_file, O_WRONLY | O_APPEND | O_CREAT, 0o644) };
+    let fd = unsafe { open(wtmp_file, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644) };
     if fd < 0 {
         return;
     }

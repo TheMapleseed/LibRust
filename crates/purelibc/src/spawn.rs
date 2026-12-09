@@ -38,7 +38,9 @@ use purelibc_core::signal::{INTERNAL_SIG_MASK, NSIG, SIG_SETMASK, mask_for_procm
 use crate::errno::{
     E2BIG, EBADF, ECHILD, EINTR, EINVAL, EIO, ENOMEM, ENOSYS, ENOTSUP, get_errno, set_errno,
 };
-use crate::fcntl::{AT_FDCWD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, FD_CLOEXEC, O_CLOEXEC};
+use crate::fcntl::{
+    AT_FDCWD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, FD_CLOEXEC, O_CLOEXEC, O_DIRECTORY, O_RDONLY,
+};
 use crate::malloc::{free, malloc, realloc};
 use crate::signal::{
     SIG_BLOCK, SIG_DFL, SIG_IGN, SIGCHLD, SIGKILL, SIGSTOP, block_all_signals_raw, kernel_handler,
@@ -825,6 +827,180 @@ fn nofile_limit(errno: &mut ChildErrno) -> u64 {
     }
 }
 
+/// Sets `FD_CLOEXEC` on every open descriptor listed in `/proc/self/fd`,
+/// except the spawn error-report pipe. Fails closed if the listing cannot be
+/// opened or any `F_SETFD` fails.
+fn mark_cloexec_via_procfd(report: c_int, errno: &mut ChildErrno) -> Result<(), ()> {
+    // SAFETY: literal path; raw open avoids errno TLS in the spawn child.
+    let dirfd = match decode(unsafe {
+        syscall4(
+            nr::OPENAT,
+            AT_FDCWD as usize,
+            c"/proc/self/fd".as_ptr() as usize,
+            (O_RDONLY | O_DIRECTORY | O_CLOEXEC) as usize,
+            0,
+        )
+    }) {
+        Ok(fd) => fd as c_int,
+        Err(e) => {
+            // No `/proc`: fall back to a dense walk up to max(rlim_cur, 1024).
+            let mut limit = nofile_limit(errno);
+            if limit == 0 {
+                limit = 1024;
+            }
+            // Prefer the hard ceiling when available so SCM_RIGHTS FDs above the
+            // soft limit are still marked.
+            let mut lim = rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: kernel writes one `rlimit`.
+            if unsafe {
+                syscall4(
+                    nr::PRLIMIT64,
+                    0,
+                    RLIMIT_NOFILE as usize,
+                    0,
+                    (&raw mut lim) as usize,
+                )
+            } >= 0
+                && lim.rlim_max > limit
+                && lim.rlim_max != u64::MAX
+            {
+                limit = lim.rlim_max;
+            }
+            let _ = e;
+            return mark_cloexec_dense(
+                0,
+                limit.min(c_int::MAX as u64) as c_int,
+                report,
+                errno,
+            );
+        }
+    };
+    let mut buf = [0u8; 1024];
+    let result = 'dents: loop {
+        // SAFETY: `buf` is writable for its full length.
+        let n = match decode(unsafe {
+            syscall3(
+                nr::GETDENTS64,
+                dirfd as usize,
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+            )
+        }) {
+            Ok(0) => break 'dents Ok(()),
+            Ok(n) => n,
+            Err(e) => break 'dents Err(e.0),
+        };
+        let mut off = 0usize;
+        while off + 19 < n {
+            let reclen = usize::from(u16::from_ne_bytes([buf[off + 16], buf[off + 17]]));
+            if reclen == 0 || off + reclen > n {
+                break;
+            }
+            let name_start = off + 19;
+            let raw_name = &buf[name_start..off + reclen];
+            let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+            let name = &raw_name[..name_len];
+            off += reclen;
+            if name == b"." || name == b".." {
+                continue;
+            }
+            let mut fd_num: u32 = 0;
+            let mut ok = !name.is_empty();
+            for &b in name {
+                if !b.is_ascii_digit() {
+                    ok = false;
+                    break;
+                }
+                fd_num = match fd_num
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(u32::from(b - b'0')))
+                {
+                    Some(v) => v,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                };
+            }
+            if !ok {
+                continue;
+            }
+            let fd = fd_num as c_int;
+            if fd == dirfd || is_report_fd(fd, report) {
+                continue;
+            }
+            // SAFETY: `F_GETFD` takes no pointer arguments.
+            let cur = unsafe { syscall2(nr::FCNTL, fd as usize, F_GETFD as usize) };
+            if cur < 0 {
+                continue;
+            }
+            // SAFETY: `F_SETFD` takes an integer argument.
+            let set = unsafe {
+                syscall3(
+                    nr::FCNTL,
+                    fd as usize,
+                    F_SETFD as usize,
+                    (cur as usize) | (FD_CLOEXEC as usize),
+                )
+            };
+            if set < 0 {
+                break 'dents Err(match decode(set) {
+                    Err(e) => e.0,
+                    Ok(_) => EINVAL,
+                });
+            }
+        }
+    };
+    // SAFETY: `dirfd` was opened above.
+    let _ = unsafe { syscall1(nr::CLOSE, dirfd as usize) };
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            errno.0 = e;
+            Err(())
+        }
+    }
+}
+
+/// Dense `F_SETFD|FD_CLOEXEC` walk used when `/proc/self/fd` is unavailable.
+fn mark_cloexec_dense(
+    from: c_int,
+    until: c_int,
+    report: c_int,
+    errno: &mut ChildErrno,
+) -> Result<(), ()> {
+    for fd in from..until {
+        if is_report_fd(fd, report) {
+            continue;
+        }
+        // SAFETY: `F_GETFD` takes no pointer arguments.
+        let cur = unsafe { syscall2(nr::FCNTL, fd as usize, F_GETFD as usize) };
+        if cur < 0 {
+            continue;
+        }
+        // SAFETY: `F_SETFD` takes an integer argument.
+        let set = unsafe {
+            syscall3(
+                nr::FCNTL,
+                fd as usize,
+                F_SETFD as usize,
+                (cur as usize) | (FD_CLOEXEC as usize),
+            )
+        };
+        if set < 0 {
+            errno.0 = match decode(set) {
+                Err(e) => e.0,
+                Ok(_) => EINVAL,
+            };
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
 /// glibc's `__spawni_child` up to the `exec`: signal dispositions, scheduling,
 /// session, process group, credentials, file actions and the signal mask.
 ///
@@ -942,27 +1118,9 @@ unsafe fn child_setup(
             )
         };
         if errno.check(marked).is_err() {
-            // Kernels without the flag: set `FD_CLOEXEC` one descriptor at a time.
-            let limit = nofile_limit(errno);
-            for fd in 0..limit.min(c_int::MAX as u64) as c_int {
-                if is_report_fd(fd, *report) {
-                    continue;
-                }
-                // SAFETY: `F_GETFD` takes no pointer arguments.
-                let cur = unsafe { syscall2(nr::FCNTL, fd as usize, F_GETFD as usize) };
-                if cur < 0 {
-                    continue;
-                }
-                // SAFETY: `F_SETFD` takes an integer argument.
-                let _ = unsafe {
-                    syscall3(
-                        nr::FCNTL,
-                        fd as usize,
-                        F_SETFD as usize,
-                        (cur as usize) | (FD_CLOEXEC as usize),
-                    )
-                };
-            }
+            // Kernels without CLOSE_RANGE_CLOEXEC: mark every open FD via
+            // `/proc/self/fd` (covers FDs above the soft RLIMIT_NOFILE ceiling).
+            mark_cloexec_via_procfd(*report, errno)?;
             errno.0 = 0;
         }
     }
