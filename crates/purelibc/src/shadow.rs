@@ -222,7 +222,7 @@ pub unsafe extern "C" fn getspnam_r(
 /// `name` must be NUL-terminated.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn getspnam(name: *const c_char) -> *mut spwd {
-    let _guard = SP_LOCK.lock();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&SP_LOCK);
     let mut res: *mut spwd = null_mut();
     // SAFETY: guarded by `SP_LOCK`; static buffers remain valid until next call.
     let rc = unsafe {
@@ -243,7 +243,7 @@ pub unsafe extern "C" fn getspnam(name: *const c_char) -> *mut spwd {
 /// Rewinds the `/etc/shadow` enumeration cursor (`setspent(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setspent() {
-    let _guard = SP_LOCK.lock();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&SP_LOCK);
     // SAFETY: guarded by `SP_LOCK`.
     unsafe { *SP_ENT_OFFSET.as_ptr() = 0 };
 }
@@ -398,7 +398,7 @@ pub unsafe extern "C" fn fgetspent_r(
 /// `stream` must be a live `FILE *`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn fgetspent(stream: *mut FILE) -> *mut spwd {
-    let _guard = SP_LOCK.lock();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&SP_LOCK);
     let mut res: *mut spwd = null_mut();
     // SAFETY: static buffers under `SP_LOCK`; `stream` per caller.
     let rc = unsafe {
@@ -517,7 +517,7 @@ pub unsafe extern "C" fn getspent_r(
         Err(err) => return err,
     };
     let data = file.as_slice();
-    let _guard = SP_LOCK.lock();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&SP_LOCK);
     // SAFETY: guarded by `SP_LOCK`.
     let mut off = unsafe { *SP_ENT_OFFSET.as_ptr() };
     while off < data.len() {
@@ -595,7 +595,7 @@ pub unsafe extern "C" fn sgetspent_r(
 /// `string` must be NUL-terminated.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn sgetspent(string: *const c_char) -> *mut spwd {
-    let _guard = SP_LOCK.lock();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&SP_LOCK);
     let mut res: *mut spwd = null_mut();
     // SAFETY: static buffers under lock; `string` per caller.
     let rc = unsafe {

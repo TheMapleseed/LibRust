@@ -262,7 +262,7 @@ pub unsafe extern "C" fn getpwuid_r(
 /// `name` must be NUL-terminated.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn getpwnam(name: *const c_char) -> *mut passwd {
-    let _guard = PW_LOCK.lock();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&PW_LOCK);
     let mut res: *mut passwd = null_mut();
     // SAFETY: guarded by `PW_LOCK`; static buffers remain valid until next call.
     let rc = unsafe {
@@ -285,7 +285,7 @@ pub unsafe extern "C" fn getpwnam(name: *const c_char) -> *mut passwd {
 /// Non-reentrant lookup of user database entry by UID (`getpwuid(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn getpwuid(uid: uid_t) -> *mut passwd {
-    let _guard = PW_LOCK.lock();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&PW_LOCK);
     let mut res: *mut passwd = null_mut();
     // SAFETY: guarded by `PW_LOCK`; static buffers remain valid until next call.
     let rc = unsafe {
@@ -400,7 +400,7 @@ fn write_uint(buf: &mut [u8], mut v: u64) -> &[u8] {
 /// Rewinds the `/etc/passwd` enumeration cursor (`setpwent(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setpwent() {
-    let _guard = PW_LOCK.lock();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&PW_LOCK);
     // SAFETY: guarded by `PW_LOCK`.
     unsafe { *PW_ENT_OFFSET.as_ptr() = 0 };
 }
@@ -589,7 +589,7 @@ pub unsafe extern "C" fn fgetpwent_r(
 /// `stream` must be a live `FILE *`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn fgetpwent(stream: *mut FILE) -> *mut passwd {
-    let _guard = PW_LOCK.lock();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&PW_LOCK);
     let mut res: *mut passwd = null_mut();
     // SAFETY: static buffers under `PW_LOCK`; `stream` per caller.
     let rc = unsafe {

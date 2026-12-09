@@ -282,7 +282,7 @@ pub unsafe extern "C" fn getgrgid_r(
 /// `name` must be NUL-terminated.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn getgrnam(name: *const c_char) -> *mut group {
-    let _guard = GR_LOCK.lock();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&GR_LOCK);
     let mut res: *mut group = null_mut();
     // SAFETY: guarded by `GR_LOCK`; static buffers remain valid until next call.
     let rc = unsafe {
@@ -303,7 +303,7 @@ pub unsafe extern "C" fn getgrnam(name: *const c_char) -> *mut group {
 /// Non-reentrant lookup of group database entry by GID (`getgrgid(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn getgrgid(gid: gid_t) -> *mut group {
-    let _guard = GR_LOCK.lock();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&GR_LOCK);
     let mut res: *mut group = null_mut();
     // SAFETY: guarded by `GR_LOCK`; static buffers remain valid until next call.
     let rc = unsafe {
@@ -324,7 +324,7 @@ pub extern "C" fn getgrgid(gid: gid_t) -> *mut group {
 /// Rewinds `/etc/group` enumeration cursor (`setgrent(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setgrent() {
-    let _guard = GR_LOCK.lock();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&GR_LOCK);
     // SAFETY: guarded by `GR_LOCK`.
     unsafe { *GR_ENT_OFFSET.as_ptr() = 0 };
 }
@@ -735,7 +735,7 @@ pub unsafe extern "C" fn fgetgrent_r(
 /// `stream` must be a live `FILE *`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn fgetgrent(stream: *mut FILE) -> *mut group {
-    let _guard = GR_LOCK.lock();
+    let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&GR_LOCK);
     let mut res: *mut group = null_mut();
     // SAFETY: static buffers under `GR_LOCK`; `stream` per caller.
     let rc = unsafe {

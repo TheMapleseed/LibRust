@@ -1252,6 +1252,12 @@ fn setxid_tid_known(reg: &Registry, me: *mut ThreadRecord, tid: c_int) -> bool {
 
 /// Identity cookie for a live task: `/proc/self/task/<tid>` inode. Survives
 /// tid-number reuse after exit+`clone` (same tid, new task_struct → new ino).
+pub(crate) fn task_cookie(tid: c_int) -> Option<u64> {
+    setxid_task_cookie(tid)
+}
+
+/// Identity cookie for a live task: `/proc/self/task/<tid>` inode. Survives
+/// tid-number reuse after exit+`clone` (same tid, new task_struct → new ino).
 fn setxid_task_cookie(tid: c_int) -> Option<u64> {
     let mut path = [0u8; 64];
     let prefix = b"/proc/self/task/";
@@ -1397,7 +1403,20 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
                         });
                         if listed4 && last2 == 1 && last2_me {
                             let raw = direct();
+                            // Post-`direct()`: a raw `clone` in the last gap
+                            // would keep old credentials — abort.
+                            let mut post = 0usize;
+                            let mut post_me = false;
+                            let listed5 = for_each_kernel_tid(|tid| {
+                                post += 1;
+                                if tid == me_tid {
+                                    post_me = true;
+                                }
+                            });
                             crate::signal::set_signal_mask_raw(oldmask);
+                            if !listed5 || post != 1 || !post_me {
+                                crate::stdlib::abort();
+                            }
                             return crate::ret_c_int(raw);
                         }
                         crate::signal::set_signal_mask_raw(oldmask);
@@ -1614,24 +1633,39 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
         }
     });
 
-    // Immediate pre-`direct()` confirm under a full signal block so a handler
-    // on this thread cannot `clone` in the window; unknown tids still abort.
+    // Pre-`direct()` census under a full signal block (handler on this thread
+    // cannot `clone`), then an immediate second census, then `direct()`, then a
+    // post-`direct()` census. A raw-`clone` sibling that slips the window keeps
+    // old credentials — abort rather than continue with mixed uids/gids.
+    // Tracked orphans that already ran the handler are accounted, not "born".
     let oldmask = crate::signal::block_all_signals_raw();
-    {
+    let orphans = &signaled_orphans[..signaled_orphan_len];
+    let census_ok = |orphans: &[(c_int, u64)]| {
         let mut born = false;
         let confirm = for_each_kernel_tid(|tid| {
             if setxid_tid_known(&reg, me, tid) {
                 return;
             }
-            born = true;
+            let Some(cookie) = setxid_task_cookie(tid) else {
+                born = true;
+                return;
+            };
+            if !setxid_orphan_tracked(orphans, tid, cookie) {
+                born = true;
+            }
         });
-        if !confirm || born {
-            crate::signal::set_signal_mask_raw(oldmask);
-            crate::stdlib::abort();
-        }
+        confirm && !born
+    };
+    if !census_ok(orphans) || !census_ok(orphans) {
+        crate::signal::set_signal_mask_raw(oldmask);
+        crate::stdlib::abort();
     }
 
     let raw = direct();
+    if !census_ok(orphans) {
+        crate::signal::set_signal_mask_raw(oldmask);
+        crate::stdlib::abort();
+    }
     crate::signal::set_signal_mask_raw(oldmask);
     let err = match decode(raw) {
         Ok(_) => 0,
@@ -3489,6 +3523,8 @@ unsafe fn pthread_exit_with_record(
     run_cleanup_handlers(rec);
     run_tls_dtors(rec);
     run_key_destructors(rec);
+    // Drop sticky `__res_state` before tid reuse can hand it to another thread.
+    crate::resolv::sticky_res_on_thread_exit(tid);
     crate::errno::release_thread_errno(tid);
     setxid_exit_barrier(rec);
 
@@ -6536,6 +6572,10 @@ pub unsafe extern "C" fn pthread_sigqueue(
     sig: c_int,
     value: crate::types::sigval,
 ) -> c_int {
+    // Reject libc-internal signals so callers cannot inject setxid/cancel.
+    if sig != 0 && !purelibc_core::signal::valid_user_signal(sig) {
+        return EINVAL;
+    }
     let tid = match thread_tid_of(thread) {
         Ok(t) => t,
         Err(e) => return e,
@@ -6559,12 +6599,10 @@ pub unsafe extern "C" fn pthread_sigqueue(
             (&raw const info) as usize,
         )
     };
+    // pthread APIs return `0` or a positive errno (same as `pthread_kill`).
     match decode(raw) {
         Ok(_) => 0,
-        Err(e) => {
-            crate::errno::set_errno(e.0);
-            -1
-        }
+        Err(e) => e.0,
     }
 }
 

@@ -783,7 +783,13 @@ fn close_from_except(from: c_int, keep: c_int, errno: &mut ChildErrno) -> Result
         from
     } else {
         for fd in from..keep {
-            let _ = raw_close(fd);
+            // Same policy as `SpawnAction::Close`: only `EBADF` is ignorable.
+            if errno.check(raw_close(fd)).is_err() {
+                if errno.0 != EBADF {
+                    return Err(());
+                }
+                errno.0 = 0;
+            }
         }
         keep.saturating_add(1)
     };
@@ -935,7 +941,13 @@ fn mark_cloexec_via_procfd(report: c_int, errno: &mut ChildErrno) -> Result<(), 
             // SAFETY: `F_GETFD` takes no pointer arguments.
             let cur = unsafe { syscall2(nr::FCNTL, fd as usize, F_GETFD as usize) };
             if cur < 0 {
-                continue;
+                // Race: dent listed a descriptor that closed — skip. Any other
+                // `F_GETFD` failure means we cannot claim CLOEXEC_DEFAULT.
+                match decode(cur) {
+                    Err(e) if e.0 == EBADF => continue,
+                    Err(e) => break 'dents Err(e.0),
+                    Ok(_) => continue,
+                }
             }
             // SAFETY: `F_SETFD` takes an integer argument.
             let set = unsafe {
@@ -979,7 +991,15 @@ fn mark_cloexec_dense(
         // SAFETY: `F_GETFD` takes no pointer arguments.
         let cur = unsafe { syscall2(nr::FCNTL, fd as usize, F_GETFD as usize) };
         if cur < 0 {
-            continue;
+            // Not open: skip. Any other error: refuse CLOEXEC_DEFAULT.
+            match decode(cur) {
+                Err(e) if e.0 == EBADF => continue,
+                Err(e) => {
+                    errno.0 = e.0;
+                    return Err(());
+                }
+                Ok(_) => continue,
+            }
         }
         // SAFETY: `F_SETFD` takes an integer argument.
         let set = unsafe {
@@ -1164,7 +1184,14 @@ unsafe fn child_setup(
                         relocate_report_fd(report, errno)?;
                     }
                     // POSIX: an open `fd` is closed before the file is opened.
-                    let _ = errno.check(raw_close(fd));
+                    // Match `Close`: ignore `EBADF` only; any other error fails
+                    // the spawn so an ambiguous descriptor is not inherited.
+                    if errno.check(raw_close(fd)).is_err() {
+                        if errno.0 != EBADF {
+                            return Err(());
+                        }
+                        errno.0 = 0;
+                    }
                     // SAFETY: `path` is the NUL-terminated copy the action owns.
                     let opened = errno.check(unsafe {
                         syscall4(

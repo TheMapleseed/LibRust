@@ -1,15 +1,30 @@
 //! Name Service Switch configuration (`/etc/nsswitch.conf`).
 
+use core::ffi::{c_char, c_int, c_void};
+
 use purelibc_alloc::sync::Mutex;
 use purelibc_core::nsswitch::{MAX_NSS_SOURCES, NssEntry, NssSource, sources_for};
 
+use crate::errno::{EINVAL, ENOENT, ENOSYS, ENOTDIR, EPERM, set_errno};
+use crate::ffi::cstr;
 use crate::owned::OwnedBytes;
+
+/// Bit flags for databases overridden by [`__nss_configure_lookup`].
+const OVR_PASSWD: u8 = 1 << 0;
+const OVR_GROUP: u8 = 1 << 1;
+const OVR_SHADOW: u8 = 1 << 2;
+const OVR_HOSTS: u8 = 1 << 3;
 
 struct NssCache {
     passwd: ([NssEntry; MAX_NSS_SOURCES], usize),
     group: ([NssEntry; MAX_NSS_SOURCES], usize),
     shadow: ([NssEntry; MAX_NSS_SOURCES], usize),
     hosts: ([NssEntry; MAX_NSS_SOURCES], usize),
+    /// Last observed `/etc/nsswitch.conf` mtime (`tv_sec`/`tv_nsec`), or
+    /// `None` when the file was missing at load time.
+    conf_mtime: Option<(i64, i64)>,
+    /// Databases patched by `__nss_configure_lookup` (skip on file reload).
+    overridden: u8,
 }
 
 static NSS_STATE: Mutex<Option<NssCache>> = Mutex::new(None);
@@ -24,28 +39,101 @@ fn empty_entry() -> NssEntry {
     }
 }
 
+type DbSources = ([NssEntry; MAX_NSS_SOURCES], usize);
+
+fn parse_db(body: &[u8], name: &[u8]) -> DbSources {
+    let mut entries = [empty_entry(); MAX_NSS_SOURCES];
+    let n = sources_for(body, name, &mut entries);
+    (entries, n)
+}
+
+/// Open + `fstat` + read on one fd so content and mtime stay consistent.
+fn load_conf_file() -> Result<(OwnedBytes, (i64, i64)), c_int> {
+    OwnedBytes::read_path_mtime(c"/etc/nsswitch.conf", 4096, 256 * 1024)
+}
+
+fn apply_conf_body(cache: &mut NssCache, body: &[u8], mtime: Option<(i64, i64)>) {
+    if cache.overridden & OVR_PASSWD == 0 {
+        cache.passwd = parse_db(body, b"passwd");
+    }
+    if cache.overridden & OVR_GROUP == 0 {
+        cache.group = parse_db(body, b"group");
+    }
+    if cache.overridden & OVR_SHADOW == 0 {
+        cache.shadow = parse_db(body, b"shadow");
+    }
+    if cache.overridden & OVR_HOSTS == 0 {
+        cache.hosts = parse_db(body, b"hosts");
+    }
+    cache.conf_mtime = mtime;
+}
+
+/// Sentinel mtime meaning "cold load failed transiently — retry on next use".
+const NSS_RETRY_MTIME: (i64, i64) = (i64::MIN, i64::MIN);
+
 fn load_cache() -> NssCache {
-    let mut passwd = [empty_entry(); MAX_NSS_SOURCES];
-    let mut group = [empty_entry(); MAX_NSS_SOURCES];
-    let mut shadow = [empty_entry(); MAX_NSS_SOURCES];
-    let mut hosts = [empty_entry(); MAX_NSS_SOURCES];
-    let text = OwnedBytes::read_path(c"/etc/nsswitch.conf", 4096, 256 * 1024).ok();
-    let body = text.as_ref().map(OwnedBytes::as_slice).unwrap_or(b"");
-    let p_len = sources_for(body, b"passwd", &mut passwd);
-    let g_len = sources_for(body, b"group", &mut group);
-    let s_len = sources_for(body, b"shadow", &mut shadow);
-    let h_len = sources_for(body, b"hosts", &mut hosts);
-    NssCache {
-        passwd: (passwd, p_len),
-        group: (group, g_len),
-        shadow: (shadow, s_len),
-        hosts: (hosts, h_len),
+    let mut cache = NssCache {
+        passwd: parse_db(b"", b"passwd"),
+        group: parse_db(b"", b"group"),
+        shadow: parse_db(b"", b"shadow"),
+        hosts: parse_db(b"", b"hosts"),
+        conf_mtime: None,
+        overridden: 0,
+    };
+    match load_conf_file() {
+        Ok((text, mtime)) => apply_conf_body(&mut cache, text.as_slice(), Some(mtime)),
+        Err(ENOENT) | Err(ENOTDIR) => {
+            // Confirmed missing → conventional empty-body defaults.
+            apply_conf_body(&mut cache, b"", None);
+        }
+        Err(_) => {
+            // Transient I/O on first load: use empty-body defaults temporarily
+            // but force a reload attempt on the next lookup.
+            apply_conf_body(&mut cache, b"", Some(NSS_RETRY_MTIME));
+        }
+    }
+    cache
+}
+
+/// Reloads non-overridden databases when `/etc/nsswitch.conf` changes.
+fn refresh_cache_if_needed(cache: &mut NssCache) {
+    // Cheap path probe: if a standalone `stat` matches the cached mtime, skip
+    // the open/read. Content is still bound to mtime via `read_path_mtime`
+    // whenever we do reload. The retry sentinel never matches a real mtime.
+    let mut st = crate::types::stat::default();
+    // SAFETY: writable `stat`; path is a literal.
+    let probe = unsafe { crate::sys::stat::stat(c"/etc/nsswitch.conf".as_ptr(), &mut st) };
+    let probed = if probe == 0 {
+        Some((st.st_mtim.tv_sec, st.st_mtim.tv_nsec))
+    } else {
+        None
+    };
+    if probed == cache.conf_mtime {
+        return;
+    }
+    match load_conf_file() {
+        Ok((text, mtime)) => {
+            if Some(mtime) == cache.conf_mtime {
+                return;
+            }
+            apply_conf_body(cache, text.as_slice(), Some(mtime));
+        }
+        Err(ENOENT) | Err(ENOTDIR) if probed.is_none() => {
+            // File confirmed gone — fall back to empty-body defaults.
+            apply_conf_body(cache, b"", None);
+        }
+        Err(_) => {
+            // Transient open/read failure after a mtime probe mismatch: keep
+            // the prior cache rather than blanking nsswitch to empty defaults.
+            // Leave conf_mtime unchanged so a later successful read can apply.
+        }
     }
 }
 
 fn with_cache<R>(f: impl FnOnce(&NssCache) -> R) -> R {
-    let mut guard = NSS_STATE.lock();
+    let (_cancel, mut guard) = crate::pthread::cancel_safe_lock(&NSS_STATE);
     let cache = guard.get_or_insert_with(load_cache);
+    refresh_cache_if_needed(cache);
     f(cache)
 }
 
@@ -95,11 +183,6 @@ pub(crate) unsafe fn unlock_for_fork() {
     // SAFETY: caller holds lock.
     unsafe { NSS_STATE.unlock_raw() };
 }
-
-use core::ffi::{c_char, c_int, c_void};
-
-use crate::errno::{EINVAL, ENOSYS, EPERM, set_errno};
-use crate::ffi::cstr;
 
 /// glibc NSS status codes used by the exported stubs below.
 const NSS_STATUS_TRYAGAIN: c_int = -2;
@@ -157,24 +240,28 @@ pub unsafe extern "C" fn __nss_configure_lookup(
         return -1;
     }
 
-    let mut guard = NSS_STATE.lock();
+    let (_cancel, mut guard) = crate::pthread::cancel_safe_lock(&NSS_STATE);
     let cache = guard.get_or_insert_with(load_cache);
     match db {
         b"passwd" => {
             cache.passwd.0 = entries;
             cache.passwd.1 = n;
+            cache.overridden |= OVR_PASSWD;
         }
         b"group" => {
             cache.group.0 = entries;
             cache.group.1 = n;
+            cache.overridden |= OVR_GROUP;
         }
         b"shadow" => {
             cache.shadow.0 = entries;
             cache.shadow.1 = n;
+            cache.overridden |= OVR_SHADOW;
         }
         b"hosts" => {
             cache.hosts.0 = entries;
             cache.hosts.1 = n;
+            cache.overridden |= OVR_HOSTS;
         }
         _ => {
             set_errno(EINVAL);

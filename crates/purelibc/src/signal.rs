@@ -590,6 +590,11 @@ pub unsafe extern "C" fn sigwait(set: *const sigset_t, sig: *mut c_int) -> c_int
 /// Sends `sig` to process `pid`. Returns `0`, or `-1` with `errno` set.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn kill(pid: pid_t, sig: c_int) -> c_int {
+    // Signal 0: existence check. Reject libc-internal signals (setxid/cancel).
+    if sig != 0 && !valid_user_signal(sig) {
+        set_errno(EINVAL);
+        return -1;
+    }
     // SAFETY: `kill` takes no pointer arguments.
     let raw = unsafe { syscall2(nr::KILL, pid as isize as usize, sig as usize) };
     crate::ret_c_int(raw)
@@ -1096,7 +1101,8 @@ pub unsafe extern "C" fn sigset(sig: c_int, disp: usize) -> usize {
 /// Queues signal `sig` with associated payload `value` to `pid` (`sigqueue(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sigqueue(pid: pid_t, sig: c_int, value: sigval) -> c_int {
-    if !(0..NSIG).contains(&sig) {
+    // Signal 0: existence check. Reject libc-internal signals (32/33).
+    if !(0..NSIG).contains(&sig) || (sig != 0 && !valid_user_signal(sig)) {
         set_errno(EINVAL);
         return -1;
     }

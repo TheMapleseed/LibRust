@@ -2,7 +2,9 @@
 
 use core::ffi::{CStr, c_char, c_int, c_uchar, c_uint, c_ulong, c_ushort, c_void};
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
+use purelibc_core::pthread::pthread_key_t;
 use purelibc_core::resolv::{
     dn_comp_simple, dn_expand as core_dn_expand, dn_skipname as core_dn_skipname,
 };
@@ -143,16 +145,270 @@ static mut SEARCH_BUFS: [[u8; 256]; MAXDNSRCH] = [[0; 256]; MAXDNSRCH];
 
 /// Serializes libc-internal `_res` / `SEARCH_BUFS` updates and snapshots.
 ///
-/// External programs may still mutate the exported `_res` object through the
-/// pointer from [`__res_state`]; this lock only closes races among purelibc's
-/// own resolver entry points (matching the practical glibc global-`_res` model
-/// without inventing a new thread-local ABI here).
+/// Per-thread state from [`__res_state`] owns private `dnsrch` copies; the
+/// process-wide `_res` symbol remains the template updated by [`res_init`].
+/// Header clients use `#define _res (*__res_state())`, so concurrent threads
+/// no longer share one mutable resolver object through the documented API.
 static RES_LOCK: SpinLock<()> = SpinLock::new(());
 
+/// `pthread_key_t` for per-thread `__res_state`, or `-1` before creation.
+static RES_TLS_KEY: AtomicI32 = AtomicI32::new(-1);
+
+/// Sticky per-task fallback when `pthread_setspecific` fails after a private
+/// `__res_state` was allocated — prevents unbounded re-allocation.
+///
+/// Slots are keyed by `(tid, task-inode cookie)` so tid reuse after exit cannot
+/// inherit another thread's resolver. Cleared on thread exit and when cookies
+/// no longer match.
+const RES_STICKY_SLOTS: usize = 64;
+static RES_STICKY_TID: [AtomicI32; RES_STICKY_SLOTS] = [const { AtomicI32::new(0) }; RES_STICKY_SLOTS];
+static RES_STICKY_COOKIE: [AtomicU64; RES_STICKY_SLOTS] =
+    [const { AtomicU64::new(0) }; RES_STICKY_SLOTS];
+static RES_STICKY_PTR: [AtomicUsize; RES_STICKY_SLOTS] =
+    [const { AtomicUsize::new(0) }; RES_STICKY_SLOTS];
+
+fn sticky_free_state(ptr: *mut __res_state) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: sticky/TLS-owned `__res_state` from `__res_state` allocation.
+    unsafe {
+        res_nclose(ptr);
+        crate::malloc::free(ptr.cast());
+    }
+}
+
+fn sticky_slot_clear(i: usize) -> *mut __res_state {
+    let p = RES_STICKY_PTR[i].swap(0, Ordering::AcqRel) as *mut __res_state;
+    RES_STICKY_COOKIE[i].store(0, Ordering::Release);
+    RES_STICKY_TID[i].store(0, Ordering::Release);
+    p
+}
+
+fn sticky_res_get(tid: c_int, cookie: u64) -> *mut __res_state {
+    if tid <= 0 || cookie == 0 {
+        return null_mut();
+    }
+    for i in 0..RES_STICKY_SLOTS {
+        if RES_STICKY_TID[i].load(Ordering::Acquire) != tid {
+            continue;
+        }
+        if RES_STICKY_COOKIE[i].load(Ordering::Acquire) != cookie {
+            // Tid reused by a different task — drop the stale state.
+            let stale = sticky_slot_clear(i);
+            sticky_free_state(stale);
+            continue;
+        }
+        let p = RES_STICKY_PTR[i].load(Ordering::Acquire);
+        if p != 0 {
+            return p as *mut __res_state;
+        }
+    }
+    null_mut()
+}
+
+fn sticky_res_reclaim_dead() {
+    for i in 0..RES_STICKY_SLOTS {
+        let tid = RES_STICKY_TID[i].load(Ordering::Acquire);
+        if tid <= 0 {
+            continue;
+        }
+        let cookie = RES_STICKY_COOKIE[i].load(Ordering::Acquire);
+        let live = crate::pthread::task_cookie(tid);
+        if live != Some(cookie) {
+            let stale = sticky_slot_clear(i);
+            sticky_free_state(stale);
+        }
+    }
+}
+
+fn sticky_res_put(tid: c_int, cookie: u64, ptr: *mut __res_state) -> bool {
+    if tid <= 0 || cookie == 0 || ptr.is_null() {
+        return false;
+    }
+    let addr = ptr as usize;
+    for i in 0..RES_STICKY_SLOTS {
+        if RES_STICKY_TID[i].load(Ordering::Acquire) == tid
+            && RES_STICKY_COOKIE[i].load(Ordering::Acquire) == cookie
+        {
+            let old = RES_STICKY_PTR[i].swap(addr, Ordering::AcqRel) as *mut __res_state;
+            if !old.is_null() && old != ptr {
+                sticky_free_state(old);
+            }
+            return true;
+        }
+    }
+    for i in 0..RES_STICKY_SLOTS {
+        if RES_STICKY_TID[i]
+            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            RES_STICKY_COOKIE[i].store(cookie, Ordering::Release);
+            RES_STICKY_PTR[i].store(addr, Ordering::Release);
+            return true;
+        }
+    }
+    sticky_res_reclaim_dead();
+    for i in 0..RES_STICKY_SLOTS {
+        if RES_STICKY_TID[i]
+            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            RES_STICKY_COOKIE[i].store(cookie, Ordering::Release);
+            RES_STICKY_PTR[i].store(addr, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+fn sticky_res_clear(tid: c_int, cookie: u64) {
+    if tid <= 0 {
+        return;
+    }
+    for i in 0..RES_STICKY_SLOTS {
+        if RES_STICKY_TID[i].load(Ordering::Acquire) == tid
+            && (cookie == 0 || RES_STICKY_COOKIE[i].load(Ordering::Acquire) == cookie)
+        {
+            // Detach without freeing — caller still owns `ptr` (e.g. moved to TLS).
+            let _ = sticky_slot_clear(i);
+        }
+    }
+}
+
+/// Releases any sticky `__res_state` for `tid` on thread exit (prevents TID reuse).
+pub(crate) fn sticky_res_on_thread_exit(tid: c_int) {
+    if tid <= 0 {
+        return;
+    }
+    for (i, slot_tid) in RES_STICKY_TID.iter().enumerate() {
+        if slot_tid.load(Ordering::Acquire) == tid {
+            let stale = sticky_slot_clear(i);
+            sticky_free_state(stale);
+        }
+    }
+}
+
+/// Frees a thread's resolver state installed via [`__res_state`].
+///
+/// # Safety
+///
+/// `p` is null or a `__res_state` allocated by [`__res_state`].
+unsafe extern "C" fn res_state_tls_dtor(p: *mut c_void) {
+    if p.is_null() {
+        return;
+    }
+    // Sticky slots are detached (not freed) when TLS install succeeds, and
+    // freed from `pthread_exit` via [`sticky_res_on_thread_exit`] when TLS
+    // install never happened — never free the same pointer twice here.
+    let state = p.cast::<__res_state>();
+    // SAFETY: TLS value was allocated + `res_ninit`'d by `__res_state`.
+    unsafe { res_nclose(state) };
+    // SAFETY: matching `malloc` from `__res_state`.
+    unsafe { crate::malloc::free(p) };
+}
+
+fn res_tls_key() -> Option<pthread_key_t> {
+    let existing = RES_TLS_KEY.load(Ordering::Acquire);
+    if existing >= 0 {
+        return Some(existing as pthread_key_t);
+    }
+    let mut key: pthread_key_t = 0;
+    // SAFETY: `key` is writable; dtor matches the TLS allocation contract.
+    let rc = unsafe { crate::pthread::pthread_key_create(&mut key, Some(res_state_tls_dtor)) };
+    if rc != 0 {
+        return None;
+    }
+    match RES_TLS_KEY.compare_exchange(-1, key as i32, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(key),
+        Err(winner) => {
+            let _ = crate::pthread::pthread_key_delete(key);
+            Some(winner as pthread_key_t)
+        }
+    }
+}
+
 /// Returns pointer to current thread's resolver state (`__res_state(3)`).
+///
+/// Matches `<resolv.h>` `#define _res (*__res_state())`: each thread receives
+/// a private state initialized from the process template. Falls back to the
+/// global `_res` only when a TLS key cannot be created or allocation fails;
+/// libc query paths still serialize global `_res` under `RES_LOCK`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn __res_state() -> *mut __res_state {
-    core::ptr::addr_of_mut!(_res)
+    let tid = crate::unistd::gettid();
+    let cookie = crate::pthread::task_cookie(tid).unwrap_or(0);
+    let Some(key) = res_tls_key() else {
+        // No TLS key: still prefer a cookie-keyed sticky private state over
+        // sharing `_res` across threads when allocation succeeds.
+        if cookie != 0 {
+            let sticky = sticky_res_get(tid, cookie);
+            if !sticky.is_null() {
+                return sticky;
+            }
+            if let Some(ptr) = alloc_private_res_state() {
+                if sticky_res_put(tid, cookie, ptr) {
+                    return ptr;
+                }
+                sticky_free_state(ptr);
+            }
+        }
+        return core::ptr::addr_of_mut!(_res);
+    };
+    let existing = crate::pthread::pthread_getspecific(key);
+    if !existing.is_null() {
+        return existing.cast();
+    }
+    // Reclaim a sticky private state from a prior `setspecific` failure.
+    if cookie != 0 {
+        let sticky = sticky_res_get(tid, cookie);
+        if !sticky.is_null() {
+            if crate::pthread::pthread_setspecific(key, sticky.cast()) == 0 {
+                sticky_res_clear(tid, cookie);
+            }
+            return sticky;
+        }
+    }
+    let Some(ptr) = alloc_private_res_state() else {
+        return core::ptr::addr_of_mut!(_res);
+    };
+    if crate::pthread::pthread_setspecific(key, ptr.cast()) != 0 {
+        // Keep one private state per live task via sticky table. If the table
+        // is full after reclaim, free and fall back to locked global `_res`
+        // rather than leaking unbounded allocations.
+        if cookie != 0 && sticky_res_put(tid, cookie, ptr) {
+            return ptr;
+        }
+        sticky_free_state(ptr);
+        return core::ptr::addr_of_mut!(_res);
+    }
+    ptr
+}
+
+fn alloc_private_res_state() -> Option<*mut __res_state> {
+    let size = core::mem::size_of::<__res_state>();
+    let ptr = crate::malloc::malloc(size).cast::<__res_state>();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: fresh allocation of exactly one `__res_state`.
+    unsafe { ptr.write(__res_state::empty()) };
+    // SAFETY: `ptr` is a writable `__res_state`.
+    if unsafe { res_ninit(ptr) } != 0 {
+        // SAFETY: allocation unused after failed init.
+        unsafe { crate::malloc::free(ptr.cast()) };
+        return None;
+    }
+    Some(ptr)
+}
+
+/// Maps a null `res_state` to the calling thread's [`__res_state`].
+fn resolve_res_state(state: res_state) -> res_state {
+    if state.is_null() {
+        __res_state()
+    } else {
+        state
+    }
 }
 
 fn res_ensure_init_locked() {
@@ -165,7 +421,7 @@ fn res_ensure_init_locked() {
 }
 
 fn is_global_res_state(state: *mut __res_state) -> bool {
-    state.is_null() || core::ptr::eq(state, core::ptr::addr_of_mut!(_res))
+    core::ptr::eq(state, core::ptr::addr_of_mut!(_res))
 }
 
 fn dnsrch_points_at_global(p: *mut c_char) -> bool {
@@ -363,10 +619,12 @@ fn resolve_ns6_scope(scope: &[u8]) -> Option<u32> {
 }
 
 /// Initializes resolver configuration from `/etc/resolv.conf` (`res_init(3)`).
+///
+/// Updates the process template and the calling thread's [`__res_state`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn res_init() -> c_int {
-    let _guard = RES_LOCK.lock();
-    res_init_unlocked()
+    // SAFETY: `__res_state` returns a live per-thread (or global fallback) object.
+    unsafe { res_ninit(__res_state()) }
 }
 
 /// Body of [`res_init`]; caller must hold [`RES_LOCK`].
@@ -824,6 +1082,7 @@ pub unsafe extern "C" fn res_send(
 ///
 /// `state` is null/`_res` or a live per-state object from [`res_ninit`].
 unsafe fn snapshot_ns(state: res_state, ns_copy: &mut [ResNs; MAXNS]) -> (usize, i32) {
+    let state = resolve_res_state(state);
     if is_global_res_state(state) {
         let _guard = RES_LOCK.lock();
         res_ensure_init_locked();
@@ -833,7 +1092,16 @@ unsafe fn snapshot_ns(state: res_state, ns_copy: &mut [ResNs; MAXNS]) -> (usize,
         let ns_len = unsafe { collect_ns(&*core::ptr::addr_of!(_res), ns_copy) };
         return (ns_len, retrans);
     }
-    // SAFETY: per-state object is live; caller owns synchronization.
+    // Per-state object must be `res_ninit`'d; do not snapshot an uninitialized
+    // struct after only refreshing the process template.
+    // SAFETY: `state` is a writable non-global `__res_state`.
+    if unsafe { ((*state).options & RES_INIT) == 0 } {
+        // SAFETY: same contract as public `res_ninit`.
+        if unsafe { res_ninit(state) } != 0 {
+            return (0, 1000);
+        }
+    }
+    // SAFETY: per-state object is live and initialized; caller owns sync.
     let st = unsafe { &*state };
     let retrans = st.retrans.max(1) * 1000;
     let ns_len = collect_ns(st, ns_copy);
@@ -1322,11 +1590,20 @@ pub extern "C" fn res_randomid() -> c_uint {
 /// `state` must be null or a valid `__res_state`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn res_nclose(state: res_state) {
-    if is_global_res_state(state) {
+    // Null / process `_res` template: nothing to free (search strings live in
+    // `SEARCH_BUFS`). Do not resolve null through [`__res_state`] here — that
+    // would tear down the calling thread's live TLS context on a no-op close.
+    if state.is_null() || is_global_res_state(state) {
         return;
     }
     // SAFETY: non-global `state` owns any non-`SEARCH_BUFS` `dnsrch` pointers.
     unsafe { free_owned_dnsrch(state) };
+    // Clear `RES_INIT` so a later send/search re-runs `res_ninit` rather than
+    // observing an empty search list with a stale "initialized" flag.
+    // SAFETY: `state` is a live non-global object we just closed.
+    unsafe {
+        (*state).options &= !RES_INIT;
+    }
 }
 
 /// Internal `res_nclose` with an address-free flag (`__res_iclose`).
@@ -1401,31 +1678,30 @@ pub unsafe extern "C" fn res_nmkquery(
         set_errno(EINVAL);
         return -1;
     }
-    let recurse = if is_global_res_state(state) {
-        let _guard = RES_LOCK.lock();
-        res_ensure_init_locked();
-        // SAFETY: `RES_LOCK` held while reading `_res.options`.
-        unsafe { (_res.options & 0x40) != 0 }
-    } else {
-        // SAFETY: per-state object is live.
-        unsafe { ((*state).options & 0x40) != 0 }
-    };
+    let state = resolve_res_state(state);
     let Some(id) = random_txid() else {
         set_errno(crate::errno::EAGAIN);
         return -1;
     };
-    if is_global_res_state(state) {
+    let recurse = if is_global_res_state(state) {
         let _guard = RES_LOCK.lock();
-        // SAFETY: publish last id for ABI observers of `_res.id`.
+        res_ensure_init_locked();
+        // SAFETY: `RES_LOCK` held while reading/writing `_res`.
         unsafe {
             _res.id = id;
+            (_res.options & 0x40) != 0
         }
     } else {
-        // SAFETY: per-state object is live.
+        // SAFETY: writable per-state object.
+        if unsafe { ((*state).options & RES_INIT) == 0 } && unsafe { res_ninit(state) } != 0 {
+            return -1;
+        }
+        // SAFETY: per-state object is initialized.
         unsafe {
             (*state).id = id;
+            ((*state).options & 0x40) != 0
         }
-    }
+    };
     // SAFETY: arguments validated above.
     unsafe { res_mkquery_build(op, dname, class_val, type_val, buf, buflen, recurse, id) }
 }
@@ -1525,6 +1801,7 @@ pub unsafe extern "C" fn res_nsearch(
         set_errno(EINVAL);
         return -1;
     }
+    let state = resolve_res_state(state);
     // SAFETY: `name` is NUL-terminated.
     let name_bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
     let dots = name_bytes.iter().filter(|&&b| b == b'.').count();
@@ -1554,6 +1831,10 @@ pub unsafe extern "C" fn res_nsearch(
         }
         try_as_is
     } else {
+        // SAFETY: writable per-state object.
+        if unsafe { ((*state).options & RES_INIT) == 0 } && unsafe { res_ninit(state) } != 0 {
+            return -1;
+        }
         // SAFETY: per-state object is live with owned `dnsrch` strings.
         let st = unsafe { &*state };
         let ndots = (st.ndots_nsort & 0x0f) as usize;

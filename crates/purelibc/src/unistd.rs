@@ -3437,9 +3437,13 @@ pub(crate) fn closefrom_fallback(from: c_int, dirfd_fallback: bool) -> Result<()
         };
         let mut closed = false;
         let mut off = 0;
+        let mut close_err: Option<c_int> = None;
         while off + 19 < n {
             let reclen = usize::from(u16::from_ne_bytes([buf[off + 16], buf[off + 17]]));
             if reclen == 0 || off + reclen > n {
+                // Corrupt/truncated dent — same fail-closed policy as spawn's
+                // `mark_cloexec_via_procfd` (do not claim every FD was closed).
+                close_err = Some(crate::errno::EINVAL);
                 break;
             }
             let name = &buf[off + 19..off + reclen];
@@ -3457,8 +3461,19 @@ pub(crate) fn closefrom_fallback(from: c_int, dirfd_fallback: bool) -> Result<()
             if fd == dirfd || fd < from {
                 continue;
             }
-            let _ = close_raw(fd);
-            closed = true;
+            // Fail closed on unexpected `close` errors so spawn/closefrom
+            // cannot claim every descriptor above `from` was dropped.
+            match close_raw(fd) {
+                Ok(_) => closed = true,
+                Err(e) if e.0 == crate::errno::EBADF => {}
+                Err(e) => {
+                    close_err = Some(e.0);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = close_err {
+            break Err(e);
         }
         if closed {
             // SAFETY: `lseek` takes no pointer arguments.

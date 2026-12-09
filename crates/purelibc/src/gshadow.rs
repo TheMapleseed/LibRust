@@ -142,7 +142,7 @@ fn read_db() -> Result<OwnedBytes, c_int> {
 /// Rewinds `/etc/gshadow` (`setsgent(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn setsgent() {
-    let _g = SG_LOCK.lock();
+    let (_cancel, _g) = crate::pthread::cancel_safe_lock(&SG_LOCK);
     // SAFETY: guarded by `SG_LOCK`.
     unsafe { *SG_ENT_OFFSET.as_ptr() = 0 };
 }
@@ -175,7 +175,7 @@ pub unsafe extern "C" fn getsgent_r(
         Err(err) => return err,
     };
     let data = file.as_slice();
-    let _g = SG_LOCK.lock();
+    let (_cancel, _g) = crate::pthread::cancel_safe_lock(&SG_LOCK);
     // SAFETY: guarded by `SG_LOCK`.
     let mut off = unsafe { *SG_ENT_OFFSET.as_ptr() };
     while off < data.len() {
@@ -283,7 +283,7 @@ pub unsafe extern "C" fn getsgnam_r(
 /// `name` must be NUL-terminated.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn getsgnam(name: *const c_char) -> *mut sgrp {
-    let _g = SG_LOCK.lock();
+    let (_cancel, _g) = crate::pthread::cancel_safe_lock(&SG_LOCK);
     let mut res: *mut sgrp = null_mut();
     // SAFETY: static buffers under lock; `name` per caller.
     let rc = unsafe {
@@ -348,7 +348,7 @@ pub unsafe extern "C" fn sgetsgent_r(
 /// `string` must be NUL-terminated.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn sgetsgent(string: *const c_char) -> *mut sgrp {
-    let _g = SG_LOCK.lock();
+    let (_cancel, _g) = crate::pthread::cancel_safe_lock(&SG_LOCK);
     let mut res: *mut sgrp = null_mut();
     // SAFETY: static buffers under lock.
     let rc = unsafe {
@@ -419,7 +419,7 @@ pub unsafe extern "C" fn fgetsgent_r(
 /// `stream` must be a live `FILE *`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn fgetsgent(stream: *mut FILE) -> *mut sgrp {
-    let _g = SG_LOCK.lock();
+    let (_cancel, _g) = crate::pthread::cancel_safe_lock(&SG_LOCK);
     let mut res: *mut sgrp = null_mut();
     // SAFETY: static buffers under lock; `stream` per caller.
     let rc = unsafe {

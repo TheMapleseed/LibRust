@@ -12,6 +12,8 @@ use purelibc_alloc::{free, malloc, realloc};
 
 use crate::errno::{EINTR, ENOMEM, get_errno};
 use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_RDONLY, openat_raw};
+use crate::sys::stat::fstat;
+use crate::types::stat;
 use crate::unistd::{close, read};
 
 /// Growable heap buffer with a single allocation and RAII free.
@@ -41,11 +43,30 @@ impl OwnedBytes {
         initial_cap: usize,
         max_cap: usize,
     ) -> Result<Self, c_int> {
+        Self::read_path_mtime(path, initial_cap, max_cap).map(|(bytes, _)| bytes)
+    }
+
+    /// Like [`read_path`], but also returns the open file's `st_mtim` from
+    /// `fstat` on the same descriptor (content and mtime are consistent).
+    pub(crate) fn read_path_mtime(
+        path: &CStr,
+        initial_cap: usize,
+        max_cap: usize,
+    ) -> Result<(Self, (i64, i64)), c_int> {
         // SAFETY: `path` is a NUL-terminated C string.
         let fd = unsafe { openat_raw(AT_FDCWD, path.as_ptr(), O_RDONLY | O_CLOEXEC, 0) };
         if fd < 0 {
             return Err(get_errno());
         }
+        let mut st = stat::default();
+        // SAFETY: `fd` open; `st` writable.
+        if unsafe { fstat(fd, &mut st) } != 0 {
+            let err = get_errno();
+            // SAFETY: `fd` opened above.
+            let _ = unsafe { close(fd) };
+            return Err(err);
+        }
+        let mtime = (st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
         let mut cap = initial_cap.max(64);
         if cap > max_cap {
             cap = max_cap;
@@ -75,7 +96,7 @@ impl OwnedBytes {
                 if n == 0 {
                     // SAFETY: finished reading.
                     let _ = unsafe { close(fd) };
-                    return Ok(Self { ptr, len: total });
+                    return Ok((Self { ptr, len: total }, mtime));
                 }
                 total += n as usize;
             }
