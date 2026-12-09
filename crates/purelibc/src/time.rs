@@ -38,7 +38,7 @@ use purelibc_core::timefmt::{Str, StrptimeEnv, strftime_narrow};
 use purelibc_core::zoneinfo::tzif_local_time;
 
 use crate::errno::{EFAULT, EINVAL, EOVERFLOW, ESRCH, get_errno, set_errno};
-use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_RDONLY, openat_raw};
+use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_DIRECTORY, O_RDONLY, open_how, openat2, openat_raw};
 use crate::ffi::{SyncCell, cstr, slice_mut, write_out};
 use crate::locale::locale_t;
 use crate::malloc::{free, malloc};
@@ -263,14 +263,77 @@ fn set_abbr_pair(st: &mut TzState, std: &[u8], dst: &[u8]) {
     st.dst_abbr[st.dst_abbr_len] = 0;
 }
 
+/// `RESOLVE_BENEATH` — path must stay under the dirfd (allows in-tree symlinks).
+const RESOLVE_BENEATH: u64 = 0x08;
+/// `RESOLVE_NO_MAGICLINKS` — block procfs-style magic links.
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+
 fn read_tz_file(path: &[u8]) -> Option<(*mut u8, usize)> {
     if path.is_empty() || path.contains(&0) || path.len() >= 512 {
         return None;
     }
     let mut cpath = [0u8; 512];
     cpath[..path.len()].copy_from_slice(path);
-    // SAFETY: `cpath` is NUL-terminated.
-    let fd = unsafe { openat_raw(AT_FDCWD, cpath.as_ptr().cast(), O_RDONLY | O_CLOEXEC, 0) };
+    // Under AT_SECURE, open relative to `/usr/share/zoneinfo` with
+    // `RESOLVE_BENEATH` so a planted symlink cannot escape that tree while
+    // still allowing ordinary in-tree zone aliases (`US/Eastern` → …).
+    let fd = if crate::secure::is_secure_execution() {
+        const PREFIX: &[u8] = b"/usr/share/zoneinfo/";
+        let rel = path.strip_prefix(PREFIX)?;
+        if rel.is_empty() || rel.contains(&0) {
+            return None;
+        }
+        let mut rel_buf = [0u8; 512];
+        if rel.len() >= rel_buf.len() {
+            return None;
+        }
+        rel_buf[..rel.len()].copy_from_slice(rel);
+        // SAFETY: system zoneinfo directory path is a literal.
+        let dirfd = unsafe {
+            openat_raw(
+                AT_FDCWD,
+                c"/usr/share/zoneinfo".as_ptr(),
+                O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+                0,
+            )
+        };
+        if dirfd < 0 {
+            return None;
+        }
+        let how = open_how {
+            flags: (O_RDONLY | O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+        };
+        // SAFETY: `rel_buf` is NUL-terminated; `how` is a stack `open_how`.
+        let mut fd = unsafe {
+            openat2(
+                dirfd,
+                rel_buf.as_ptr().cast(),
+                &raw const how,
+                core::mem::size_of::<open_how>(),
+            )
+        };
+        // Kernels without `openat2`: fall back to `O_NOFOLLOW` (stricter — in-tree
+        // alias symlinks fail closed rather than following an escape).
+        if fd < 0 && get_errno() == crate::errno::ENOSYS {
+            // SAFETY: relative path under the zoneinfo dirfd.
+            fd = unsafe {
+                openat_raw(
+                    dirfd,
+                    rel_buf.as_ptr().cast(),
+                    O_RDONLY | O_CLOEXEC | crate::fcntl::O_NOFOLLOW,
+                    0,
+                )
+            };
+        }
+        // SAFETY: `dirfd` was opened above.
+        let _ = unsafe { close(dirfd) };
+        fd
+    } else {
+        // SAFETY: `cpath` is NUL-terminated.
+        unsafe { openat_raw(AT_FDCWD, cpath.as_ptr().cast(), O_RDONLY | O_CLOEXEC, 0) }
+    };
     if fd < 0 {
         return None;
     }

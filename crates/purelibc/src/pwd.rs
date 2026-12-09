@@ -109,8 +109,14 @@ unsafe fn lookup_passwd_r(
         source: purelibc_core::nsswitch::NssSource::Files,
         stop_on_unavail: false,
         stop_on_notfound: false,
+        stop_on_tryagain: false,
+        continue_on_success: false,
     }; purelibc_core::nsswitch::MAX_NSS_SOURCES];
     let nsrc = crate::nss::passwd_sources(&mut sources);
+    // Empty / aborted nsswitch line is UNAVAIL, not a forged not-found.
+    if nsrc == 0 {
+        return ENOSYS;
+    }
     let mut last_unavail = 0;
     let mut saw_notfound = false;
     for entry in sources.iter().take(nsrc) {
@@ -130,7 +136,15 @@ unsafe fn lookup_passwd_r(
                         }
                     }
                     Err(err) => {
+                        // Buffer too small must surface immediately so callers
+                        // can grow the buffer (`getpw*_r` protocol).
+                        if err == ERANGE {
+                            return ERANGE;
+                        }
                         last_unavail = err;
+                        if err == crate::errno::EAGAIN && entry.stop_on_tryagain {
+                            return err;
+                        }
                         if entry.stop_on_unavail {
                             return err;
                         }

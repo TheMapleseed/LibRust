@@ -61,6 +61,7 @@ typedef struct
 # define POSIX_SPAWN_USEVFORK		0x40
 # define POSIX_SPAWN_SETSID		0x80
 # define POSIX_SPAWN_SETCGROUP         0x100
+# define POSIX_SPAWN_CLOEXEC_DEFAULT	0x400
 #endif
 
 

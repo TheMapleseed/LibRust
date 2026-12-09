@@ -22,9 +22,9 @@ use core::sync::atomic::{AtomicI32, Ordering};
 use pure_syscall::{decode, nr, syscall0, syscall1, syscall2, syscall3, syscall4, syscall5};
 use purelibc_arch::thread::{purelibc_clone_fn, purelibc_clone3_fn};
 pub use purelibc_core::io_events::{
-    POSIX_SPAWN_RESETIDS, POSIX_SPAWN_SETCGROUP, POSIX_SPAWN_SETPGROUP, POSIX_SPAWN_SETSCHEDPARAM,
-    POSIX_SPAWN_SETSCHEDULER, POSIX_SPAWN_SETSID, POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK,
-    POSIX_SPAWN_USEVFORK, posix_spawn_file_actions_t, posix_spawnattr_t,
+    POSIX_SPAWN_CLOEXEC_DEFAULT, POSIX_SPAWN_RESETIDS, POSIX_SPAWN_SETCGROUP, POSIX_SPAWN_SETPGROUP,
+    POSIX_SPAWN_SETSCHEDPARAM, POSIX_SPAWN_SETSCHEDULER, POSIX_SPAWN_SETSID, POSIX_SPAWN_SETSIGDEF,
+    POSIX_SPAWN_SETSIGMASK, POSIX_SPAWN_USEVFORK, posix_spawn_file_actions_t, posix_spawnattr_t,
 };
 use purelibc_core::mman::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_STACK, PROT_NONE, PROT_READ, PROT_WRITE,
@@ -185,7 +185,8 @@ pub unsafe extern "C" fn posix_spawnattr_setflags(
         | POSIX_SPAWN_SETSCHEDULER
         | POSIX_SPAWN_SETSID
         | POSIX_SPAWN_USEVFORK
-        | POSIX_SPAWN_SETCGROUP;
+        | POSIX_SPAWN_SETCGROUP
+        | POSIX_SPAWN_CLOEXEC_DEFAULT;
     if (flags & !allowed) != 0 {
         return EINVAL;
     }
@@ -923,6 +924,46 @@ unsafe fn child_setup(
             errno.check(syscall3(nr::SETRESUID, uid, uid, uid))?;
             let gid = syscall0(nr::GETGID) as usize;
             errno.check(syscall3(nr::SETRESGID, gid, gid, gid))?;
+        }
+    }
+
+    // Before file actions so a later `dup2`/`open` without `O_CLOEXEC` can
+    // clear the bit on FDs the caller intends to keep across exec.
+    if (flags & POSIX_SPAWN_CLOEXEC_DEFAULT) != 0 {
+        // Linux `CLOSE_RANGE_CLOEXEC` (1 << 2): mark, do not close.
+        const CLOSE_RANGE_CLOEXEC: usize = 1 << 2;
+        // SAFETY: `close_range` takes no pointer arguments.
+        let marked = unsafe {
+            syscall3(
+                nr::CLOSE_RANGE,
+                0,
+                c_uint::MAX as usize,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if errno.check(marked).is_err() {
+            // Kernels without the flag: set `FD_CLOEXEC` one descriptor at a time.
+            let limit = nofile_limit(errno);
+            for fd in 0..limit.min(c_int::MAX as u64) as c_int {
+                if is_report_fd(fd, *report) {
+                    continue;
+                }
+                // SAFETY: `F_GETFD` takes no pointer arguments.
+                let cur = unsafe { syscall2(nr::FCNTL, fd as usize, F_GETFD as usize) };
+                if cur < 0 {
+                    continue;
+                }
+                // SAFETY: `F_SETFD` takes an integer argument.
+                let _ = unsafe {
+                    syscall3(
+                        nr::FCNTL,
+                        fd as usize,
+                        F_SETFD as usize,
+                        (cur as usize) | (FD_CLOEXEC as usize),
+                    )
+                };
+            }
+            errno.0 = 0;
         }
     }
 

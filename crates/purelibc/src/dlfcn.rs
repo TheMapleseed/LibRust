@@ -1917,10 +1917,14 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
                 return None;
             }
         }
-        if load_n < load_ranges.len() {
-            load_ranges[load_n] = (start, end);
-            load_n += 1;
+        if load_n >= load_ranges.len() {
+            // Cannot track more ranges — fail closed rather than miss overlaps.
+            unsafe { free(file.cast()) };
+            set_dlerror_locked(Some(c"dlopen: too many PT_LOAD segments"));
+            return None;
         }
+        load_ranges[load_n] = (start, end);
+        load_n += 1;
         min_v = min_v.min(start);
         max_v = max_v.max(end);
     }
@@ -2867,7 +2871,23 @@ fn expand_origin_with(
     }
     out[base..total].copy_from_slice(rest);
     out[total] = 0;
+    // Refuse `..` components in the expansion (e.g. `$ORIGIN/../../../etc`).
+    // Secure execution already rejects `$ORIGIN` entirely; this closes the
+    // non-secure escape that would otherwise climb out of the object dir.
+    if path_has_dotdot_component(&out[..total]) {
+        return Err(c"dlopen: $ORIGIN path must not contain ..");
+    }
     Ok(Some(total))
+}
+
+/// True when any `/`-separated component of `path` is `..`.
+fn path_has_dotdot_component(path: &[u8]) -> bool {
+    for comp in path.split(|&b| b == b'/') {
+        if comp == b".." {
+            return true;
+        }
+    }
+    false
 }
 
 /// Expands `$ORIGIN` relative to the running executable (top-level `dlopen`).

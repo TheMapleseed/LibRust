@@ -1447,6 +1447,18 @@ pub unsafe extern "C" fn res_nsend(
     unsafe { res_send_with(state, msg, msglen, answer, anslen) }
 }
 
+/// True when `answer` holds a DNS header with RCODE=NXDOMAIN (`3`).
+///
+/// `nbytes` is the length returned by `res_nquery` / `res_nsend` (≥ 12 on success).
+fn dns_wire_is_nxdomain(answer: *const c_uchar, nbytes: c_int) -> bool {
+    if answer.is_null() || nbytes < 12 {
+        return false;
+    }
+    // SAFETY: caller supplied a successful `res_nquery` length (≥ 12) into `answer`.
+    let flags = u16::from_be_bytes(unsafe { [*answer.add(2), *answer.add(3)] });
+    (flags & 0x000f) == 3
+}
+
 /// Per-state `res_query` (`res_nquery(3)`).
 ///
 /// # Safety
@@ -1548,13 +1560,20 @@ pub unsafe extern "C" fn res_nsearch(
         }
         try_as_is
     };
+    // Remember the last NXDOMAIN wire answer so we can return it if every
+    // search suffix also NXDOMAINs (BIND/glibc `res_search` behaviour).
+    let mut last_nx: Option<c_int> = None;
     if try_as_is {
         // SAFETY: same contract as `res_nquery`.
         let rc = unsafe { res_nquery(state, name, class_val, type_val, answer, anslen) };
         if rc >= 0 {
-            return rc;
-        }
-        if trailing_dot {
+            // Absolute names (trailing dot) stop even on NXDOMAIN. Otherwise
+            // continue the search list rather than treating NXDOMAIN as final.
+            if trailing_dot || !dns_wire_is_nxdomain(answer, rc) {
+                return rc;
+            }
+            last_nx = Some(rc);
+        } else if trailing_dot {
             return rc;
         }
     }
@@ -1565,13 +1584,20 @@ pub unsafe extern "C" fn res_nsearch(
         let rc =
             unsafe { res_nquerydomain(state, name, dom, class_val, type_val, answer, anslen) };
         if rc >= 0 {
-            return rc;
+            if !dns_wire_is_nxdomain(answer, rc) {
+                return rc;
+            }
+            last_nx = Some(rc);
+            continue;
         }
         last_err = rc;
     }
     if !try_as_is {
         // SAFETY: final absolute attempt.
         return unsafe { res_nquery(state, name, class_val, type_val, answer, anslen) };
+    }
+    if let Some(n) = last_nx {
+        return n;
     }
     last_err
 }

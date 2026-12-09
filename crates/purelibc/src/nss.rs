@@ -19,6 +19,8 @@ fn empty_entry() -> NssEntry {
         source: NssSource::Files,
         stop_on_unavail: false,
         stop_on_notfound: false,
+        stop_on_tryagain: false,
+        continue_on_success: false,
     }
 }
 

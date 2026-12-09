@@ -29,6 +29,11 @@ pub struct NssEntry {
     pub stop_on_unavail: bool,
     /// If true, stop when this source returns “not found”.
     pub stop_on_notfound: bool,
+    /// If true, stop when this source returns a soft/temporary failure.
+    pub stop_on_tryagain: bool,
+    /// If true, keep walking sources after this one produced a hit
+    /// (`[SUCCESS=continue]`). Default glibc policy is stop-on-success.
+    pub continue_on_success: bool,
 }
 
 impl NssEntry {
@@ -37,6 +42,8 @@ impl NssEntry {
             source: NssSource::Files,
             stop_on_unavail: false,
             stop_on_notfound: false,
+            stop_on_tryagain: false,
+            continue_on_success: false,
         }
     }
 
@@ -45,6 +52,8 @@ impl NssEntry {
             source: NssSource::Dns,
             stop_on_unavail: false,
             stop_on_notfound: false,
+            stop_on_tryagain: false,
+            continue_on_success: false,
         }
     }
 }
@@ -78,13 +87,14 @@ fn parse_actions(token: &[u8], entry: &mut NssEntry) {
         let negated = status_tok.first() == Some(&b'!');
         let status = status_tok.strip_prefix(b"!").unwrap_or(status_tok);
         let stop = matches!(action, b"return" | b"RETURN");
+        let cont = matches!(action, b"continue" | b"CONTINUE");
         match status {
             b"UNAVAIL" | b"unavail" => {
                 if negated {
                     if stop {
                         entry.stop_on_notfound = true;
                     }
-                } else {
+                } else if stop || cont {
                     entry.stop_on_unavail = stop;
                 }
             }
@@ -93,8 +103,20 @@ fn parse_actions(token: &[u8], entry: &mut NssEntry) {
                     if stop {
                         entry.stop_on_unavail = true;
                     }
-                } else {
+                } else if stop || cont {
                     entry.stop_on_notfound = stop;
+                }
+            }
+            b"TRYAGAIN" | b"tryagain" => {
+                if !negated && (stop || cont) {
+                    entry.stop_on_tryagain = stop;
+                }
+            }
+            b"SUCCESS" | b"success" => {
+                if !negated && cont {
+                    entry.continue_on_success = true;
+                } else if !negated && stop {
+                    entry.continue_on_success = false;
                 }
             }
             _ => {}
@@ -144,7 +166,9 @@ pub fn sources_for(file: &[u8], db: &[u8], out: &mut [NssEntry; MAX_NSS_SOURCES]
         let mut pending: Option<NssEntry> = None;
         // Tokens are whitespace-split, but action brackets may contain spaces
         // (`[NOTFOUND=return UNAVAIL=continue]`). Reassemble until `]`.
-        let mut action_buf = [0u8; 128];
+        // Large enough for multi-status brackets; overflow must not drop
+        // `[NOTFOUND=return]` and leak `*.local` to unicast DNS.
+        let mut action_buf = [0u8; 512];
         let mut action_len = 0usize;
         let mut in_action = false;
         for tok in rest.split(|&b| b == b' ' || b == b'\t') {
@@ -153,9 +177,9 @@ pub fn sources_for(file: &[u8], db: &[u8], out: &mut [NssEntry; MAX_NSS_SOURCES]
             }
             if in_action {
                 if action_len + 1 + tok.len() > action_buf.len() {
-                    in_action = false;
-                    action_len = 0;
-                    continue;
+                    // Fail closed: abort the whole db line rather than treating
+                    // bracket fragments as source names.
+                    return 0;
                 }
                 action_buf[action_len] = b' ';
                 action_len += 1;
@@ -179,6 +203,11 @@ pub fn sources_for(file: &[u8], db: &[u8], out: &mut [NssEntry; MAX_NSS_SOURCES]
                     action_buf[..tok.len()].copy_from_slice(tok);
                     action_len = tok.len();
                     in_action = true;
+                } else {
+                    // Fail closed: a single oversized `[` token must not be
+                    // dropped while keeping the pending source's default
+                    // continue actions (same policy as multi-token overflow).
+                    return 0;
                 }
                 continue;
             }
@@ -189,7 +218,14 @@ pub fn sources_for(file: &[u8], db: &[u8], out: &mut [NssEntry; MAX_NSS_SOURCES]
                 source: map_source(tok),
                 stop_on_unavail: false,
                 stop_on_notfound: false,
+                stop_on_tryagain: false,
+                continue_on_success: false,
             });
+        }
+        // Unclosed `[...` must not keep the pending source with default
+        // continue actions (would drop `[NOTFOUND=return]`).
+        if in_action {
+            return 0;
         }
         if let Some(e) = pending {
             push_entry(out, &mut len, e);
@@ -253,5 +289,28 @@ shadow:         files
         assert_eq!(out[1].source, NssSource::Dns);
         assert!(out[1].stop_on_notfound);
         assert!(!out[1].stop_on_unavail);
+
+        // Oversized single `[` token must abort the db line (fail closed).
+        let huge = {
+            let mut line = b"hosts: files dns [".to_vec();
+            line.extend(core::iter::repeat(b'A').take(600));
+            line.push(b'\n');
+            line
+        };
+        let n = sources_for(&huge, b"hosts", &mut out);
+        assert_eq!(n, 0);
+
+        // Unclosed bracket must abort the db line.
+        let n = sources_for(b"hosts: files dns [NOTFOUND=return\n", b"hosts", &mut out);
+        assert_eq!(n, 0);
+
+        let n = sources_for(
+            b"hosts: files dns [TRYAGAIN=return SUCCESS=continue]\n",
+            b"hosts",
+            &mut out,
+        );
+        assert_eq!(n, 2);
+        assert!(out[1].stop_on_tryagain);
+        assert!(out[1].continue_on_success);
     }
 }

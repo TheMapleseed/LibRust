@@ -889,6 +889,9 @@ pub const POSIX_SPAWN_USEVFORK: c_short = 0x40;
 pub const POSIX_SPAWN_SETSID: c_short = 0x80;
 /// Start the child in the cgroup `__cgroup` refers to (`POSIX_SPAWN_SETCGROUP`).
 pub const POSIX_SPAWN_SETCGROUP: c_short = 0x100;
+/// Treat every FD as close-on-exec by default (`POSIX_SPAWN_CLOEXEC_DEFAULT`).
+/// File actions that intentionally clear `FD_CLOEXEC` (e.g. `dup2`) still win.
+pub const POSIX_SPAWN_CLOEXEC_DEFAULT: c_short = 0x400;
 
 /// Spawn attributes (`posix_spawnattr_t`, ABI size = 336 bytes).
 #[repr(C)]

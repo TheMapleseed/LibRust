@@ -342,21 +342,22 @@ fn send_dns_tcp(
     canon_len: &mut usize,
 ) -> Result<bool, c_int> {
     let Some((dst_buf, dst_len, family)) = dns_sockaddr(ns) else {
-        return Ok(false);
+        // Bad NS address is not authoritative NODATA.
+        return Err(EAI_FAIL);
     };
     let fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
     if fd < 0 {
-        return Ok(false);
+        return Err(EAI_AGAIN);
     }
     // SAFETY: `dst_buf` holds a sockaddr of `dst_len` bytes.
     if unsafe { connect(fd, dst_buf.as_ptr().cast(), dst_len) } != 0 {
         let _ = unsafe { close(fd) };
-        return Ok(false);
+        return Err(EAI_AGAIN);
     }
     let mut framed = [0u8; 514];
     if pkt.len() > 512 {
         let _ = unsafe { close(fd) };
-        return Ok(false);
+        return Err(EAI_FAIL);
     }
     framed[0..2].copy_from_slice(&(pkt.len() as u16).to_be_bytes());
     framed[2..2 + pkt.len()].copy_from_slice(pkt);
@@ -377,11 +378,11 @@ fn send_dns_tcp(
                 continue;
             }
             let _ = unsafe { close(fd) };
-            return Ok(false);
+            return Err(EAI_AGAIN);
         }
         if n == 0 {
             let _ = unsafe { close(fd) };
-            return Ok(false);
+            return Err(EAI_AGAIN);
         }
         sent_total += n as usize;
     }
@@ -393,7 +394,7 @@ fn send_dns_tcp(
     // SAFETY: `pfd` writable.
     if unsafe { poll(&mut pfd, 1, 3000) } <= 0 {
         let _ = unsafe { close(fd) };
-        return Ok(false);
+        return Err(EAI_AGAIN);
     }
     let mut hdr = [0u8; 2];
     let mut hdr_got = 0usize;
@@ -406,13 +407,13 @@ fn send_dns_tcp(
         // SAFETY: `pfd_h` writable.
         if unsafe { poll(&mut pfd_h, 1, 3000) } <= 0 {
             let _ = unsafe { close(fd) };
-            return Ok(false);
+            return Err(EAI_AGAIN);
         }
         // SAFETY: remainder of `hdr` is writable.
         let n = unsafe { recv(fd, hdr.as_mut_ptr().add(hdr_got).cast(), 2 - hdr_got, 0) };
         if n <= 0 {
             let _ = unsafe { close(fd) };
-            return Ok(false);
+            return Err(EAI_AGAIN);
         }
         hdr_got += n as usize;
     }
@@ -420,7 +421,7 @@ fn send_dns_tcp(
     // RFC 1035 TCP framing: length is a u16, so up to 65535 octets.
     if resp_len == 0 {
         let _ = unsafe { close(fd) };
-        return Ok(false);
+        return Err(EAI_AGAIN);
     }
     let resp_buf = malloc(resp_len).cast::<u8>();
     if resp_buf.is_null() {
@@ -446,7 +447,7 @@ fn send_dns_tcp(
     let _ = unsafe { close(fd) };
     if got < resp_len {
         unsafe { free(resp_buf.cast()) };
-        return Ok(false);
+        return Err(EAI_AGAIN);
     }
     // SAFETY: `resp_buf` holds `resp_len` bytes just received.
     let resp = unsafe { core::slice::from_raw_parts(resp_buf, resp_len) };
@@ -464,10 +465,11 @@ fn send_dns_tcp(
     ) {
         DnsStatus::Ok(cnt) => {
             take_dns_canon(&cbuf, clen, canon_out, canon_len);
+            // `Ok(false)` is authoritative NODATA only.
             Ok(apply_dns_records(&recs, cnt, out, out_len))
         }
         DnsStatus::NxDomain => Err(EAI_NONAME),
-        DnsStatus::TryAgain | DnsStatus::Truncated | DnsStatus::Fail => Ok(false),
+        DnsStatus::TryAgain | DnsStatus::Truncated | DnsStatus::Fail => Err(EAI_AGAIN),
     };
     // SAFETY: `resp_buf` was allocated above for this response.
     unsafe { free(resp_buf.cast()) };
@@ -491,28 +493,28 @@ fn send_dns_udp(
 ) -> Result<bool, c_int> {
     let mut pkt = [0u8; 512];
     let Some(pkt_len) = encode_dns_query(txid, qname, qtype, &mut pkt) else {
-        return Ok(false);
+        return Err(EAI_FAIL);
     };
 
     let Some((dst_buf, dst_len, family)) = dns_sockaddr(ns) else {
-        return Ok(false);
+        return Err(EAI_FAIL);
     };
     let fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if fd < 0 {
-        return Err(EAI_SYSTEM);
+        return Err(EAI_AGAIN);
     }
 
     // Explicit ephemeral source port (Kaminsky: port + txid entropy).
     if !bind_ephemeral(fd, family) {
         let _ = unsafe { close(fd) };
-        return Ok(false);
+        return Err(EAI_AGAIN);
     }
 
     // Connect so the kernel drops replies from anyone other than this nameserver.
     // SAFETY: `dst_buf` holds a sockaddr of `dst_len` bytes for `ns`.
     if unsafe { connect(fd, dst_buf.as_ptr().cast(), dst_len) } != 0 {
         let _ = unsafe { close(fd) };
-        return Ok(false);
+        return Err(EAI_AGAIN);
     }
 
     for attempt in 0..2 {
@@ -576,7 +578,8 @@ fn send_dns_udp(
         }
     }
     let _ = unsafe { close(fd) };
-    Ok(false)
+    // Exhausted UDP retries without a decodable answer — transport, not NODATA.
+    Err(EAI_AGAIN)
 }
 
 fn query_dns_nameservers(
@@ -631,6 +634,8 @@ fn query_dns_nameservers(
     // optional TCP.
     for (idx, &ns) in ns_list.iter().take(ns_cnt).enumerate() {
         let mut answered = false;
+        let mut got_nodata = false;
+        let mut got_transport_fail = false;
         // Mix nameserver index without correlating A and AAAA.
         let q_a = a_id.wrapping_add((idx as u16).wrapping_mul(0x9E37));
         let q_aaaa = aaaa_id.wrapping_add((idx as u16).wrapping_mul(0x85EB));
@@ -638,9 +643,20 @@ fn query_dns_nameservers(
             match send_dns_udp(
                 ns, host, DNS_TYPE_A, q_a, out, out_len, canon_out, canon_len,
             ) {
-                Ok(found) => answered |= found,
-                Err(EAI_NONAME) => any_nxdomain = true,
-                Err(_) => any_fail = true,
+                Ok(found) => {
+                    // `Ok(false)` is decode-success NODATA only; transport is `Err`.
+                    answered |= found;
+                    if !found {
+                        got_nodata = true;
+                    }
+                }
+                Err(EAI_NONAME) => {
+                    any_nxdomain = true;
+                }
+                Err(_) => {
+                    any_fail = true;
+                    got_transport_fail = true;
+                }
             }
         }
         if want_v6 {
@@ -654,17 +670,35 @@ fn query_dns_nameservers(
                 canon_out,
                 canon_len,
             ) {
-                Ok(found) => answered |= found,
-                Err(EAI_NONAME) => any_nxdomain = true,
-                Err(_) => any_fail = true,
+                Ok(found) => {
+                    answered |= found;
+                    if !found {
+                        got_nodata = true;
+                    }
+                }
+                Err(EAI_NONAME) => {
+                    any_nxdomain = true;
+                }
+                Err(_) => {
+                    any_fail = true;
+                    got_transport_fail = true;
+                }
             }
+        }
+        // Authoritative NXDOMAIN wins over a sibling QTYPE RRset from this NS
+        // (do not return success with AAAA after A said the name does not exist).
+        if any_nxdomain {
+            *out_len = 0;
+            *canon_len = 0;
+            return EAI_NONAME;
         }
         if answered || *out_len > 0 {
             return 0;
         }
-        // Authoritative NXDOMAIN must not be overridden by a later nameserver
-        // (split-horizon / blocklist bypass). Transport failures still continue.
-        if any_nxdomain {
+        // Pure NODATA (every requested type got an empty answer, no transport
+        // loss) also stops. Mixed NODATA + transport failure keeps walking so a
+        // later NS can still answer the failed QTYPE.
+        if got_nodata && !got_transport_fail {
             return EAI_NONAME;
         }
     }
@@ -958,15 +992,19 @@ pub unsafe extern "C" fn getaddrinfo(
                         source: purelibc_core::nsswitch::NssSource::Files,
                         stop_on_unavail: false,
                         stop_on_notfound: false,
+                        stop_on_tryagain: false,
+                        continue_on_success: false,
                     };
                         purelibc_core::nsswitch::MAX_NSS_SOURCES];
                     let nsrc = crate::nss::hosts_sources(&mut sources);
                     let mut last_dns_rc = 0;
                     let mut soft_nss_unavail = false;
+                    let mut continue_on_success = false;
                     for nss_ent in sources.iter().take(nsrc) {
-                        if addr_cnt != 0 {
+                        if addr_cnt != 0 && !continue_on_success {
                             break;
                         }
+                        continue_on_success = false;
                         match nss_ent.source {
                             purelibc_core::nsswitch::NssSource::Files
                             | purelibc_core::nsswitch::NssSource::Compat => {
@@ -1014,13 +1052,18 @@ pub unsafe extern "C" fn getaddrinfo(
                                     {
                                         canon_len = n;
                                     }
-                                } else if nss_ent.stop_on_unavail {
-                                    return EAI_AGAIN;
                                 } else {
-                                    soft_nss_unavail = true;
+                                    // Hosts file unreadable/oversized is UNAVAIL.
+                                    // Do not soft-continue to DNS: pinned names
+                                    // must not be answered by an attacker-controlled
+                                    // resolver when we could not consult the pin file.
+                                    return EAI_AGAIN;
                                 }
                                 if addr_cnt == 0 && nss_ent.stop_on_notfound {
                                     break;
+                                }
+                                if addr_cnt != 0 {
+                                    continue_on_success = nss_ent.continue_on_success;
                                 }
                             }
                             purelibc_core::nsswitch::NssSource::Dns => {
@@ -1038,7 +1081,13 @@ pub unsafe extern "C" fn getaddrinfo(
                                     // Temporary / hard resolver failures are not
                                     // NOTFOUND; `[NOTFOUND=return]` must not skip
                                     // later sources on `EAI_AGAIN` / `EAI_FAIL`.
-                                    if rc == EAI_AGAIN || rc == EAI_FAIL || rc == EAI_SYSTEM {
+                                    if rc == EAI_AGAIN {
+                                        if nss_ent.stop_on_tryagain || nss_ent.stop_on_unavail
+                                        {
+                                            return rc;
+                                        }
+                                        soft_nss_unavail = true;
+                                    } else if rc == EAI_FAIL || rc == EAI_SYSTEM {
                                         if nss_ent.stop_on_unavail {
                                             return rc;
                                         }
@@ -1050,6 +1099,7 @@ pub unsafe extern "C" fn getaddrinfo(
                                     }
                                 } else {
                                     soft_nss_unavail = false;
+                                    continue_on_success = nss_ent.continue_on_success;
                                 }
                             }
                             purelibc_core::nsswitch::NssSource::Unsupported => {
@@ -1246,7 +1296,7 @@ pub unsafe extern "C" fn getnameinfo(
         let mut host_buf = [0u8; 256];
         if (flags & NI_NUMERICHOST) == 0
             && let Some(hosts_file) =
-                crate::owned::OwnedBytes::read_path_opt(c"/etc/hosts", 64 * 1024)
+                crate::owned::OwnedBytes::read_path_opt(c"/etc/hosts", 8 * 1024 * 1024)
             && let Some(n) = reverse_hosts(hosts_file.as_slice(), host_addr, &mut host_buf)
         {
             let slice = if (flags & NI_NOFQDN) != 0
@@ -1522,7 +1572,7 @@ static HOST_BUF: SyncCell<HostDbBuf> = SyncCell::new(HostDbBuf {
 pub extern "C" fn sethostent(stayopen: c_int) {
     HOST_CUR
         .lock()
-        .open(c"/etc/hosts", 64 * 1024, stayopen != 0);
+        .open(c"/etc/hosts", 8 * 1024 * 1024, stayopen != 0);
 }
 
 /// Closes host database (`/etc/hosts`) (`endhostent(3)`).
@@ -1725,7 +1775,9 @@ pub unsafe extern "C" fn gethostbyaddr(
         set_h_errno(HOST_NOT_FOUND);
         return null_mut();
     };
-    // SAFETY: sockaddr built above; host_buf writable.
+    // SAFETY: sockaddr built above; host_buf writable. `NI_NAMEREQD` rejects
+    // numeric-only fallback so reverse lookup cannot forge success without a
+    // real name (or PTR).
     let rc = unsafe {
         getnameinfo(
             sa_ptr,
@@ -1734,7 +1786,7 @@ pub unsafe extern "C" fn gethostbyaddr(
             host_buf.len() as socklen_t,
             null_mut(),
             0,
-            0,
+            NI_NAMEREQD,
         )
     };
     if rc != 0 {
@@ -2041,7 +2093,7 @@ pub unsafe extern "C" fn herror(s: *const c_char) {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn gethostent() -> *mut hostent {
     let mut cur = HOST_CUR.lock();
-    while let Some(line) = cur.next_line(c"/etc/hosts", 64 * 1024) {
+    while let Some(line) = cur.next_line(c"/etc/hosts", 8 * 1024 * 1024) {
         let mut fields: [&[u8]; 16] = [&[]; 16];
         let nf = split_fields(line, &mut fields);
         if nf < 2 {

@@ -321,11 +321,6 @@ impl FILE {
         self.publish();
     }
 
-    fn restore_cancel_after_lock(&self) {
-        let prev = self.lock_cancel_prev.load(Ordering::Relaxed);
-        crate::pthread::cancel_restore(prev);
-    }
-
     /// Locks the stream and begins an operation on it.
     pub(crate) fn lock(&mut self) {
         self.lock_raw();
@@ -416,9 +411,12 @@ impl FILE {
             self.lock_depth.store(depth - 1, Ordering::Relaxed);
             return;
         }
+        // Capture cancel restore before releasing ownership so a waiter cannot
+        // overwrite `lock_cancel_prev` first.
+        let prev = self.lock_cancel_prev.load(Ordering::Relaxed);
         self.lock_depth.store(0, Ordering::Release);
         self.lock_owner.store(0, Ordering::Release);
-        self.restore_cancel_after_lock();
+        crate::pthread::cancel_restore(prev);
     }
 
     pub(crate) fn push_unget_byte(&mut self, b: u8) {
@@ -1374,49 +1372,28 @@ pub unsafe extern "C" fn freopen(
     f.rpos = 0;
     f.rlen = 0;
     f.last_op = 0;
-    // Tear down cookie / memory associations before rebuilding flags so we do
-    // not leak `F_MEM_OWNED` buffers or skip cookie `close`.
-    if (f.flags & F_COOKIE) != 0 {
-        if let Some(close_fn) = f.cookie_io.close {
-            // SAFETY: cookie close under stream lock before dissociation.
-            let _ = unsafe { close_fn(f.cookie) };
-        }
-        f.cookie = null_mut();
-        f.cookie_io = cookie_io_functions_t::empty();
-    }
-    if (f.flags & F_MEM_OWNED) != 0 && !f.mem_buf.is_null() {
-        // SAFETY: `fmemopen(NULL)` buffer owned until dissociation.
-        unsafe { free(f.mem_buf.cast()) };
-        f.mem_buf = null_mut();
-    } else if (f.flags & F_MEM_GROW) != 0 {
-        // `open_[w]memstream`: buffer already published to the caller; drop our
-        // pointers without freeing.
-        f.mem_buf = null_mut();
-        f.mem_user_bufp = null_mut();
-        f.mem_user_sizep = null_mut();
-    } else if (f.flags & F_MEM) != 0 {
-        // Caller-supplied `fmemopen` buffer; just forget the association.
-        f.mem_buf = null_mut();
-    }
-    f.mem_len = 0;
-    f.mem_cap = 0;
-    f.mem_pos = 0;
+    // Open / attribute updates first. Cookie and memory teardown run only after
+    // success so a failed `freopen` leaves the prior association usable.
     if !pathname.is_null() {
         // Keep the stream on its original descriptor number (glibc/musl):
         // close-then-open can move stdout/stderr off 1/2 and leave the old
-        // slot free for a later open. Open first, then `dup2` onto `old_fd`.
+        // slot free for a later open. Open first, then relocate onto `old_fd`.
         let old_fd = f.fd;
         // SAFETY: `pathname` is NUL-terminated.
         let new_fd = unsafe { openat_raw(AT_FDCWD, pathname, oflags, 0o666) };
         if new_fd < 0 {
-            // Leave the prior fd associated; fail the reopen.
             f.unlock();
             return null_mut();
         }
         if old_fd >= 0 {
             if new_fd != old_fd {
-                // SAFETY: relocate the new open onto the stream's fd slot.
-                if crate::unistd::dup2(new_fd, old_fd) < 0 {
+                // `dup2` clears `FD_CLOEXEC`; use `dup3` so mode `e` keeps it.
+                let dup_flags = if (oflags & O_CLOEXEC) != 0 {
+                    O_CLOEXEC
+                } else {
+                    0
+                };
+                if crate::unistd::dup3(new_fd, old_fd, dup_flags) < 0 {
                     // SAFETY: `new_fd` was opened above and is not the stream fd.
                     let _ = unsafe { close(new_fd) };
                     f.unlock();
@@ -1480,6 +1457,32 @@ pub unsafe extern "C" fn freopen(
             }
         }
     }
+    // Success path: tear down prior cookie / memory associations.
+    if (f.flags & F_COOKIE) != 0 {
+        if let Some(close_fn) = f.cookie_io.close {
+            // SAFETY: cookie close under stream lock before dissociation.
+            let _ = unsafe { close_fn(f.cookie) };
+        }
+        f.cookie = null_mut();
+        f.cookie_io = cookie_io_functions_t::empty();
+    }
+    if (f.flags & F_MEM_OWNED) != 0 && !f.mem_buf.is_null() {
+        // SAFETY: `fmemopen(NULL)` buffer owned until dissociation.
+        unsafe { free(f.mem_buf.cast()) };
+        f.mem_buf = null_mut();
+    } else if (f.flags & F_MEM_GROW) != 0 {
+        // `open_[w]memstream`: buffer already published to the caller; drop our
+        // pointers without freeing.
+        f.mem_buf = null_mut();
+        f.mem_user_bufp = null_mut();
+        f.mem_user_sizep = null_mut();
+    } else if (f.flags & F_MEM) != 0 {
+        // Caller-supplied `fmemopen` buffer; just forget the association.
+        f.mem_buf = null_mut();
+    }
+    f.mem_len = 0;
+    f.mem_cap = 0;
+    f.mem_pos = 0;
     let perm = f.flags & F_PERM;
     let owned = f.flags & F_OWNED_BUF;
     // Drop MEM/COOKIE/MEM_OWNED/MEM_GROW/WMEM; keep permanent + bounce ownership.

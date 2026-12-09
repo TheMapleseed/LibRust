@@ -111,8 +111,14 @@ pub unsafe extern "C" fn getspnam_r(
         source: purelibc_core::nsswitch::NssSource::Files,
         stop_on_unavail: false,
         stop_on_notfound: false,
+        stop_on_tryagain: false,
+        continue_on_success: false,
     }; purelibc_core::nsswitch::MAX_NSS_SOURCES];
     let nsrc = crate::nss::shadow_sources(&mut sources);
+    // Empty / aborted nsswitch line is UNAVAIL, not a forged not-found.
+    if nsrc == 0 {
+        return ENOSYS;
+    }
     let mut last_unavail = 0;
     let mut saw_notfound = false;
     for nss_ent in sources.iter().take(nsrc) {
@@ -122,6 +128,9 @@ pub unsafe extern "C" fn getspnam_r(
                 let file = match read_shadow_db() {
                     Ok(f) => f,
                     Err(err) => {
+                        if err == crate::errno::EAGAIN && nss_ent.stop_on_tryagain {
+                            return err;
+                        }
                         last_unavail = err;
                         if nss_ent.stop_on_unavail {
                             return err;

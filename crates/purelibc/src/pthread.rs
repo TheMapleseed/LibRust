@@ -270,19 +270,22 @@ impl Registry {
         }
     }
 
-    fn register_tid(&mut self, tid: c_int, ptr: usize) {
+    /// Registers `tid → ptr`. Returns `false` when the table is full (caller
+    /// must treat the sibling as untracked for `set*id`).
+    fn register_tid(&mut self, tid: c_int, ptr: usize) -> bool {
         for slot in &mut self.active_tids {
             if slot.0 == tid {
                 slot.1 = ptr;
-                return;
+                return true;
             }
         }
         for slot in &mut self.active_tids {
             if slot.0 == 0 {
                 *slot = (tid, ptr);
-                return;
+                return true;
             }
         }
+        false
     }
 
     fn lookup_tid(&self, tid: c_int) -> usize {
@@ -316,6 +319,10 @@ impl Registry {
 static REGISTRY: SpinLock<Registry> = SpinLock::new(Registry::new());
 static MAIN_RECORD: SyncCell<ThreadRecord> = SyncCell::new(ThreadRecord::new_static());
 static ACTIVE_THREAD_COUNT: AtomicUsize = AtomicUsize::new(1);
+/// Set when a sibling task could not be entered into the setxid registry
+/// (OOM or full table). `set*id` must then fail closed rather than leaving
+/// that task on the old credentials.
+static UNTRACKED_SIBLING_THREADS: AtomicBool = AtomicBool::new(false);
 
 pub(crate) const MAX_ATFORK_HANDLERS: usize = 64;
 
@@ -468,12 +475,13 @@ impl ForkRegistryGuard {
             }
         }
         ACTIVE_THREAD_COUNT.store(1, Ordering::Release);
+        UNTRACKED_SIBLING_THREADS.store(false, Ordering::Release);
         // A `pthread_create` or `set*id` of a vanished parent thread may have
         // held the gate across `clone`.
         CREATE_GATE.store(0, Ordering::Release);
         self.0.reset();
         let tid = crate::unistd::gettid();
-        self.0.register_tid(tid, main as usize);
+        let _ = self.0.register_tid(tid, main as usize);
         // SAFETY: after `fork` only this single thread runs on `MAIN_RECORD`.
         unsafe {
             let main_rec = &*main;
@@ -975,6 +983,19 @@ fn for_each_other_thread(reg: &Registry, me: *mut ThreadRecord, mut f: impl FnMu
             f(unsafe { &*ptr });
         }
     }
+    // Foreign / lazily registered threads live in `active_tids` even when an
+    // earlier path failed to park them in `active`.
+    for &(tid, ptr) in &reg.active_tids {
+        if tid == 0 || ptr == 0 {
+            continue;
+        }
+        let p = ptr as *mut ThreadRecord;
+        if core::ptr::eq(p, me) || core::ptr::eq(p, main) || reg.contains_active(ptr) {
+            continue;
+        }
+        // SAFETY: `register_tid` keeps the record alive while the registry is held.
+        f(unsafe { &*p });
+    }
 }
 
 /// Sends `SIGSETXID` to `rec` if it is still owed one; `Err(())` asks the
@@ -1003,6 +1024,155 @@ fn setxid_signal_thread(rec: &ThreadRecord, pid: c_int) -> Result<bool, ()> {
     }
 }
 
+/// Signals a kernel task that is not in the pthread registry (raw `clone` /
+/// foreign runtime). The shared `SIGSETXID` handler still runs the credential
+/// syscall; `pending` accounts for the reply.
+fn setxid_signal_orphan(pid: c_int, tid: c_int) -> Result<bool, ()> {
+    XID_COMMAND.pending.fetch_add(1, Ordering::AcqRel);
+    // SAFETY: `tgkill` takes no pointer arguments.
+    let raw = unsafe { syscall3(nr::TGKILL, pid as usize, tid as usize, SIGSETXID as usize) };
+    match decode(raw) {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            if XID_COMMAND.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                futex_wake(&XID_COMMAND.pending, 1);
+            }
+            if e.0 == EAGAIN {
+                Err(())
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
+fn parse_decimal_tid(name: &[u8]) -> Option<c_int> {
+    if name.is_empty() || name.len() > 10 {
+        return None;
+    }
+    let mut n: u32 = 0;
+    for &b in name {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    c_int::try_from(n).ok().filter(|&t| t > 0)
+}
+
+/// Invokes `f` for every tid under `/proc/self/task`. Returns `false` when the
+/// listing cannot be opened (caller must fail closed if siblings may exist).
+fn for_each_kernel_tid(mut f: impl FnMut(c_int)) -> bool {
+    // SAFETY: literal path; raw open avoids errno TLS while setxid holds locks.
+    let dirfd = match decode(unsafe {
+        syscall4(
+            nr::OPENAT,
+            crate::fcntl::AT_FDCWD as usize,
+            c"/proc/self/task".as_ptr() as usize,
+            (crate::fcntl::O_RDONLY | crate::fcntl::O_DIRECTORY | crate::fcntl::O_CLOEXEC) as usize,
+            0,
+        )
+    }) {
+        Ok(fd) => fd as c_int,
+        Err(_) => return false,
+    };
+    let mut buf = [0u8; 1024];
+    loop {
+        // SAFETY: `buf` is writable for its full length.
+        let n = match decode(unsafe {
+            syscall3(
+                nr::GETDENTS64,
+                dirfd as usize,
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+            )
+        }) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => {
+                // SAFETY: `dirfd` was opened above for this listing.
+                let _ = unsafe { syscall1(nr::CLOSE, dirfd as usize) };
+                return false;
+            }
+        };
+        let mut off = 0usize;
+        while off + 19 < n {
+            let reclen = usize::from(u16::from_ne_bytes([buf[off + 16], buf[off + 17]]));
+            if reclen == 0 || off + reclen > n {
+                break;
+            }
+            let name_start = off + 19;
+            let name_end = off + reclen;
+            let raw_name = &buf[name_start..name_end];
+            let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+            let name = &raw_name[..name_len];
+            if name != b"." && name != b".."
+                && let Some(tid) = parse_decimal_tid(name)
+            {
+                f(tid);
+            }
+            off += reclen;
+        }
+    }
+    // SAFETY: `dirfd` was opened above for this listing.
+    let _ = unsafe { syscall1(nr::CLOSE, dirfd as usize) };
+    true
+}
+
+/// Waits for `XID_COMMAND.pending` to reach zero. Returns `false` on timeout
+/// so the broadcaster can fail closed instead of hanging under the create gate.
+fn setxid_wait_pending() -> bool {
+    let mut waited_ns: i64 = 0;
+    // Five seconds is generous for every sibling to run the handler once.
+    const LIMIT_NS: i64 = 5_000_000_000;
+    const SLICE: timespec = timespec {
+        tv_sec: 0,
+        tv_nsec: 100_000_000,
+    };
+    loop {
+        let left = XID_COMMAND.pending.load(Ordering::Acquire);
+        if left == 0 {
+            return true;
+        }
+        let _ = futex_wait(&XID_COMMAND.pending, left, Some(&SLICE));
+        waited_ns = waited_ns.saturating_add(SLICE.tv_nsec);
+        if waited_ns >= LIMIT_NS && XID_COMMAND.pending.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+    }
+}
+
+/// True when `tid` belongs to a record `for_each_other_thread` would visit
+/// (or is the caller).
+fn setxid_tid_known(reg: &Registry, me: *mut ThreadRecord, tid: c_int) -> bool {
+    if tid == crate::unistd::gettid() {
+        return true;
+    }
+    let mut known = false;
+    for_each_other_thread(reg, me, |rec| {
+        if setxid_target_tid(rec) == Some(tid) {
+            known = true;
+        }
+    });
+    known
+}
+
+fn setxid_orphan_tracked(signaled: &[c_int], tid: c_int) -> bool {
+    signaled.contains(&tid)
+}
+
+fn setxid_orphan_remember(signaled: &mut [c_int], len: &mut usize, tid: c_int) -> bool {
+    if setxid_orphan_tracked(&signaled[..*len], tid) {
+        return true;
+    }
+    if *len >= signaled.len() {
+        return false;
+    }
+    signaled[*len] = tid;
+    *len += 1;
+    true
+}
+
 /// Runs credential system call `nr` with `ids` on every thread of the process
 /// (`set*id(2)` with POSIX per-process semantics). Returns the C result and
 /// sets `errno` on failure.
@@ -1014,8 +1184,39 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
     // cannot clone a sibling that still holds the old credentials after a
     // single-thread fast-path `set*id`.
     let _gate = CreateGateExclusive::enter();
-    if ACTIVE_THREAD_COUNT.load(Ordering::Acquire) <= 1 {
-        return crate::ret_c_int(direct());
+    // A sibling that could not be registered must never be left on old creds.
+    if UNTRACKED_SIBLING_THREADS.load(Ordering::Acquire) {
+        crate::errno::set_errno(EAGAIN);
+        return -1;
+    }
+    // Resolved before `REGISTRY` is held: an uncached lookup takes that lock.
+    let me = current_thread_record();
+    // Fast path only when every known task is this one *and* `/proc` agrees
+    // (raw `clone` siblings are invisible to the registry alone).
+    {
+        let reg = REGISTRY.lock();
+        let only_me = ACTIVE_THREAD_COUNT.load(Ordering::Acquire) <= 1
+            && !reg.active.iter().any(|&p| {
+                p != 0 && !core::ptr::eq(p as *mut ThreadRecord, me)
+            })
+            && !reg.active_tids.iter().any(|&(tid, p)| {
+                tid != 0 && p != 0 && !core::ptr::eq(p as *mut ThreadRecord, me)
+            });
+        if only_me {
+            let mut kernel_tasks = 0usize;
+            let listed = for_each_kernel_tid(|_| kernel_tasks += 1);
+            if listed && kernel_tasks <= 1 {
+                return crate::ret_c_int(direct());
+            }
+            if listed && kernel_tasks > 1 {
+                // Fall through to the broadcast path for foreign siblings.
+            } else if !listed {
+                // No `/proc`: registry says single-threaded. Accept so proc-less
+                // single-thread programs keep working (pthread_create is still
+                // gated); multi-thread path below still requires `/proc`.
+                return crate::ret_c_int(direct());
+            }
+        }
     }
     ensure_setxid_handler();
     // Fail closed: signalling SIGSETXID without a handler terminates the process.
@@ -1023,8 +1224,13 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
         crate::errno::set_errno(EAGAIN);
         return -1;
     }
-    // Resolved before `REGISTRY` is held: an uncached lookup takes that lock.
-    let me = current_thread_record();
+    // Prove we can enumerate kernel tasks *before* any thread's credentials
+    // change. Without `/proc/self/task`, foreign raw-`clone` siblings would be
+    // invisible after a registry-only broadcast.
+    if !for_each_kernel_tid(|_| {}) {
+        crate::errno::set_errno(EAGAIN);
+        return -1;
+    }
     let reg = REGISTRY.lock();
     let pid = crate::unistd::getpid();
 
@@ -1058,12 +1264,9 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
             Ok(sent) => signalled |= sent,
             Err(()) => retry = true,
         });
-        loop {
-            let left = XID_COMMAND.pending.load(Ordering::Acquire);
-            if left == 0 {
-                break;
-            }
-            let _ = futex_wait(&XID_COMMAND.pending, left, None);
+        if !setxid_wait_pending() {
+            // A marked sibling never ran the handler — mixed credentials risk.
+            crate::stdlib::abort();
         }
         if retry {
             let delay = timespec {
@@ -1087,6 +1290,59 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
         }
         if !signalled {
             break;
+        }
+    }
+
+    // Cover raw-`clone` / foreign siblings: signal each unknown tid once, then
+    // treat it as done so the sweep converges. Re-signal only brand-new births.
+    let mut signaled_orphans = [0i32; 512];
+    let mut signaled_orphan_len = 0usize;
+    let mut orphan_rounds = 0u8;
+    loop {
+        let mut signalled = false;
+        let mut retry = false;
+        let mut saw_new_unknown = false;
+        let listed = for_each_kernel_tid(|tid| {
+            if setxid_tid_known(&reg, me, tid)
+                || setxid_orphan_tracked(&signaled_orphans[..signaled_orphan_len], tid)
+            {
+                return;
+            }
+            saw_new_unknown = true;
+            match setxid_signal_orphan(pid, tid) {
+                Ok(true) => {
+                    signalled = true;
+                    if !setxid_orphan_remember(
+                        &mut signaled_orphans,
+                        &mut signaled_orphan_len,
+                        tid,
+                    ) {
+                        // Cannot track more orphans — fail closed.
+                        crate::stdlib::abort();
+                    }
+                }
+                Ok(false) => {}
+                Err(()) => retry = true,
+            }
+        });
+        if !listed {
+            // `/proc` vanished mid-broadcast: registry threads may already hold
+            // new credentials. Abort rather than `direct()` with a silent hole.
+            crate::stdlib::abort();
+        }
+        if !setxid_wait_pending() {
+            crate::stdlib::abort();
+        }
+        if retry {
+            signalled = true;
+        }
+        orphan_rounds = orphan_rounds.saturating_add(1);
+        if !signalled && !saw_new_unknown {
+            break;
+        }
+        // Bound a clone-bomb during set*id; never proceed with unknowns left.
+        if orphan_rounds >= 64 {
+            crate::stdlib::abort();
         }
     }
 
@@ -1315,9 +1571,11 @@ fn current_thread_record() -> *mut ThreadRecord {
         return p;
     }
 
-    // Lazily track threads created outside `pthread_create` (e.g. host `std::thread`).
+    // Lazily track threads created outside `pthread_create` (e.g. host `std::thread`)
+    // so `set*id` can broadcast to them. Fail closed if we cannot track them.
     let mem = malloc(core::mem::size_of::<ThreadRecord>()).cast::<ThreadRecord>();
     if mem.is_null() {
+        UNTRACKED_SIBLING_THREADS.store(true, Ordering::Release);
         let main = MAIN_RECORD.as_ptr();
         bind_self_record(main);
         return main;
@@ -1325,9 +1583,34 @@ fn current_thread_record() -> *mut ThreadRecord {
     // SAFETY: `mem` is valid and writable for `ThreadRecord`.
     unsafe {
         ptr::write(mem, ThreadRecord::new_static());
-        (*mem).is_main = true;
+        (*mem).is_main = false;
+        // Live tid so `setxid_target_tid` can `tgkill` this task.
+        (*mem).tid_futex.store(tid, Ordering::Release);
     }
-    REGISTRY.lock().register_tid(tid, mem as usize);
+    {
+        let mut reg = REGISTRY.lock();
+        if !reg.insert_active(mem as usize) {
+            drop(reg);
+            // SAFETY: rollback; table full — cannot advertise setxid coverage.
+            unsafe { free(mem.cast()) };
+            UNTRACKED_SIBLING_THREADS.store(true, Ordering::Release);
+            let main = MAIN_RECORD.as_ptr();
+            bind_self_record(main);
+            return main;
+        }
+        if !reg.register_tid(tid, mem as usize) {
+            reg.remove_active(mem as usize);
+            drop(reg);
+            // SAFETY: rollback; tid table full.
+            unsafe { free(mem.cast()) };
+            UNTRACKED_SIBLING_THREADS.store(true, Ordering::Release);
+            let main = MAIN_RECORD.as_ptr();
+            bind_self_record(main);
+            return main;
+        }
+    }
+    ACTIVE_THREAD_COUNT.fetch_add(1, Ordering::AcqRel);
+    mark_multithreaded();
     bind_self_record(mem);
     mem
 }
@@ -1481,7 +1764,10 @@ unsafe extern "C" fn thread_trampoline(arg: *mut c_void) -> ! {
     let tid = crate::unistd::gettid();
     {
         let mut reg = REGISTRY.lock();
-        reg.register_tid(tid, rec_ptr as usize);
+        if !reg.register_tid(tid, rec_ptr as usize) {
+            // Still in `active` from the parent; setxid must not fast-path.
+            UNTRACKED_SIBLING_THREADS.store(true, Ordering::Release);
+        }
     }
     // SAFETY: `rec_ptr` stays live until `pthread_join` or retired drain after exit.
     let rec = unsafe { &*rec_ptr };
@@ -1504,14 +1790,17 @@ unsafe extern "C" fn thread_trampoline(arg: *mut c_void) -> ! {
         let _ = futex_wait(&rec.start_gate, 1, None);
     }
     if rec.start_sigmask_set {
-        // SAFETY: the kernel reads an 8-byte (or 16-word) mask; we pass the full set.
+        // Linux `rt_sigprocmask` requires `sizeof(kernel_sigset_t)` (== 8), not
+        // the userspace `[u64; 16]` footprint — a larger size returns `EINVAL`
+        // and the attr mask would never install.
+        // SAFETY: kernel reads 8 bytes from the start of `start_sigmask`.
         let _ = unsafe {
             syscall4(
                 nr::RT_SIGPROCMASK,
                 crate::signal::SIG_SETMASK as usize,
                 (&raw const rec.start_sigmask) as usize,
                 0,
-                core::mem::size_of_val(&rec.start_sigmask),
+                core::mem::size_of::<u64>(),
             )
         };
     }

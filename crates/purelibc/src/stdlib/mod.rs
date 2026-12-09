@@ -15,7 +15,9 @@ use crate::errno::{
     EAGAIN, EBADF, EEXIST, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, ENOTTY, EPERM,
     ERANGE, set_errno,
 };
-use crate::fcntl::{O_CREAT, O_EXCL, O_RDWR, openat_raw};
+use crate::fcntl::{
+    AT_FDCWD, O_CLOEXEC, O_CREAT, O_EXCL, O_NOCTTY, O_NOFOLLOW, O_RDONLY, O_RDWR, openat_raw,
+};
 use crate::ffi::{SyncCell, cstr, cstr_mut};
 use crate::malloc::{free, malloc, realloc};
 use crate::signal::{SIG_BLOCK, SIG_SETMASK, SIGABRT, SIGKILL, raise, sigfillset, sigprocmask};
@@ -2443,13 +2445,67 @@ pub extern "C" fn grantpt(fd: c_int) -> c_int {
     if unsafe { ptsname_r(fd, buf.as_mut_ptr(), buf.len()) } != 0 {
         return -1;
     }
-    // Linux `devpts` automatically sets uid/mode on open; verify the secondary path is stat-able.
-    let mut st = crate::types::stat::default();
-    // SAFETY: `buf` is NUL-terminated and `st` is writable.
-    if unsafe { crate::sys::stat::stat(buf.as_ptr(), &raw mut st) } == 0 {
-        return 0;
+    // Open the slave once (`O_NOFOLLOW`) and grant via that fd so chown/chmod/
+    // recheck all target the same inode (no path TOCTOU between steps).
+    // SAFETY: `buf` is the NUL-terminated pts path from `ptsname_r`.
+    let slave = unsafe {
+        openat_raw(
+            AT_FDCWD,
+            buf.as_ptr(),
+            O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY,
+            0,
+        )
+    };
+    if slave < 0 {
+        return -1;
     }
-    -1
+    let mut st = crate::types::stat::default();
+    // SAFETY: `slave` is open; `st` is writable.
+    if unsafe { crate::sys::stat::fstat(slave, &raw mut st) } != 0 {
+        // SAFETY: `slave` was opened above.
+        let _ = unsafe { crate::unistd::close(slave) };
+        return -1;
+    }
+    // Refuse non-character nodes (path/mount substitution of a regular file).
+    if (st.st_mode & crate::sys::stat::S_IFMT) != crate::sys::stat::S_IFCHR {
+        // SAFETY: `slave` was opened above.
+        let _ = unsafe { crate::unistd::close(slave) };
+        set_errno(EINVAL);
+        return -1;
+    }
+    let uid = crate::unistd::getuid();
+    // POSIX: change ownership to the real uid when needed. Linux `devpts`
+    // usually already did this; still fail closed if we cannot make it so.
+    if st.st_uid != uid {
+        // SAFETY: `slave` is the pts fd opened above.
+        if crate::unistd::fchown(slave, uid, st.st_gid as _) != 0 {
+            // SAFETY: `slave` was opened above.
+            let _ = unsafe { crate::unistd::close(slave) };
+            return -1;
+        }
+    }
+    // Always require final mode `0620` on the same fd (even when the first
+    // fstat already reported it — a raced replace cannot slip past recheck).
+    if (st.st_mode & 0o777) != 0o620 {
+        // SAFETY: `slave` is open for `fchmod`.
+        let _ = crate::sys::stat::fchmod(slave, 0o620);
+    }
+    // SAFETY: re-fstat the same fd after optional fchown/fchmod.
+    if unsafe { crate::sys::stat::fstat(slave, &raw mut st) } != 0 {
+        // SAFETY: `slave` was opened above.
+        let _ = unsafe { crate::unistd::close(slave) };
+        return -1;
+    }
+    // SAFETY: `slave` was opened above.
+    let _ = unsafe { crate::unistd::close(slave) };
+    if (st.st_mode & crate::sys::stat::S_IFMT) != crate::sys::stat::S_IFCHR
+        || st.st_uid != uid
+        || (st.st_mode & 0o777) != 0o620
+    {
+        set_errno(EPERM);
+        return -1;
+    }
+    0
 }
 
 /// Unlocks pseudo-terminal primary/secondary pair (`unlockpt(3)`).
