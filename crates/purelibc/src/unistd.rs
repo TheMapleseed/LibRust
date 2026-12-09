@@ -1443,7 +1443,15 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
 /// 4. module locks that nest `module → HEAP` (`ENV_LOCK`, `TZ_STATE`, netdb, …)
 /// 5. `HEAP` last — it is a leaf lock; acquiring it earlier ABBA-deadlocks against
 ///    `setenv`/`tzset`/`getpwent`/… that allocate while holding their module lock
+// Cancel state saved for the forking thread across the library-lock bundle.
+static FORK_BUNDLE_CANCEL_PREV: core::sync::atomic::AtomicI32 =
+    core::sync::atomic::AtomicI32::new(0);
+
 fn acquire_library_locks_after_registry() {
+    // Disable async cancel for the whole bundle so a cancel cannot orphan any
+    // module `lock_raw` (pwd/grp/shadow/netdb/nss/…).
+    let prev = crate::pthread::cancel_disable_swap();
+    FORK_BUNDLE_CANCEL_PREV.store(prev, core::sync::atomic::Ordering::Release);
     crate::stdio::lock_for_fork();
     crate::stdlib::lock_for_fork();
     crate::netdb::lock_for_fork();
@@ -1484,6 +1492,9 @@ unsafe fn release_library_locks_before_registry() {
         crate::stdlib::unlock_for_fork();
         crate::stdio::unlock_for_fork();
     }
+    crate::pthread::cancel_restore(
+        FORK_BUNDLE_CANCEL_PREV.load(core::sync::atomic::Ordering::Acquire),
+    );
 }
 
 /// Creates the child process (`clone(SIGCHLD)`); returns the raw result.
@@ -1541,6 +1552,8 @@ fn fork_with_atfork() -> pid_t {
         // stuck `MAIN_MODULE_GATE` mid-init from a vanished parent thread.
         crate::stdio::reset_file_locks_after_fork();
         crate::dlfcn::reset_after_fork_child();
+        // Drop sticky `__res_state` slots that belonged to vanished parent threads.
+        crate::resolv::sticky_res_reset_after_fork_child();
         // Run child handlers under the fork-blocked mask (glibc/musl), then restore.
         for entry in &handlers[..n] {
             if let Some(child) = entry.child {

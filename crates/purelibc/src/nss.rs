@@ -23,9 +23,17 @@ struct NssCache {
     /// Last observed `/etc/nsswitch.conf` mtime (`tv_sec`/`tv_nsec`), or
     /// `None` when the file was missing at load time.
     conf_mtime: Option<(i64, i64)>,
+    /// Consecutive dual-confirmed-missing probes while a real config was cached.
+    /// Blank only after this reaches [`NSS_MISSING_CONFIRM`] so a single
+    /// transient `stat`+`ENOENT` glitch cannot wipe a loaded nsswitch.conf, while
+    /// a permanently deleted file still converges to empty defaults.
+    missing_hits: u8,
     /// Databases patched by `__nss_configure_lookup` (skip on file reload).
     overridden: u8,
 }
+
+/// Dual-confirmed absences required before blanking a previously loaded config.
+const NSS_MISSING_CONFIRM: u8 = 2;
 
 static NSS_STATE: Mutex<Option<NssCache>> = Mutex::new(None);
 
@@ -66,6 +74,7 @@ fn apply_conf_body(cache: &mut NssCache, body: &[u8], mtime: Option<(i64, i64)>)
         cache.hosts = parse_db(body, b"hosts");
     }
     cache.conf_mtime = mtime;
+    cache.missing_hits = 0;
 }
 
 /// Sentinel mtime meaning "cold load failed transiently — retry on next use".
@@ -78,6 +87,7 @@ fn load_cache() -> NssCache {
         shadow: parse_db(b"", b"shadow"),
         hosts: parse_db(b"", b"hosts"),
         conf_mtime: None,
+        missing_hits: 0,
         overridden: 0,
     };
     match load_conf_file() {
@@ -95,6 +105,16 @@ fn load_cache() -> NssCache {
     cache
 }
 
+/// Outcome of the cheap `/etc/nsswitch.conf` `stat` probe.
+enum ConfProbe {
+    /// File present; mtime from `stat`.
+    Present((i64, i64)),
+    /// `stat` returned `ENOENT`/`ENOTDIR` — positively absent.
+    Missing,
+    /// Other `stat` failure (EIO, EACCES, …) — do not treat as deletion.
+    Unknown,
+}
+
 /// Reloads non-overridden databases when `/etc/nsswitch.conf` changes.
 fn refresh_cache_if_needed(cache: &mut NssCache) {
     // Cheap path probe: if a standalone `stat` matches the cached mtime, skip
@@ -104,27 +124,53 @@ fn refresh_cache_if_needed(cache: &mut NssCache) {
     // SAFETY: writable `stat`; path is a literal.
     let probe = unsafe { crate::sys::stat::stat(c"/etc/nsswitch.conf".as_ptr(), &mut st) };
     let probed = if probe == 0 {
-        Some((st.st_mtim.tv_sec, st.st_mtim.tv_nsec))
+        ConfProbe::Present((st.st_mtim.tv_sec, st.st_mtim.tv_nsec))
     } else {
-        None
+        match crate::errno::get_errno() {
+            ENOENT | ENOTDIR => ConfProbe::Missing,
+            _ => ConfProbe::Unknown,
+        }
     };
-    if probed == cache.conf_mtime {
+    if let ConfProbe::Present(mtime) = probed
+        && Some(mtime) == cache.conf_mtime
+    {
+        // File still present at the cached mtime — clear any deletion streak
+        // (e.g. after a prior dual-miss that did not yet blank).
+        cache.missing_hits = 0;
         return;
     }
     match load_conf_file() {
         Ok((text, mtime)) => {
             if Some(mtime) == cache.conf_mtime {
+                // File is back (or unchanged) — clear deletion streak.
+                cache.missing_hits = 0;
                 return;
             }
             apply_conf_body(cache, text.as_slice(), Some(mtime));
         }
-        Err(ENOENT) | Err(ENOTDIR) if probed.is_none() => {
-            // File confirmed gone — fall back to empty-body defaults.
-            apply_conf_body(cache, b"", None);
+        Err(ENOENT) | Err(ENOTDIR) if matches!(probed, ConfProbe::Missing) => {
+            // `stat` and open both say missing. Blank immediately if we never
+            // held a real config; otherwise require [`NSS_MISSING_CONFIRM`]
+            // consecutive dual-misses so permanent deletion converges while a
+            // one-shot transient glitch cannot wipe a loaded file.
+            // Non-ENOENT/ENOTDIR `stat` failures are `Unknown` and never enter
+            // this arm (keep cache; do not credit the streak).
+            let had_real = match cache.conf_mtime {
+                None | Some(NSS_RETRY_MTIME) => false,
+                Some(_) => true,
+            };
+            if !had_real {
+                apply_conf_body(cache, b"", None);
+            } else {
+                cache.missing_hits = cache.missing_hits.saturating_add(1);
+                if cache.missing_hits >= NSS_MISSING_CONFIRM {
+                    apply_conf_body(cache, b"", None);
+                }
+            }
         }
         Err(_) => {
-            // Transient open/read failure after a mtime probe mismatch: keep
-            // the prior cache rather than blanking nsswitch to empty defaults.
+            // Transient open/read failure (or open miss after Unknown/Present
+            // probe): keep the prior cache rather than blanking to defaults.
             // Leave conf_mtime unchanged so a later successful read can apply.
         }
     }
@@ -169,8 +215,16 @@ pub(crate) fn hosts_sources(out: &mut [NssEntry; MAX_NSS_SOURCES]) -> usize {
     })
 }
 
+/// Previous cancel state saved across [`lock_for_fork`] / [`unlock_for_fork`].
+static NSS_FORK_CANCEL_PREV: core::sync::atomic::AtomicI32 =
+    core::sync::atomic::AtomicI32::new(0);
+
 /// Acquires NSS cache lock for fork bundling.
 pub(crate) fn lock_for_fork() {
+    // Disable cancel for the hold — matches `cancel_safe_lock` on hot paths
+    // (fork already blocks signals, but async cancel must not orphan the lock).
+    let prev = crate::pthread::cancel_disable_swap();
+    NSS_FORK_CANCEL_PREV.store(prev, core::sync::atomic::Ordering::Release);
     NSS_STATE.lock_raw();
 }
 
@@ -182,6 +236,9 @@ pub(crate) fn lock_for_fork() {
 pub(crate) unsafe fn unlock_for_fork() {
     // SAFETY: caller holds lock.
     unsafe { NSS_STATE.unlock_raw() };
+    crate::pthread::cancel_restore(
+        NSS_FORK_CANCEL_PREV.load(core::sync::atomic::Ordering::Acquire),
+    );
 }
 
 /// glibc NSS status codes used by the exported stubs below.

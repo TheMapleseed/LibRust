@@ -185,6 +185,43 @@ fn sticky_slot_clear(i: usize) -> *mut __res_state {
     p
 }
 
+/// Free a sticky slot only with positive evidence the stored task is gone.
+///
+/// Reclaims when `task_cookie(tid)` differs from the stored cookie (tid reuse),
+/// or when the cookie is unreadable and `/proc/self/task` listing succeeded
+/// without `tid` (exited without sticky cleanup). Never frees on listing or
+/// `task_cookie` failure alone, or when `cookie == 0` (publish in flight).
+fn sticky_try_reclaim_slot(i: usize) -> bool {
+    let tid = RES_STICKY_TID[i].load(Ordering::Acquire);
+    if tid <= 0 {
+        return false;
+    }
+    let stored = RES_STICKY_COOKIE[i].load(Ordering::Acquire);
+    if stored == 0 {
+        // Incomplete publish (tid reserved, cookie/ptr not yet stored) — leave.
+        return false;
+    }
+    if RES_STICKY_PTR[i].load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    match crate::pthread::task_cookie(tid) {
+        Some(live) if live != stored => {
+            let stale = sticky_slot_clear(i);
+            sticky_free_state(stale);
+            true
+        }
+        Some(_) => false,
+        None => match crate::pthread::kernel_tid_present(tid) {
+            Some(false) => {
+                let stale = sticky_slot_clear(i);
+                sticky_free_state(stale);
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
 fn sticky_res_get(tid: c_int, cookie: u64) -> *mut __res_state {
     if tid <= 0 || cookie == 0 {
         return null_mut();
@@ -193,10 +230,14 @@ fn sticky_res_get(tid: c_int, cookie: u64) -> *mut __res_state {
         if RES_STICKY_TID[i].load(Ordering::Acquire) != tid {
             continue;
         }
-        if RES_STICKY_COOKIE[i].load(Ordering::Acquire) != cookie {
-            // Tid reused by a different task — drop the stale state.
-            let stale = sticky_slot_clear(i);
-            sticky_free_state(stale);
+        let stored = RES_STICKY_COOKIE[i].load(Ordering::Acquire);
+        if stored == 0 {
+            // Publish in flight — not ours yet.
+            continue;
+        }
+        if stored != cookie {
+            // Only drop on confirmed tid reuse (live cookie ≠ stored).
+            let _ = sticky_try_reclaim_slot(i);
             continue;
         }
         let p = RES_STICKY_PTR[i].load(Ordering::Acquire);
@@ -209,17 +250,29 @@ fn sticky_res_get(tid: c_int, cookie: u64) -> *mut __res_state {
 
 fn sticky_res_reclaim_dead() {
     for i in 0..RES_STICKY_SLOTS {
-        let tid = RES_STICKY_TID[i].load(Ordering::Acquire);
-        if tid <= 0 {
+        let _ = sticky_try_reclaim_slot(i);
+    }
+}
+
+/// Install `ptr` into an empty sticky slot.
+///
+/// Order: CAS `tid`, then store `cookie`, then `ptr`. Reclaim treats
+/// `cookie == 0` as incomplete, so a concurrent reclaim cannot free mid-publish.
+fn sticky_try_claim_empty(tid: c_int, cookie: u64, addr: usize) -> bool {
+    for i in 0..RES_STICKY_SLOTS {
+        if RES_STICKY_TID[i]
+            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             continue;
         }
-        let cookie = RES_STICKY_COOKIE[i].load(Ordering::Acquire);
-        let live = crate::pthread::task_cookie(tid);
-        if live != Some(cookie) {
-            let stale = sticky_slot_clear(i);
-            sticky_free_state(stale);
-        }
+        // Order: cookie, then ptr. Reclaim skips `cookie == 0`, so a concurrent
+        // reclaim cannot free mid-publish after seeing tid alone.
+        RES_STICKY_COOKIE[i].store(cookie, Ordering::Release);
+        RES_STICKY_PTR[i].store(addr, Ordering::Release);
+        return true;
     }
+    false
 }
 
 fn sticky_res_put(tid: c_int, cookie: u64, ptr: *mut __res_state) -> bool {
@@ -238,28 +291,11 @@ fn sticky_res_put(tid: c_int, cookie: u64, ptr: *mut __res_state) -> bool {
             return true;
         }
     }
-    for i in 0..RES_STICKY_SLOTS {
-        if RES_STICKY_TID[i]
-            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            RES_STICKY_COOKIE[i].store(cookie, Ordering::Release);
-            RES_STICKY_PTR[i].store(addr, Ordering::Release);
-            return true;
-        }
+    if sticky_try_claim_empty(tid, cookie, addr) {
+        return true;
     }
     sticky_res_reclaim_dead();
-    for i in 0..RES_STICKY_SLOTS {
-        if RES_STICKY_TID[i]
-            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            RES_STICKY_COOKIE[i].store(cookie, Ordering::Release);
-            RES_STICKY_PTR[i].store(addr, Ordering::Release);
-            return true;
-        }
-    }
-    false
+    sticky_try_claim_empty(tid, cookie, addr)
 }
 
 fn sticky_res_clear(tid: c_int, cookie: u64) {
@@ -286,6 +322,28 @@ pub(crate) fn sticky_res_on_thread_exit(tid: c_int) {
             let stale = sticky_slot_clear(i);
             sticky_free_state(stale);
         }
+    }
+}
+
+/// Clears the sticky table in a `fork` child (only the forking thread survives).
+///
+/// Slots for vanished parent threads are freed. If a slot holds the calling
+/// thread's TLS `__res_state`, it is detached without freeing (TLS owns it).
+pub(crate) fn sticky_res_reset_after_fork_child() {
+    let tls = match res_tls_key() {
+        Some(key) => crate::pthread::pthread_getspecific(key),
+        None => null_mut(),
+    };
+    for i in 0..RES_STICKY_SLOTS {
+        let p = sticky_slot_clear(i);
+        if p.is_null() {
+            continue;
+        }
+        if p.cast::<c_void>() == tls {
+            // TLS destructor still owns this allocation.
+            continue;
+        }
+        sticky_free_state(p);
     }
 }
 

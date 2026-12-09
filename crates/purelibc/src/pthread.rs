@@ -1150,6 +1150,25 @@ fn parse_decimal_tid(name: &[u8]) -> Option<c_int> {
     c_int::try_from(n).ok().filter(|&t| t > 0)
 }
 
+/// Returns whether `tid` appears under `/proc/self/task`.
+///
+/// `None` means the listing could not be opened (caller must not treat the
+/// task as dead). `Some(false)` is positive evidence the tid is gone.
+pub(crate) fn kernel_tid_present(tid: c_int) -> Option<bool> {
+    if tid <= 0 {
+        return Some(false);
+    }
+    let mut found = false;
+    if !for_each_kernel_tid(|t| {
+        if t == tid {
+            found = true;
+        }
+    }) {
+        return None;
+    }
+    Some(found)
+}
+
 /// Invokes `f` for every tid under `/proc/self/task`. Returns `false` when the
 /// listing cannot be opened (caller must fail closed if siblings may exist).
 fn for_each_kernel_tid(mut f: impl FnMut(c_int)) -> bool {
