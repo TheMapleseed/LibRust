@@ -52,6 +52,19 @@ pub unsafe extern "C" fn openpty(
         let _ = unsafe { close(master) };
         return -1;
     }
+    // Recheck on this fd: grantpt used a different open; refuse a non-char swap.
+    let mut st = crate::types::stat::default();
+    // SAFETY: `slave` is open; `st` is writable.
+    if unsafe { crate::sys::stat::fstat(slave, &raw mut st) } != 0
+        || (st.st_mode & crate::sys::stat::S_IFMT) != crate::sys::stat::S_IFCHR
+    {
+        // SAFETY: `slave` was opened above.
+        let _ = unsafe { close(slave) };
+        // SAFETY: `master` was opened above.
+        let _ = unsafe { close(master) };
+        set_errno(EINVAL);
+        return -1;
+    }
     if !termp.is_null() {
         // SAFETY: caller-provided termios.
         let _ = unsafe { tcsetattr(slave, TCSANOW, termp) };

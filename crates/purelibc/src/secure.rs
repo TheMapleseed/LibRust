@@ -25,10 +25,11 @@ fn at_secure_latched() -> bool {
         1 => false,
         _ => {
             // `getauxval` returns 0 while the CRT has not installed the vector.
-            // Latched "clear" in that window would permanently skip file-capability
-            // / LSM `AT_SECURE` when real and effective ids match.
+            // Fail closed in that window (and do not latch): file-capability /
+            // LSM `AT_SECURE` with matching ruid/euid must not be treated as
+            // ordinary before the vector is readable.
             if !crate::sys::auxv::is_installed() {
-                return false;
+                return true;
             }
             let set = getauxval(AT_SECURE) != 0;
             AT_SECURE_LATCH.store(if set { 2 } else { 1 }, Ordering::Release);

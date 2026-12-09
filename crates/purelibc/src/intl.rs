@@ -337,23 +337,32 @@ impl State {
 
 /// Maps the regular file at `path` read-only for the rest of the process.
 fn map_file(path: &CStr) -> Option<&'static [u8]> {
-    use crate::fcntl::{O_CLOEXEC, O_NONBLOCK, O_RDONLY, open};
+    use crate::fcntl::{O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, open};
     use crate::sys::mman::{MAP_FAILED, MAP_PRIVATE, PROT_READ, mmap};
     use crate::sys::stat::{S_IFMT, S_IFREG, fstat};
     use crate::types::stat;
     use crate::unistd::close;
 
-    // O_NONBLOCK keeps a FIFO planted at a catalog path from blocking the open;
-    // only regular files are then accepted.
+    // O_NOFOLLOW blocks symlink swap; O_NONBLOCK keeps a FIFO from blocking.
     // SAFETY: `path` is a NUL-terminated string.
-    let fd = unsafe { open(path.as_ptr(), O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0) };
+    let fd = unsafe {
+        open(
+            path.as_ptr(),
+            O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+            0,
+        )
+    };
     if fd < 0 {
         return None;
     }
     let mut st = stat::default();
+    const CAT_MAX: i64 = 16 * 1024 * 1024;
     // SAFETY: `fd` is open and `st` is writable.
-    let ok = unsafe { fstat(fd, &mut st) } == 0 && st.st_mode & S_IFMT == S_IFREG;
-    let size = usize::try_from(st.st_size).ok().filter(|&s| ok && s > 0);
+    let ok = unsafe { fstat(fd, &mut st) } == 0
+        && st.st_mode & S_IFMT == S_IFREG
+        && st.st_size > 0
+        && st.st_size <= CAT_MAX;
+    let size = usize::try_from(st.st_size).ok().filter(|_| ok);
     let map = size.map(|size| {
         // SAFETY: `fd` is a readable regular file of `size` bytes.
         unsafe { mmap(null_mut(), size, PROT_READ, MAP_PRIVATE, fd, 0) }
@@ -573,12 +582,37 @@ fn search_locale(
         .alias_file()
         .and_then(|file| find_alias(file, element))
         .unwrap_or(element);
+    // Re-validate after alias expansion so a poisoned locale.alias cannot
+    // walk out of the catalog directory with `/` or `..` (including values
+    // like `.._US` whose language-only variant is `..`).
+    if name.contains(&b'/')
+        || name == b".."
+        || name.starts_with(b"../")
+        || name.starts_with(b".._")
+        || name.starts_with(b"..@")
+        || name.starts_with(b"...")
+    {
+        return None;
+    }
     let exploded = explode_name(name);
+    if exploded.language == b".."
+        || exploded.language.contains(&b'/')
+        || exploded.territory.contains(&b'/')
+        || exploded.territory == b".."
+        || exploded.modifier.contains(&b'/')
+        || exploded.modifier.contains(&b'.')
+    {
+        return None;
+    }
     for variant in exploded.variant_masks() {
         let mut locale = [0u8; 256];
         let Some(n) = exploded.write_variant(variant, &mut locale) else {
             continue;
         };
+        if locale[..n].contains(&b'/') || &locale[..n] == b".." || locale[..n].starts_with(b"../")
+        {
+            continue;
+        }
         let mut path = PathBuf {
             buf: [0; PATH_MAX],
             len: 0,
@@ -700,6 +734,10 @@ fn lookup(
     };
     let dirname: &[u8] = if dirname.to_bytes().starts_with(b"/") {
         dirname.to_bytes()
+    } else if crate::secure::is_secure_execution() {
+        // Relative bindings resolve against cwd; under AT_SECURE that is
+        // attacker-influenced. Require an absolute catalog directory.
+        return None;
     } else {
         let mut cwd = [0u8; PATH_MAX];
         // SAFETY: `cwd` is writable for `PATH_MAX` bytes.

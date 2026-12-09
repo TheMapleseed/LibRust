@@ -795,6 +795,9 @@ pub extern "C" fn dup3(oldfd: c_int, newfd: c_int, flags: c_int) -> c_int {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn dup2(oldfd: c_int, newfd: c_int) -> c_int {
     if oldfd == newfd {
+        // Linux: `dup2(fd, fd)` is a validity check that leaves `FD_CLOEXEC`
+        // alone. Clearing it here would make a close-on-exec descriptor
+        // inheritable from a mere probe.
         // SAFETY: `F_GETFD` takes no variadic arguments.
         if unsafe { fcntl(oldfd, crate::fcntl::F_GETFD) } < 0 {
             return -1;
@@ -3288,18 +3291,29 @@ pub unsafe extern "C" fn euidaccess(path: *const c_char, mode: c_int) -> c_int {
 /// names the same directory as `.`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn get_current_dir_name() -> *mut c_char {
-    // SAFETY: the name is a NUL-terminated literal.
-    let pwd = unsafe { crate::stdlib::getenv(c"PWD".as_ptr()) };
+    // Under AT_SECURE ignore attacker-controlled `PWD` (not in the scrub list
+    // because non-secure code legitimately prefers it).
+    let pwd = if crate::secure::is_secure_execution() {
+        core::ptr::null_mut()
+    } else {
+        // SAFETY: the name is a NUL-terminated literal.
+        unsafe { crate::stdlib::getenv(c"PWD".as_ptr()) }
+    };
     if !pwd.is_null() {
-        let mut dot = crate::sys::stat::stat::default();
-        let mut named = crate::sys::stat::stat::default();
-        // SAFETY: both paths are NUL-terminated; both buffers are locals.
-        let same = unsafe { stat(c".".as_ptr(), &mut dot) == 0 && stat(pwd, &mut named) == 0 }
-            && dot.st_dev == named.st_dev
-            && dot.st_ino == named.st_ino;
-        if same {
-            // SAFETY: `pwd` is a NUL-terminated environment string.
-            return unsafe { crate::string::strdup(pwd) };
+        // SAFETY: `pwd` is a NUL-terminated environ entry.
+        let pwd_bytes = unsafe { CStr::from_ptr(pwd) }.to_bytes();
+        // glibc: only absolute `PWD` values are eligible.
+        if pwd_bytes.starts_with(b"/") {
+            let mut dot = crate::sys::stat::stat::default();
+            let mut named = crate::sys::stat::stat::default();
+            // SAFETY: both paths are NUL-terminated; both buffers are locals.
+            let same = unsafe { stat(c".".as_ptr(), &mut dot) == 0 && stat(pwd, &mut named) == 0 }
+                && dot.st_dev == named.st_dev
+                && dot.st_ino == named.st_ino;
+            if same {
+                // SAFETY: `pwd` is a NUL-terminated environment string.
+                return unsafe { crate::string::strdup(pwd) };
+            }
         }
     }
     // SAFETY: a null buffer asks `getcwd` to allocate.

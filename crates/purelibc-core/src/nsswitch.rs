@@ -88,11 +88,21 @@ fn parse_actions(token: &[u8], entry: &mut NssEntry) {
         let status = status_tok.strip_prefix(b"!").unwrap_or(status_tok);
         let stop = matches!(action, b"return" | b"RETURN");
         let cont = matches!(action, b"continue" | b"CONTINUE");
+        // Negated status (`[!STATUS=action]`): apply `action` to every status
+        // except `STATUS` (glibc `nss_parse_service_list`).
         match status {
             b"UNAVAIL" | b"unavail" => {
                 if negated {
                     if stop {
                         entry.stop_on_notfound = true;
+                        entry.stop_on_tryagain = true;
+                        entry.continue_on_success = false;
+                    } else if cont {
+                        // Continue on every status except UNAVAIL — clear earlier
+                        // `*=return` stops for those statuses in this bracket.
+                        entry.continue_on_success = true;
+                        entry.stop_on_notfound = false;
+                        entry.stop_on_tryagain = false;
                     }
                 } else if stop || cont {
                     entry.stop_on_unavail = stop;
@@ -102,20 +112,47 @@ fn parse_actions(token: &[u8], entry: &mut NssEntry) {
                 if negated {
                     if stop {
                         entry.stop_on_unavail = true;
+                        entry.stop_on_tryagain = true;
+                        entry.continue_on_success = false;
+                    } else if cont {
+                        entry.continue_on_success = true;
+                        entry.stop_on_unavail = false;
+                        entry.stop_on_tryagain = false;
                     }
                 } else if stop || cont {
                     entry.stop_on_notfound = stop;
                 }
             }
             b"TRYAGAIN" | b"tryagain" => {
-                if !negated && (stop || cont) {
+                if negated {
+                    if stop {
+                        entry.stop_on_unavail = true;
+                        entry.stop_on_notfound = true;
+                        entry.continue_on_success = false;
+                    } else if cont {
+                        entry.continue_on_success = true;
+                        entry.stop_on_unavail = false;
+                        entry.stop_on_notfound = false;
+                    }
+                } else if stop || cont {
                     entry.stop_on_tryagain = stop;
                 }
             }
             b"SUCCESS" | b"success" => {
-                if !negated && cont {
+                if negated {
+                    if stop {
+                        entry.stop_on_unavail = true;
+                        entry.stop_on_notfound = true;
+                        entry.stop_on_tryagain = true;
+                        entry.continue_on_success = false;
+                    } else if cont {
+                        entry.stop_on_unavail = false;
+                        entry.stop_on_notfound = false;
+                        entry.stop_on_tryagain = false;
+                    }
+                } else if cont {
                     entry.continue_on_success = true;
-                } else if !negated && stop {
+                } else if stop {
                     entry.continue_on_success = false;
                 }
             }
@@ -269,9 +306,10 @@ shadow:         files
         assert_eq!(n, 3);
         assert_eq!(out[0].source, NssSource::Files);
         assert_eq!(out[1].source, NssSource::Dns);
-        // `[!UNAVAIL=return]`: continue on UNAVAIL, stop on NOTFOUND.
+        // `[!UNAVAIL=return]`: continue on UNAVAIL, stop on every other status.
         assert!(!out[1].stop_on_unavail);
         assert!(out[1].stop_on_notfound);
+        assert!(out[1].stop_on_tryagain);
         assert_eq!(out[2].source, NssSource::Unsupported);
 
         let n = sources_for(b"", b"passwd", &mut out);

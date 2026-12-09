@@ -8,7 +8,7 @@ use core::ptr::null_mut;
 use purelibc_alloc::sync::Mutex;
 
 use crate::errno::EINVAL;
-use crate::fcntl::{O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, open};
+use crate::fcntl::{O_CLOEXEC, O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, open};
 use crate::types::{pid_t, timeval};
 use crate::unistd::{SEEK_CUR, SEEK_SET, close, lseek, read, write};
 
@@ -206,18 +206,26 @@ fn ensure_open(st: &mut UtmpxState, writable: bool) -> bool {
     }
     let ptr = st.path.as_ptr().cast::<c_char>();
     let flags = if writable {
-        O_RDWR | O_CREAT | O_CLOEXEC
+        O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
     } else {
-        O_RDONLY | O_CLOEXEC
+        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
     };
     // SAFETY: `st.path` is NUL-terminated.
     let fd = unsafe { open(ptr, flags, 0o644) };
-    if fd >= 0 {
-        st.fd = fd;
-        true
-    } else {
-        false
+    if fd < 0 {
+        return false;
     }
+    let mut st_buf = crate::types::stat::default();
+    // SAFETY: `fd` is open; `st_buf` is writable.
+    if unsafe { crate::sys::stat::fstat(fd, &raw mut st_buf) } != 0
+        || (st_buf.st_mode & crate::sys::stat::S_IFMT) != crate::sys::stat::S_IFREG
+    {
+        // SAFETY: `fd` opened above.
+        let _ = unsafe { crate::unistd::close(fd) };
+        return false;
+    }
+    st.fd = fd;
+    true
 }
 
 /// Resets the user accounting database stream to the beginning (`setutxent(3)`).
@@ -397,10 +405,23 @@ pub unsafe extern "C" fn updwtmpx(wtmpx_file: *const c_char, ut: *const utmpx) {
     let fd = unsafe {
         crate::fcntl::open(
             path,
-            crate::fcntl::O_WRONLY | crate::fcntl::O_APPEND | crate::fcntl::O_CLOEXEC,
+            crate::fcntl::O_WRONLY
+                | crate::fcntl::O_APPEND
+                | crate::fcntl::O_CLOEXEC
+                | crate::fcntl::O_NOFOLLOW
+                | crate::fcntl::O_NONBLOCK,
         )
     };
     if fd < 0 {
+        return;
+    }
+    let mut st = crate::types::stat::default();
+    // SAFETY: `fd` is open; `st` is writable.
+    if unsafe { crate::sys::stat::fstat(fd, &raw mut st) } != 0
+        || (st.st_mode & crate::sys::stat::S_IFMT) != crate::sys::stat::S_IFREG
+    {
+        // SAFETY: `fd` opened above.
+        let _ = unsafe { close(fd) };
         return;
     }
     let rec_sz = core::mem::size_of::<utmpx>();

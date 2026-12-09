@@ -1447,16 +1447,27 @@ pub unsafe extern "C" fn res_nsend(
     unsafe { res_send_with(state, msg, msglen, answer, anslen) }
 }
 
+/// DNS header RCODE from a successful `res_nquery` wire buffer.
+fn dns_wire_rcode(answer: *const c_uchar, nbytes: c_int) -> Option<u16> {
+    if answer.is_null() || nbytes < 12 {
+        return None;
+    }
+    // SAFETY: caller supplied a successful `res_nquery` length (≥ 12) into `answer`.
+    let flags = u16::from_be_bytes(unsafe { [*answer.add(2), *answer.add(3)] });
+    Some(flags & 0x000f)
+}
+
 /// True when `answer` holds a DNS header with RCODE=NXDOMAIN (`3`).
 ///
 /// `nbytes` is the length returned by `res_nquery` / `res_nsend` (≥ 12 on success).
 fn dns_wire_is_nxdomain(answer: *const c_uchar, nbytes: c_int) -> bool {
-    if answer.is_null() || nbytes < 12 {
-        return false;
-    }
-    // SAFETY: caller supplied a successful `res_nquery` length (≥ 12) into `answer`.
-    let flags = u16::from_be_bytes(unsafe { [*answer.add(2), *answer.add(3)] });
-    (flags & 0x000f) == 3
+    dns_wire_rcode(answer, nbytes) == Some(3)
+}
+
+/// BIND/glibc `res_search`: continue the search list on NXDOMAIN, SERVFAIL, and
+/// REFUSED. NODATA (NOERROR + empty answer) is a final positive result.
+fn dns_wire_continue_search(answer: *const c_uchar, nbytes: c_int) -> bool {
+    matches!(dns_wire_rcode(answer, nbytes), Some(2 | 3 | 5))
 }
 
 /// Per-state `res_query` (`res_nquery(3)`).
@@ -1563,43 +1574,72 @@ pub unsafe extern "C" fn res_nsearch(
     // Remember the last NXDOMAIN wire answer so we can return it if every
     // search suffix also NXDOMAINs (BIND/glibc `res_search` behaviour).
     let mut last_nx: Option<c_int> = None;
+    let mut last_soft: Option<c_int> = None;
+    let mut last_err: Option<c_int> = None;
     if try_as_is {
         // SAFETY: same contract as `res_nquery`.
         let rc = unsafe { res_nquery(state, name, class_val, type_val, answer, anslen) };
         if rc >= 0 {
-            // Absolute names (trailing dot) stop even on NXDOMAIN. Otherwise
-            // continue the search list rather than treating NXDOMAIN as final.
-            if trailing_dot || !dns_wire_is_nxdomain(answer, rc) {
+            // Absolute names stop even on NXDOMAIN/SERVFAIL. Otherwise continue
+            // the search list for NXDOMAIN / SERVFAIL / REFUSED.
+            if trailing_dot || !dns_wire_continue_search(answer, rc) {
                 return rc;
             }
-            last_nx = Some(rc);
+            last_soft = Some(rc);
+            if dns_wire_is_nxdomain(answer, rc) {
+                last_nx = Some(rc);
+            }
         } else if trailing_dot {
             return rc;
+        } else {
+            // Non-absolute as-is transport failure: keep it so a later
+            // suffix-only NXDOMAIN cannot false-negative-cache the name.
+            last_err = Some(rc);
         }
     }
-    let mut last_err = -1;
     for buf in search_bufs.iter().take(search_count) {
         let dom = buf.as_ptr().cast::<c_char>();
         // SAFETY: `dom` is a NUL-terminated local snapshot.
         let rc =
             unsafe { res_nquerydomain(state, name, dom, class_val, type_val, answer, anslen) };
         if rc >= 0 {
-            if !dns_wire_is_nxdomain(answer, rc) {
+            if !dns_wire_continue_search(answer, rc) {
                 return rc;
             }
-            last_nx = Some(rc);
+            last_soft = Some(rc);
+            if dns_wire_is_nxdomain(answer, rc) {
+                last_nx = Some(rc);
+            }
             continue;
         }
-        last_err = rc;
+        last_err = Some(rc);
     }
     if !try_as_is {
+        // Prefer a later absolute query, but if it soft-fails after a suffix
+        // transport failure, surface the transport error.
         // SAFETY: final absolute attempt.
-        return unsafe { res_nquery(state, name, class_val, type_val, answer, anslen) };
+        let rc = unsafe { res_nquery(state, name, class_val, type_val, answer, anslen) };
+        if rc < 0 {
+            return last_err.unwrap_or(rc);
+        }
+        if dns_wire_continue_search(answer, rc)
+            && let Some(e) = last_err
+        {
+            return e;
+        }
+        return rc;
+    }
+    // Prefer a real later transport failure over an earlier soft DNS status.
+    if let Some(e) = last_err {
+        return e;
     }
     if let Some(n) = last_nx {
         return n;
     }
-    last_err
+    if let Some(n) = last_soft {
+        return n;
+    }
+    -1
 }
 
 /// Per-state `res_querydomain` (`res_nquerydomain(3)`).

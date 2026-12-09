@@ -1,6 +1,6 @@
 //! Shadow password database access (`<shadow.h>`).
 
-use core::ffi::{c_char, c_int};
+use core::ffi::{CStr, c_char, c_int};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicI32, Ordering};
 
@@ -8,7 +8,7 @@ pub use purelibc_core::pwd_grp::spwd;
 use purelibc_core::pwd_grp::{ShadowEntry, pack_cstr_into, parse_shadow_line};
 
 use crate::errno::{EINVAL, ENOSYS, set_errno};
-use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDWR, openat_raw};
+use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_NOFOLLOW, O_RDWR, openat_raw};
 use crate::ffi::{SyncCell, cstr};
 use crate::owned::OwnedBytes;
 use crate::stdio::printf::fprintf;
@@ -61,6 +61,15 @@ fn read_shadow_db() -> Result<OwnedBytes, c_int> {
 }
 
 fn fill_shadow_buf(entry: &ShadowEntry<'_>, sp: &mut spwd, buf: &mut [u8]) -> Result<(), c_int> {
+    let need = entry
+        .name
+        .len()
+        .saturating_add(1)
+        .saturating_add(entry.passwd.len())
+        .saturating_add(1);
+    if need > buf.len() {
+        return Err(crate::errno::ERANGE);
+    }
     let mut off = 0usize;
     let name_off = pack_cstr_into(buf, &mut off, entry.name)?;
     let pw_off = pack_cstr_into(buf, &mut off, entry.passwd)?;
@@ -135,6 +144,9 @@ pub unsafe extern "C" fn getspnam_r(
                     Ok(f) => f,
                     Err(err) => {
                         if err == crate::errno::EAGAIN && nss_ent.stop_on_tryagain {
+                            if found_any {
+                                break;
+                            }
                             return err;
                         }
                         last_unavail = err;
@@ -156,6 +168,11 @@ pub unsafe extern "C" fn getspnam_r(
                         continue;
                     }
                     if let Err(err) = fill_shadow_buf(&entry, sp_ref, slice) {
+                        // Keep a prior `[SUCCESS=continue]` hit if this buffer
+                        // cannot hold a later source's larger entry.
+                        if found_any {
+                            break;
+                        }
                         return err;
                     }
                     // SAFETY: `result` writable.
@@ -237,10 +254,38 @@ pub extern "C" fn endspent() {
     setspent();
 }
 
+fn shadow_files_configured() -> Result<bool, c_int> {
+    let mut sources = [purelibc_core::nsswitch::NssEntry {
+        source: purelibc_core::nsswitch::NssSource::Files,
+        stop_on_unavail: false,
+        stop_on_notfound: false,
+        stop_on_tryagain: false,
+        continue_on_success: false,
+    }; purelibc_core::nsswitch::MAX_NSS_SOURCES];
+    let nsrc = crate::nss::shadow_sources(&mut sources);
+    if nsrc == 0 {
+        return Err(ENOSYS);
+    }
+    Ok(sources.iter().take(nsrc).any(|e| {
+        matches!(
+            e.source,
+            purelibc_core::nsswitch::NssSource::Files | purelibc_core::nsswitch::NssSource::Compat
+        )
+    }))
+}
+
 /// Reads next valid entry from `/etc/shadow` (`getspent(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn getspent() -> *mut spwd {
     let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&SP_LOCK);
+    match shadow_files_configured() {
+        Ok(true) => {}
+        Ok(false) => return null_mut(),
+        Err(err) => {
+            set_errno(err);
+            return null_mut();
+        }
+    }
     let file = match read_shadow_db() {
         Ok(f) => f,
         Err(err) => {
@@ -389,6 +434,18 @@ pub unsafe extern "C" fn putspent(p: *const spwd, stream: *mut FILE) -> c_int {
         set_errno(EINVAL);
         return -1;
     }
+    // Reject field separators so one call cannot append forged shadow lines.
+    // SAFETY: both pointers are non-null NUL-terminated strings.
+    let name = unsafe { CStr::from_ptr(sp.sp_namp) }.to_bytes();
+    // SAFETY: `sp_pwdp` checked non-null above; NUL-terminated per contract.
+    let pw = unsafe { CStr::from_ptr(sp.sp_pwdp) }.to_bytes();
+    if name.is_empty()
+        || name.iter().any(|&b| b == b':' || b == b'\n')
+        || pw.iter().any(|&b| b == b':' || b == b'\n')
+    {
+        set_errno(EINVAL);
+        return -1;
+    }
     let mut n1 = [0u8; 32];
     let mut n2 = [0u8; 32];
     let mut n3 = [0u8; 32];
@@ -450,6 +507,11 @@ pub unsafe extern "C" fn getspent_r(
     }
     // SAFETY: `result` writable.
     unsafe { *result = null_mut() };
+    match shadow_files_configured() {
+        Ok(true) => {}
+        Ok(false) => return 0,
+        Err(err) => return err,
+    }
     let file = match read_shadow_db() {
         Ok(f) => f,
         Err(err) => return err,
@@ -570,7 +632,7 @@ pub extern "C" fn lckpwdf() -> c_int {
         openat_raw(
             AT_FDCWD,
             PWD_LOCK_PATH.as_ptr(),
-            O_RDWR | O_CREAT | O_CLOEXEC,
+            O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
             0o600,
         )
     };

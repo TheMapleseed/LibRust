@@ -68,7 +68,14 @@ fn fill_group_buf(entry: &GroupEntry<'_>, grp: &mut group, buf: &mut [u8]) -> Re
     let ptr_size = core::mem::size_of::<*mut c_char>();
     let align_pad = (ptr_size - (base_addr % ptr_size)) % ptr_size;
     let ptrs_bytes = (mcount + 1) * ptr_size;
-    if align_pad + ptrs_bytes > buf.len() {
+    let mut str_need = entry.name.len().saturating_add(1);
+    str_need = str_need.saturating_add(entry.passwd.len()).saturating_add(1);
+    for member in mem_slices.iter().take(mcount) {
+        str_need = str_need.saturating_add(member.len()).saturating_add(1);
+    }
+    let need = align_pad.saturating_add(ptrs_bytes).saturating_add(str_need);
+    // Preflight so ERANGE cannot partially overwrite a prior SUCCESS hit.
+    if need > buf.len() {
         return Err(ERANGE);
     }
 
@@ -179,13 +186,19 @@ unsafe fn lookup_group_r(
                         }
                     }
                     Err(err) => {
-                        // Buffer too small must surface immediately so callers
-                        // can grow the buffer (`getgr*_r` protocol).
+                        // Buffer too small: surface immediately unless a prior
+                        // source already stored a hit under `[SUCCESS=continue]`.
                         if err == ERANGE {
+                            if found {
+                                break;
+                            }
                             return ERANGE;
                         }
                         last_unavail = err;
                         if err == crate::errno::EAGAIN && entry.stop_on_tryagain {
+                            if found {
+                                break;
+                            }
                             return err;
                         }
                         // After a prior hit with `[SUCCESS=continue]`, keep it.
@@ -322,10 +335,38 @@ pub extern "C" fn endgrent() {
     setgrent();
 }
 
+fn group_files_configured() -> Result<bool, c_int> {
+    let mut sources = [purelibc_core::nsswitch::NssEntry {
+        source: purelibc_core::nsswitch::NssSource::Files,
+        stop_on_unavail: false,
+        stop_on_notfound: false,
+        stop_on_tryagain: false,
+        continue_on_success: false,
+    }; purelibc_core::nsswitch::MAX_NSS_SOURCES];
+    let nsrc = crate::nss::group_sources(&mut sources);
+    if nsrc == 0 {
+        return Err(ENOSYS);
+    }
+    Ok(sources.iter().take(nsrc).any(|e| {
+        matches!(
+            e.source,
+            purelibc_core::nsswitch::NssSource::Files | purelibc_core::nsswitch::NssSource::Compat
+        )
+    }))
+}
+
 /// Reads next valid entry from `/etc/group` (`getgrent(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn getgrent() -> *mut group {
     let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&GR_LOCK);
+    match group_files_configured() {
+        Ok(true) => {}
+        Ok(false) => return null_mut(),
+        Err(err) => {
+            set_errno(err);
+            return null_mut();
+        }
+    }
     let file = match read_group_db() {
         Ok(f) => f,
         Err(err) => {
@@ -601,6 +642,11 @@ pub unsafe extern "C" fn getgrent_r(
     // SAFETY: `result` writable.
     unsafe { *result = null_mut() };
     let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&GR_LOCK);
+    match group_files_configured() {
+        Ok(true) => {}
+        Ok(false) => return 0,
+        Err(err) => return err,
+    }
     let file = match read_group_db() {
         Ok(f) => f,
         Err(err) => return err,

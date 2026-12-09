@@ -6,7 +6,7 @@ use core::ptr;
 use purelibc_alloc::{free, malloc};
 
 use crate::errno::{EBADF, EINVAL, ENOENT, ENOMEM, set_errno};
-use crate::fcntl::{O_CLOEXEC, O_RDONLY, open};
+use crate::fcntl::{O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, open};
 use crate::secure::secure_getenv;
 use crate::sys::mman::{MAP_FAILED, MAP_PRIVATE, PROT_READ, mmap, munmap};
 use crate::sys::stat::fstat;
@@ -40,17 +40,29 @@ fn read_be_u32(slice: &[u8], off: usize) -> Option<u32> {
 }
 
 unsafe fn open_catalog_path(path: *const c_char) -> nl_catd {
-    // SAFETY: `path` is NUL-terminated.
-    let fd = unsafe { open(path, O_RDONLY | O_CLOEXEC, 0) };
+    // SAFETY: `path` is NUL-terminated. `O_NOFOLLOW` blocks symlink swap;
+    // `O_NONBLOCK` avoids blocking forever on a FIFO before the type check.
+    let fd = unsafe { open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0) };
     if fd < 0 {
         return (-1isize) as nl_catd;
     }
     let mut st = stat::default();
     // SAFETY: `fd` is open and `st` is writable.
-    if unsafe { fstat(fd, &mut st) } < 0 || st.st_size < 12 {
+    if unsafe { fstat(fd, &mut st) } < 0
+        || (st.st_mode & crate::sys::stat::S_IFMT) != crate::sys::stat::S_IFREG
+        || st.st_size < 12
+    {
         // SAFETY: `fd` is open.
         unsafe { close(fd) };
         set_errno(EINVAL);
+        return (-1isize) as nl_catd;
+    }
+    // Cap catalog maps to avoid unbounded mmap of a huge/special file.
+    const CAT_MAX: i64 = 16 * 1024 * 1024;
+    if st.st_size > CAT_MAX {
+        // SAFETY: `fd` is open.
+        unsafe { close(fd) };
+        set_errno(ENOMEM);
         return (-1isize) as nl_catd;
     }
     let sz = st.st_size as usize;

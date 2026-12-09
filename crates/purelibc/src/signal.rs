@@ -19,9 +19,9 @@ pub use purelibc_core::signal::{
     SS_DISABLE, SS_ONSTACK, TRAP_BRKPT, TRAP_TRACE, mcontext_t, ucontext_t,
 };
 use purelibc_core::signal::{
-    format_signal_text, mask_for_procmask, sigaddset_safe, sigdelset_safe, sigemptyset_safe,
-    sigfillset_safe, sigismember_safe, sigset_and, sigset_from_old_mask, sigset_is_empty,
-    sigset_old_mask, sigset_or, sigset_raw_bit, valid_user_signal,
+    INTERNAL_SIG_MASK, format_signal_text, mask_for_procmask, sigaddset_safe, sigdelset_safe,
+    sigemptyset_safe, sigfillset_safe, sigismember_safe, sigset_and, sigset_from_old_mask,
+    sigset_is_empty, sigset_old_mask, sigset_or, sigset_raw_bit, valid_user_signal,
 };
 pub use purelibc_core::types::{SigevThread, SigevUn, sigevent, sigval};
 
@@ -481,6 +481,17 @@ pub unsafe extern "C" fn sigpending(set: *mut sigset_t) -> c_int {
     rc
 }
 
+/// Kernel `sigset_t` word with libc-internal signals cleared (glibc strips
+/// `SIGCANCEL` / `SIGSETXID` from temporary masks so `set*id` cannot be blocked).
+#[inline]
+pub(crate) fn kernel_sigmask_stripped(set: *const sigset_t) -> Option<u64> {
+    if set.is_null() {
+        return None;
+    }
+    // SAFETY: `set` is non-null and readable for one `sigset_t`.
+    Some(unsafe { (*set).__val[0] } & !INTERNAL_SIG_MASK)
+}
+
 /// Replaces the signal mask temporarily and waits for a signal (`sigsuspend(2)`).
 ///
 /// # Safety
@@ -488,12 +499,10 @@ pub unsafe extern "C" fn sigpending(set: *mut sigset_t) -> c_int {
 /// `mask` must point to a readable `sigset_t`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn sigsuspend(mask: *const sigset_t) -> c_int {
-    if mask.is_null() {
+    let Some(kmask) = kernel_sigmask_stripped(mask) else {
         set_errno(EFAULT);
         return -1;
-    }
-    // SAFETY: `mask` is non-null and readable.
-    let kmask: u64 = unsafe { (*mask).__val[0] };
+    };
     // SAFETY: `kmask` is a valid 8-byte kernel sigset buffer.
     let raw = unsafe {
         crate::pthread::syscall_cp(
@@ -524,8 +533,9 @@ pub unsafe extern "C" fn sigtimedwait(
         set_errno(EINVAL);
         return -1;
     }
-    // SAFETY: `set` is non-null and readable.
-    let kset: u64 = unsafe { (*set).__val[0] };
+    // SAFETY: `set` is non-null and readable. Strip libc-internal signals so a
+    // wait cannot dequeue SIGCANCEL / SIGSETXID (glibc `INTERNAL_SYSCALL` mask).
+    let kset: u64 = unsafe { (*set).__val[0] } & !purelibc_core::signal::INTERNAL_SIG_MASK;
     // SAFETY: kernel reads 8 bytes from `kset`, checks `info` and `timeout`.
     let raw = unsafe {
         crate::pthread::syscall_cp(
@@ -657,6 +667,12 @@ pub(crate) fn raise_direct(sig: c_int) -> c_int {
 /// Sends `sig` to the calling thread (`raise(3)`); handlers run before it returns.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn raise(sig: c_int) -> c_int {
+    // Signal 0 is the POSIX existence check. Reject libc-internal signals so
+    // `raise(SIGSETXID)` cannot desync setxid.
+    if sig != 0 && !valid_user_signal(sig) {
+        set_errno(EINVAL);
+        return -1;
+    }
     match raise_direct(sig) {
         0 => 0,
         err => {
@@ -1107,6 +1123,11 @@ pub extern "C" fn sigqueue(pid: pid_t, sig: c_int, value: sigval) -> c_int {
 /// Sends signal `sig` to thread `tid` (`tkill(2)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tkill(tid: pid_t, sig: c_int) -> c_int {
+    // Signal 0: existence check. Block libc-internal signals (setxid/cancel).
+    if sig != 0 && !valid_user_signal(sig) {
+        set_errno(EINVAL);
+        return -1;
+    }
     // SAFETY: `tkill` takes scalar integer arguments.
     crate::ret_c_int(unsafe { syscall2(nr::TKILL, tid as isize as usize, sig as usize) })
 }
@@ -1114,6 +1135,10 @@ pub extern "C" fn tkill(tid: pid_t, sig: c_int) -> c_int {
 /// Sends signal `sig` to thread `tid` in thread group `tgid` (`tgkill(2)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tgkill(tgid: pid_t, tid: pid_t, sig: c_int) -> c_int {
+    if sig != 0 && !valid_user_signal(sig) {
+        set_errno(EINVAL);
+        return -1;
+    }
     // SAFETY: `tgkill` takes scalar integer arguments.
     crate::ret_c_int(unsafe {
         syscall3(

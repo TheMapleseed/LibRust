@@ -69,6 +69,11 @@ pub unsafe extern "C" fn epoll_pwait(
     timeout: c_int,
     sigmask: *const sigset_t,
 ) -> c_int {
+    // Strip libc-internal signals so a temporary mask cannot block `SIGSETXID`.
+    let stripped = crate::signal::kernel_sigmask_stripped(sigmask);
+    let mask_ptr = stripped
+        .as_ref()
+        .map_or(0, |m| core::ptr::from_ref(m) as usize);
     // SAFETY: matches Linux `epoll_pwait(2)` ABI (`sigsetsize = 8`).
     let raw = unsafe {
         syscall6(
@@ -77,7 +82,7 @@ pub unsafe extern "C" fn epoll_pwait(
             events as usize,
             maxevents as usize,
             timeout as usize,
-            sigmask as usize,
+            mask_ptr,
             core::mem::size_of::<u64>(),
         )
     };
@@ -114,6 +119,10 @@ pub unsafe extern "C" fn epoll_pwait2(
     timeout: *const timespec,
     sigmask: *const sigset_t,
 ) -> c_int {
+    let stripped = crate::signal::kernel_sigmask_stripped(sigmask);
+    let mask_ptr = stripped
+        .as_ref()
+        .map_or(0, |m| core::ptr::from_ref(m) as usize);
     // SAFETY: matches Linux `epoll_pwait2(2)` ABI (`sigsetsize = 8`).
     let raw = unsafe {
         syscall6(
@@ -122,7 +131,7 @@ pub unsafe extern "C" fn epoll_pwait2(
             events as usize,
             maxevents as usize,
             timeout as usize,
-            sigmask as usize,
+            mask_ptr,
             core::mem::size_of::<u64>(),
         )
     };

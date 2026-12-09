@@ -64,7 +64,7 @@ use crate::sync::SpinLock;
 use crate::sys::mman::{MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE};
 use crate::time::{CLOCK_MONOTONIC, CLOCK_REALTIME};
 use crate::types::{clockid_t, pid_t, siginfo_t, size_t, timespec};
-use purelibc_core::signal::{SI_TKILL, SIGCANCEL, SIGSETXID};
+use purelibc_core::signal::{INTERNAL_SIG_MASK, SI_TKILL, SIGCANCEL, SIGSETXID};
 
 const JOINABLE: i32 = 0;
 const DETACHED: i32 = 1;
@@ -786,6 +786,9 @@ struct XidCommand {
     pending: AtomicI32,
     /// First outcome (`0` or an errno), `-1` before any thread reported.
     error: AtomicI32,
+    /// Even = stable command words; odd = teardown in progress (handlers must
+    /// not apply a torn `nr`/`ids` snapshot).
+    seq: AtomicUsize,
 }
 
 static XID_COMMAND: XidCommand = XidCommand {
@@ -793,7 +796,50 @@ static XID_COMMAND: XidCommand = XidCommand {
     ids: [const { AtomicUsize::new(0) }; 3],
     pending: AtomicI32::new(0),
     error: AtomicI32::new(-1),
+    seq: AtomicUsize::new(0),
 };
+
+/// Per-tid orphan `SIGSETXID` tickets. A process-wide counter was stealable by
+/// any TCB-less delivery; only the signaled tid may claim its own slot.
+const ORPHAN_TICKET_SLOTS: usize = 512;
+static ORPHAN_TICKETS: [AtomicI32; ORPHAN_TICKET_SLOTS] =
+    [const { AtomicI32::new(0) }; ORPHAN_TICKET_SLOTS];
+
+fn orphan_ticket_issue(tid: c_int) -> bool {
+    if tid <= 0 {
+        return false;
+    }
+    for slot in &ORPHAN_TICKETS {
+        if slot
+            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn orphan_ticket_claim(tid: c_int) -> bool {
+    if tid <= 0 {
+        return false;
+    }
+    for slot in &ORPHAN_TICKETS {
+        if slot
+            .compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn orphan_tickets_clear() {
+    for slot in &ORPHAN_TICKETS {
+        slot.store(0, Ordering::Release);
+    }
+}
 
 /// Shares [`CREATE_GATE`] for the lifetime of one `pthread_create`.
 struct CreateGateShared;
@@ -854,22 +900,39 @@ fn setxid_record_error(err: i32) {
     }
 }
 
-fn run_xid_command() -> i32 {
+fn run_xid_command() -> Option<i32> {
+    // Snapshot under an even `seq` so teardown cannot tear `nr`/`ids` into
+    // something like `setuid(0)` after a successful privilege drop.
+    let seq = XID_COMMAND.seq.load(Ordering::Acquire);
+    if seq & 1 != 0 {
+        return None;
+    }
     let ids = &XID_COMMAND.ids;
+    let nr = XID_COMMAND.nr.load(Ordering::Acquire);
+    if nr == 0 {
+        return None;
+    }
+    let a = ids[0].load(Ordering::Acquire);
+    let b = ids[1].load(Ordering::Acquire);
+    let c = ids[2].load(Ordering::Acquire);
+    if XID_COMMAND.seq.load(Ordering::Acquire) != seq
+        || XID_COMMAND.nr.load(Ordering::Acquire) != nr
+    {
+        return None;
+    }
     // SAFETY: the broadcaster stored a credential syscall number and its
     // integer arguments; none of them is a pointer except for `setgroups`,
     // whose list the broadcaster keeps alive until every handler finished.
-    let raw = unsafe {
-        syscall3(
-            XID_COMMAND.nr.load(Ordering::Acquire),
-            ids[0].load(Ordering::Acquire),
-            ids[1].load(Ordering::Acquire),
-            ids[2].load(Ordering::Acquire),
-        )
-    };
-    match decode(raw) {
+    let raw = unsafe { syscall3(nr, a, b, c) };
+    Some(match decode(raw) {
         Ok(_) => 0,
         Err(e) => e.0,
+    })
+}
+
+fn setxid_ack_pending() {
+    if XID_COMMAND.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+        futex_wake(&XID_COMMAND.pending, 1);
     }
 }
 
@@ -877,17 +940,31 @@ unsafe extern "C" fn sigsetxid_handler(sig: c_int, info: *mut siginfo_t, _uctx: 
     if !internal_signal_from_self(sig, info, SIGSETXID) {
         return;
     }
-    setxid_record_error(run_xid_command());
+    // Idle / cleared broadcast: ignore rogue same-process `tgkill` of signal 33.
+    if XID_COMMAND.nr.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let rec_ptr = current_thread_record_signal_safe();
     if !rec_ptr.is_null() {
         // SAFETY: the calling thread's record outlives its own handler.
         let rec = unsafe { &*rec_ptr };
-        rec.xid_state.fetch_and(!XID_MARKED, Ordering::AcqRel);
+        let prev = rec.xid_state.fetch_and(!XID_MARKED, Ordering::AcqRel);
+        if prev & XID_MARKED == 0 {
+            // Not marked for this broadcast (duplicate / rogue delivery).
+            return;
+        }
         futex_wake(&rec.xid_state, 1);
+    } else {
+        // Foreign / raw-`clone` task: claim *this* tid's ticket only.
+        let tid = crate::unistd::gettid();
+        if !orphan_ticket_claim(tid) {
+            return;
+        }
     }
-    if XID_COMMAND.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-        futex_wake(&XID_COMMAND.pending, 1);
+    if let Some(err) = run_xid_command() {
+        setxid_record_error(err);
     }
+    setxid_ack_pending();
 }
 
 fn ensure_setxid_handler() {
@@ -1019,21 +1096,34 @@ fn setxid_signal_thread(rec: &ThreadRecord, pid: c_int) -> Result<bool, ()> {
             if XID_COMMAND.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
                 futex_wake(&XID_COMMAND.pending, 1);
             }
-            if e.0 == EAGAIN { Err(()) } else { Ok(false) }
+            if e.0 == EAGAIN {
+                Err(())
+            } else if e.0 == ESRCH {
+                Ok(false)
+            } else {
+                // Live registered sibling rejected the signal (e.g. EPERM) —
+                // continuing would leave mixed credentials after `direct()`.
+                crate::stdlib::abort();
+            }
         }
     }
 }
 
 /// Signals a kernel task that is not in the pthread registry (raw `clone` /
 /// foreign runtime). The shared `SIGSETXID` handler still runs the credential
-/// syscall; `pending` accounts for the reply.
+/// syscall; `pending` plus a per-tid orphan ticket account for the reply.
 fn setxid_signal_orphan(pid: c_int, tid: c_int) -> Result<bool, ()> {
+    if !orphan_ticket_issue(tid) {
+        // Ticket table exhausted — fail closed rather than signal without a claim.
+        crate::stdlib::abort();
+    }
     XID_COMMAND.pending.fetch_add(1, Ordering::AcqRel);
     // SAFETY: `tgkill` takes no pointer arguments.
     let raw = unsafe { syscall3(nr::TGKILL, pid as usize, tid as usize, SIGSETXID as usize) };
     match decode(raw) {
         Ok(_) => Ok(true),
         Err(e) => {
+            let _ = orphan_ticket_claim(tid);
             if XID_COMMAND.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
                 futex_wake(&XID_COMMAND.pending, 1);
             }
@@ -1099,7 +1189,10 @@ fn for_each_kernel_tid(mut f: impl FnMut(c_int)) -> bool {
         while off + 19 < n {
             let reclen = usize::from(u16::from_ne_bytes([buf[off + 16], buf[off + 17]]));
             if reclen == 0 || off + reclen > n {
-                break;
+                // Truncated/corrupt dent — refuse to claim a complete task list.
+                // SAFETY: `dirfd` was opened above for this listing.
+                let _ = unsafe { syscall1(nr::CLOSE, dirfd as usize) };
+                return false;
             }
             let name_start = off + 19;
             let name_end = off + reclen;
@@ -1260,13 +1353,82 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
                 tid != 0 && p != 0 && !core::ptr::eq(p as *mut ThreadRecord, me)
             });
         if only_me {
+            let me_tid = crate::unistd::gettid();
             let mut kernel_tasks = 0usize;
-            let listed = for_each_kernel_tid(|_| kernel_tasks += 1);
-            if listed && kernel_tasks <= 1 {
-                return crate::ret_c_int(direct());
-            }
-            if listed && kernel_tasks > 1 {
+            let mut saw_me = false;
+            let listed = for_each_kernel_tid(|tid| {
+                kernel_tasks += 1;
+                if tid == me_tid {
+                    saw_me = true;
+                }
+            });
+            if listed && kernel_tasks == 1 && saw_me {
+                // Confirm scan: a raw `clone` may have landed between the first
+                // count and `direct()`. Require exactly this tid again.
+                let mut confirm = 0usize;
+                let mut confirm_me = false;
+                let listed2 = for_each_kernel_tid(|tid| {
+                    confirm += 1;
+                    if tid == me_tid {
+                        confirm_me = true;
+                    }
+                });
+                if listed2 && confirm == 1 && confirm_me {
+                    // Last-chance scan immediately before `direct()`.
+                    let mut last = 0usize;
+                    let mut last_me = false;
+                    let listed3 = for_each_kernel_tid(|tid| {
+                        last += 1;
+                        if tid == me_tid {
+                            last_me = true;
+                        }
+                    });
+                    if listed3 && last == 1 && last_me {
+                        // Block signals so a handler on this thread cannot
+                        // `clone` between the final census and `direct()`.
+                        let oldmask = crate::signal::block_all_signals_raw();
+                        let mut last2 = 0usize;
+                        let mut last2_me = false;
+                        let listed4 = for_each_kernel_tid(|tid| {
+                            last2 += 1;
+                            if tid == me_tid {
+                                last2_me = true;
+                            }
+                        });
+                        if listed4 && last2 == 1 && last2_me {
+                            let raw = direct();
+                            crate::signal::set_signal_mask_raw(oldmask);
+                            return crate::ret_c_int(raw);
+                        }
+                        crate::signal::set_signal_mask_raw(oldmask);
+                        if !listed4 || last2 == 0 {
+                            crate::errno::set_errno(EAGAIN);
+                            return -1;
+                        }
+                        // Sibling under the blocked window — fall through to broadcast.
+                    }
+                    if !listed3 || last == 0 {
+                        crate::errno::set_errno(EAGAIN);
+                        return -1;
+                    }
+                    // Sibling appeared — fall through to the broadcast path.
+                }
+                if !listed2 {
+                    crate::errno::set_errno(EAGAIN);
+                    return -1;
+                }
+                // Empty listing, wrong tid, or sibling — fall through / retry.
+                if confirm == 0 {
+                    crate::errno::set_errno(EAGAIN);
+                    return -1;
+                }
+                // Sibling appeared — fall through to the broadcast path.
+            } else if listed && kernel_tasks > 1 {
                 // Fall through to the broadcast path for foreign siblings.
+            } else if listed && (kernel_tasks == 0 || !saw_me) {
+                // Empty or foreign-only listing cannot prove single-threaded.
+                crate::errno::set_errno(EAGAIN);
+                return -1;
             } else if !listed {
                 // No `/proc`: cannot prove absence of raw-`clone` siblings.
                 // Same fail-closed policy as the multi-thread preflight below.
@@ -1291,12 +1453,17 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
     let reg = REGISTRY.lock();
     let pid = crate::unistd::getpid();
 
-    XID_COMMAND.nr.store(nr, Ordering::Release);
+    // Publish a stable (even-seq) command before any sibling is signaled.
+    if XID_COMMAND.seq.load(Ordering::Acquire) & 1 != 0 {
+        XID_COMMAND.seq.fetch_add(1, Ordering::Release);
+    }
     for (slot, id) in XID_COMMAND.ids.iter().zip(ids) {
         slot.store(id, Ordering::Release);
     }
     XID_COMMAND.error.store(-1, Ordering::Release);
     XID_COMMAND.pending.store(0, Ordering::Release);
+    orphan_tickets_clear();
+    XID_COMMAND.nr.store(nr, Ordering::Release);
 
     for_each_other_thread(&reg, me, |rec| {
         let mut state = rec.xid_state.load(Ordering::Acquire);
@@ -1447,12 +1614,38 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
         }
     });
 
+    // Immediate pre-`direct()` confirm under a full signal block so a handler
+    // on this thread cannot `clone` in the window; unknown tids still abort.
+    let oldmask = crate::signal::block_all_signals_raw();
+    {
+        let mut born = false;
+        let confirm = for_each_kernel_tid(|tid| {
+            if setxid_tid_known(&reg, me, tid) {
+                return;
+            }
+            born = true;
+        });
+        if !confirm || born {
+            crate::signal::set_signal_mask_raw(oldmask);
+            crate::stdlib::abort();
+        }
+    }
+
     let raw = direct();
+    crate::signal::set_signal_mask_raw(oldmask);
     let err = match decode(raw) {
         Ok(_) => 0,
         Err(e) => e.0,
     };
     setxid_record_error(err);
+    // Odd seq → handlers must not apply a torn snapshot; then scrub words.
+    XID_COMMAND.seq.fetch_add(1, Ordering::Release);
+    XID_COMMAND.nr.store(0, Ordering::Release);
+    for slot in &XID_COMMAND.ids {
+        slot.store(0, Ordering::Release);
+    }
+    orphan_tickets_clear();
+    XID_COMMAND.seq.fetch_add(1, Ordering::Release);
     drop(reg);
     crate::ret_c_int(raw)
 }
@@ -1884,13 +2077,27 @@ unsafe extern "C" fn thread_trampoline(arg: *mut c_void) -> ! {
     if rec.start_sigmask_set {
         // Linux `rt_sigprocmask` requires `sizeof(kernel_sigset_t)` (== 8), not
         // the userspace `[u64; 16]` footprint — a larger size returns `EINVAL`
-        // and the attr mask would never install.
+        // and the attr mask would never install. Attr masks strip internals, so
+        // this also unblocks `SIGSETXID` after `bind_self_record` above.
         // SAFETY: kernel reads 8 bytes from the start of `start_sigmask`.
         let _ = unsafe {
             syscall4(
                 nr::RT_SIGPROCMASK,
                 crate::signal::SIG_SETMASK as usize,
                 (&raw const rec.start_sigmask) as usize,
+                0,
+                core::mem::size_of::<u64>(),
+            )
+        };
+    } else {
+        // Inherited clone mask blocked internals; unblock now that TLS is bound.
+        let unblock = INTERNAL_SIG_MASK;
+        // SAFETY: 8-byte kernel sigset.
+        let _ = unsafe {
+            syscall4(
+                nr::RT_SIGPROCMASK,
+                crate::signal::SIG_UNBLOCK as usize,
+                (&raw const unblock) as usize,
                 0,
                 core::mem::size_of::<u64>(),
             )
@@ -3004,6 +3211,20 @@ pub unsafe extern "C" fn pthread_create(
     // SAFETY: `rec` stays alive until joined/retired.
     let tid_ptr = unsafe { (*rec).tid_futex.as_ptr() };
     ACTIVE_THREAD_COUNT.fetch_add(1, Ordering::AcqRel);
+    // Inherit a mask with libc-internal signals blocked so a concurrent
+    // `set*id` cannot deliver `SIGSETXID` before `bind_self_record`.
+    let mut parent_mask = 0u64;
+    let block_internal = INTERNAL_SIG_MASK;
+    // SAFETY: kernel reads/writes 8-byte `kernel_sigset_t` words.
+    let _ = unsafe {
+        syscall4(
+            nr::RT_SIGPROCMASK,
+            crate::signal::SIG_BLOCK as usize,
+            (&raw const block_internal) as usize,
+            (&raw mut parent_mask) as usize,
+            core::mem::size_of::<u64>(),
+        )
+    };
     // SAFETY: `stack_top` has writable bytes; `tid_ptr` stays valid until exit; `thread_trampoline` never returns.
     // The child receives `rec` via the trampoline argument (not `*thread`).
     let raw = unsafe {
@@ -3015,6 +3236,16 @@ pub unsafe extern "C" fn pthread_create(
             tls.tp,
             thread_trampoline,
             rec.cast(),
+        )
+    };
+    // SAFETY: restore the parent's prior mask (child keeps the blocked copy).
+    let _ = unsafe {
+        syscall4(
+            nr::RT_SIGPROCMASK,
+            crate::signal::SIG_SETMASK as usize,
+            (&raw const parent_mask) as usize,
+            0,
+            core::mem::size_of::<u64>(),
         )
     };
     match decode(raw) {
@@ -3343,6 +3574,11 @@ pub unsafe extern "C" fn pthread_sigmask(
 /// Sends signal `sig` to `thread`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn pthread_kill(thread: pthread_t, sig: c_int) -> c_int {
+    // Signal 0 is the POSIX existence check. Reject libc-internal signals
+    // (SIGCANCEL / SIGSETXID) so apps cannot drive the setxid barrier.
+    if sig != 0 && !purelibc_core::signal::valid_user_signal(sig) {
+        return EINVAL;
+    }
     if thread == pthread_self() {
         return crate::signal::raise_direct(sig);
     }

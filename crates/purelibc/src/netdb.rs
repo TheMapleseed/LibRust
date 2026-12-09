@@ -629,6 +629,7 @@ fn query_dns_nameservers(
 
     let mut any_nxdomain = false;
     let mut any_fail = false;
+    let mut any_again = false;
     // Fan out across the configured nameserver list (capped at
     // `MAX_DNS_NAMESERVERS`); each NS does ≤2 UDP attempts at ≤1.2s plus
     // optional TCP.
@@ -653,9 +654,12 @@ fn query_dns_nameservers(
                 Err(EAI_NONAME) => {
                     any_nxdomain = true;
                 }
-                Err(_) => {
+                Err(e) => {
                     any_fail = true;
                     got_transport_fail = true;
+                    if e == EAI_AGAIN {
+                        any_again = true;
+                    }
                 }
             }
         }
@@ -679,16 +683,19 @@ fn query_dns_nameservers(
                 Err(EAI_NONAME) => {
                     any_nxdomain = true;
                 }
-                Err(_) => {
+                Err(e) => {
                     any_fail = true;
                     got_transport_fail = true;
+                    if e == EAI_AGAIN {
+                        any_again = true;
+                    }
                 }
             }
         }
-        // Authoritative NXDOMAIN wins over a sibling QTYPE RRset from this NS
-        // (do not return success with AAAA after A said the name does not exist).
-        if any_nxdomain {
-            *out_len = 0;
+        // Authoritative NXDOMAIN with no addresses → name does not exist,
+        // unless this NS or an earlier one only failed in transport (keep
+        // walking so a timeout is not negative-cached as NXDOMAIN).
+        if any_nxdomain && *out_len == 0 && !got_transport_fail && !any_again && !any_fail {
             *canon_len = 0;
             return EAI_NONAME;
         }
@@ -703,10 +710,14 @@ fn query_dns_nameservers(
         }
     }
 
-    if any_nxdomain {
-        EAI_NONAME
+    // Transport failure beats a sticky sibling NXDOMAIN so callers (and
+    // `[TRYAGAIN=return]`) see temporary errors instead of a forged not-found.
+    if any_again {
+        EAI_AGAIN
     } else if any_fail {
         EAI_FAIL
+    } else if any_nxdomain {
+        EAI_NONAME
     } else {
         EAI_AGAIN
     }
@@ -1056,15 +1067,18 @@ pub unsafe extern "C" fn getaddrinfo(
                                     {
                                         canon_len = n;
                                     }
+                                    if addr_cnt == 0 && nss_ent.stop_on_notfound {
+                                        break;
+                                    }
                                 } else {
                                     // Hosts file unreadable/oversized is UNAVAIL.
-                                    // Do not soft-continue to DNS: pinned names
-                                    // must not be answered by an attacker-controlled
-                                    // resolver when we could not consult the pin file.
-                                    return EAI_AGAIN;
-                                }
-                                if addr_cnt == 0 && nss_ent.stop_on_notfound {
-                                    break;
+                                    // Honor nsswitch: `[UNAVAIL=return]` stops here;
+                                    // default `continue` still reaches DNS.
+                                    // Do not treat UNAVAIL as NOTFOUND.
+                                    if nss_ent.stop_on_unavail {
+                                        return EAI_AGAIN;
+                                    }
+                                    soft_nss_unavail = true;
                                 }
                                 if addr_cnt != 0 {
                                     continue_on_success = nss_ent.continue_on_success;

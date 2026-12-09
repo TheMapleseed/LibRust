@@ -284,7 +284,13 @@ fn read_tz_file(path: &[u8]) -> Option<(*mut u8, usize)> {
     } else if crate::secure::is_secure_execution() {
         const PREFIX: &[u8] = b"/usr/share/zoneinfo/";
         let rel = path.strip_prefix(PREFIX)?;
-        if rel.is_empty() || rel.contains(&0) {
+        // Reject absolute or `..` relative components so the `openat2` ENOSYS
+        // fallback (`openat` + `O_NOFOLLOW`) cannot ignore the zoneinfo dirfd.
+        if rel.is_empty()
+            || rel.contains(&0)
+            || rel.starts_with(b"/")
+            || rel.split(|&b| b == b'/').any(|c| c == b".." || c.is_empty())
+        {
             return None;
         }
         let mut rel_buf = [0u8; 512];

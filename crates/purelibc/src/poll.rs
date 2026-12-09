@@ -33,6 +33,11 @@ pub unsafe extern "C" fn ppoll(
     let ts_ptr = local_ts
         .as_mut()
         .map_or(0, |t| core::ptr::from_mut(t) as usize);
+    // Strip libc-internal signals so a temporary mask cannot block `SIGSETXID`.
+    let stripped = crate::signal::kernel_sigmask_stripped(sigmask);
+    let mask_ptr = stripped
+        .as_ref()
+        .map_or(0, |m| core::ptr::from_ref(m) as usize);
     // SAFETY: pointers and lengths match the Linux `ppoll(2)` ABI (`sigsetsize = 8`).
     let raw = unsafe {
         crate::pthread::syscall_cp(
@@ -40,7 +45,7 @@ pub unsafe extern "C" fn ppoll(
             fds as usize,
             nfds as usize,
             ts_ptr,
-            sigmask as usize,
+            mask_ptr,
             core::mem::size_of::<u64>(),
             0,
         )

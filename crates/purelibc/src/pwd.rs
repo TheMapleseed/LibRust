@@ -50,6 +50,23 @@ fn read_passwd_db() -> Result<OwnedBytes, c_int> {
 }
 
 fn fill_passwd_buf(entry: &PasswdEntry<'_>, pwd: &mut passwd, buf: &mut [u8]) -> Result<(), c_int> {
+    // Preflight so a later `[SUCCESS=continue]` ERANGE cannot partially
+    // overwrite a prior hit already stored in `buf`.
+    let need = entry
+        .name
+        .len()
+        .saturating_add(1)
+        .saturating_add(entry.passwd.len())
+        .saturating_add(1)
+        .saturating_add(entry.gecos.len())
+        .saturating_add(1)
+        .saturating_add(entry.dir.len())
+        .saturating_add(1)
+        .saturating_add(entry.shell.len())
+        .saturating_add(1);
+    if need > buf.len() {
+        return Err(ERANGE);
+    }
     let mut off = 0usize;
     let name_off = pack_cstr_into(buf, &mut off, entry.name)?;
     let pw_off = pack_cstr_into(buf, &mut off, entry.passwd)?;
@@ -147,13 +164,19 @@ unsafe fn lookup_passwd_r(
                         }
                     }
                     Err(err) => {
-                        // Buffer too small must surface immediately so callers
-                        // can grow the buffer (`getpw*_r` protocol).
+                        // Buffer too small: surface immediately unless a prior
+                        // source already stored a hit under `[SUCCESS=continue]`.
                         if err == ERANGE {
+                            if found {
+                                break;
+                            }
                             return ERANGE;
                         }
                         last_unavail = err;
                         if err == crate::errno::EAGAIN && entry.stop_on_tryagain {
+                            if found {
+                                break;
+                            }
                             return err;
                         }
                         // After a prior hit with `[SUCCESS=continue]`, keep it.
@@ -388,11 +411,39 @@ pub extern "C" fn endpwent() {
     setpwent();
 }
 
+fn passwd_files_configured() -> Result<bool, c_int> {
+    let mut sources = [purelibc_core::nsswitch::NssEntry {
+        source: purelibc_core::nsswitch::NssSource::Files,
+        stop_on_unavail: false,
+        stop_on_notfound: false,
+        stop_on_tryagain: false,
+        continue_on_success: false,
+    }; purelibc_core::nsswitch::MAX_NSS_SOURCES];
+    let nsrc = crate::nss::passwd_sources(&mut sources);
+    if nsrc == 0 {
+        return Err(ENOSYS);
+    }
+    Ok(sources.iter().take(nsrc).any(|e| {
+        matches!(
+            e.source,
+            purelibc_core::nsswitch::NssSource::Files | purelibc_core::nsswitch::NssSource::Compat
+        )
+    }))
+}
+
 /// Reads next valid entry from `/etc/passwd` (`getpwent(3)`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn getpwent() -> *mut passwd {
     // Cancellation must stay disabled while `PW_LOCK` is held across I/O.
     let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&PW_LOCK);
+    match passwd_files_configured() {
+        Ok(true) => {}
+        Ok(false) => return null_mut(),
+        Err(err) => {
+            set_errno(err);
+            return null_mut();
+        }
+    }
     let file = match read_passwd_db() {
         Ok(f) => f,
         Err(err) => {
@@ -445,6 +496,11 @@ pub unsafe extern "C" fn getpwent_r(
     // SAFETY: `result` writable.
     unsafe { *result = null_mut() };
     let (_cancel, _guard) = crate::pthread::cancel_safe_lock(&PW_LOCK);
+    match passwd_files_configured() {
+        Ok(true) => {}
+        Ok(false) => return 0,
+        Err(err) => return err,
+    }
     let file = match read_passwd_db() {
         Ok(f) => f,
         Err(err) => return err,

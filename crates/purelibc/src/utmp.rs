@@ -4,8 +4,9 @@ use core::ffi::{CStr, c_char, c_int, c_short};
 use core::ptr::{copy_nonoverlapping, null_mut};
 
 use crate::errno::{EINVAL, set_errno};
-use crate::fcntl::{O_APPEND, O_CLOEXEC, O_CREAT, O_WRONLY, open};
+use crate::fcntl::{O_APPEND, O_CLOEXEC, O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_WRONLY, open};
 use crate::types::timeval;
+use crate::sys::stat::{S_IFMT, S_IFREG, fstat};
 use crate::unistd::{close, getpid, write};
 use crate::utmpx::{
     DEAD_PROCESS, USER_PROCESS, endutxent, getutxent, getutxid, getutxline, pututxline, setutxent,
@@ -48,8 +49,21 @@ pub unsafe extern "C" fn updwtmp(wtmp_file: *const c_char, ut: *const utmp) {
         return;
     }
     // SAFETY: pathname is NUL-terminated.
-    let fd = unsafe { open(wtmp_file, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644) };
+    let fd = unsafe {
+        open(
+            wtmp_file,
+            O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+            0o644,
+        )
+    };
     if fd < 0 {
+        return;
+    }
+    let mut st = crate::types::stat::default();
+    // SAFETY: `fd` is open; `st` is writable.
+    if unsafe { fstat(fd, &raw mut st) } != 0 || (st.st_mode & S_IFMT) != S_IFREG {
+        // SAFETY: `fd` opened above.
+        unsafe { close(fd) };
         return;
     }
     let rec_sz = core::mem::size_of::<utmp>();

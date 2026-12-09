@@ -100,15 +100,15 @@ pub unsafe extern "C" fn pselect(
     let ts_ptr = local_ts
         .as_mut()
         .map_or(0, |t| core::ptr::from_mut(t) as usize);
-    let sig_arg = PselectSigMask {
-        ss: sigmask as usize,
+    // Strip libc-internal signals so a temporary mask cannot block `SIGSETXID`.
+    let mut stripped_word = crate::signal::kernel_sigmask_stripped(sigmask);
+    let sig_arg = stripped_word.as_mut().map(|ss| PselectSigMask {
+        ss: core::ptr::from_mut(ss) as usize,
         ss_len: core::mem::size_of::<u64>(),
-    };
-    let sig_ptr = if sigmask.is_null() {
-        0
-    } else {
-        core::ptr::from_ref(&sig_arg) as usize
-    };
+    });
+    let sig_ptr = sig_arg
+        .as_ref()
+        .map_or(0, |a| core::ptr::from_ref(a) as usize);
     // SAFETY: pointers and `PselectSigMask` match Linux `pselect6(2)` ABI.
     let raw = unsafe {
         crate::pthread::syscall_cp(

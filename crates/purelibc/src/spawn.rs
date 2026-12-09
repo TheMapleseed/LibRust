@@ -805,28 +805,6 @@ fn raw_close(fd: c_int) -> isize {
     unsafe { syscall1(nr::CLOSE, fd as usize) }
 }
 
-/// `RLIMIT_NOFILE`'s soft limit, or 0 when it cannot be read.
-fn nofile_limit(errno: &mut ChildErrno) -> u64 {
-    let mut lim = rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: the kernel writes one `rlimit` into `lim`.
-    let raw = unsafe {
-        syscall4(
-            nr::PRLIMIT64,
-            0,
-            RLIMIT_NOFILE as usize,
-            0,
-            (&raw mut lim) as usize,
-        )
-    };
-    match errno.check(raw) {
-        Ok(_) => lim.rlim_cur,
-        Err(()) => 0,
-    }
-}
-
 /// Sets `FD_CLOEXEC` on every open descriptor listed in `/proc/self/fd`,
 /// except the spawn error-report pipe. Fails closed if the listing cannot be
 /// opened or any `F_SETFD` fails.
@@ -843,19 +821,13 @@ fn mark_cloexec_via_procfd(report: c_int, errno: &mut ChildErrno) -> Result<(), 
     }) {
         Ok(fd) => fd as c_int,
         Err(e) => {
-            // No `/proc`: fall back to a dense walk up to max(rlim_cur, 1024).
-            let mut limit = nofile_limit(errno);
-            if limit == 0 {
-                limit = 1024;
-            }
-            // Prefer the hard ceiling when available so SCM_RIGHTS FDs above the
-            // soft limit are still marked.
+            // No `/proc`: fall back to a dense walk up to the hard ceiling.
             let mut lim = rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
             // SAFETY: kernel writes one `rlimit`.
-            if unsafe {
+            let got = unsafe {
                 syscall4(
                     nr::PRLIMIT64,
                     0,
@@ -863,19 +835,46 @@ fn mark_cloexec_via_procfd(report: c_int, errno: &mut ChildErrno) -> Result<(), 
                     0,
                     (&raw mut lim) as usize,
                 )
-            } >= 0
-                && lim.rlim_max > limit
-                && lim.rlim_max != u64::MAX
-            {
+            };
+            if got < 0 {
+                // Cannot bound the walk — refuse rather than claim CLOEXEC_DEFAULT.
+                errno.0 = ENOSYS;
+                let _ = e;
+                return Err(());
+            }
+            if lim.rlim_cur == u64::MAX || lim.rlim_max == u64::MAX {
+                errno.0 = ENOSYS;
+                let _ = e;
+                return Err(());
+            }
+            let mut limit = lim.rlim_cur.max(1024);
+            if lim.rlim_max > limit {
                 limit = lim.rlim_max;
             }
             let _ = e;
-            return mark_cloexec_dense(
-                0,
-                limit.min(c_int::MAX as u64) as c_int,
-                report,
-                errno,
-            );
+            let until = limit.min(c_int::MAX as u64) as c_int;
+            mark_cloexec_dense(0, until, report, errno)?;
+            // Descriptors already open above a lowered `RLIMIT_NOFILE` hard
+            // ceiling are invisible to the dense walk — mark them via
+            // `close_range`, or refuse to claim `CLOEXEC_DEFAULT`.
+            const CLOSE_RANGE_CLOEXEC: usize = 1 << 2;
+            // SAFETY: `close_range` takes no pointer arguments.
+            let cr = unsafe {
+                syscall3(
+                    nr::CLOSE_RANGE,
+                    until.max(0) as c_uint as usize,
+                    c_uint::MAX as usize,
+                    CLOSE_RANGE_CLOEXEC,
+                )
+            };
+            if cr < 0 {
+                errno.0 = match decode(cr) {
+                    Err(e) => e.0,
+                    Ok(_) => ENOSYS,
+                };
+                return Err(());
+            }
+            return Ok(());
         }
     };
     let mut buf = [0u8; 1024];
@@ -897,7 +896,8 @@ fn mark_cloexec_via_procfd(report: c_int, errno: &mut ChildErrno) -> Result<(), 
         while off + 19 < n {
             let reclen = usize::from(u16::from_ne_bytes([buf[off + 16], buf[off + 17]]));
             if reclen == 0 || off + reclen > n {
-                break;
+                // Corrupt/truncated dent — do not claim every FD was marked.
+                break 'dents Err(EINVAL);
             }
             let name_start = off + 19;
             let raw_name = &buf[name_start..off + reclen];
@@ -1128,13 +1128,12 @@ unsafe fn child_setup(
     if !args.fa.is_null() {
         // SAFETY: the parent keeps the file actions alive and unmodified.
         let fa = unsafe { &*args.fa };
-        let mut fdlimit = None;
         // SAFETY: as above.
         for action in unsafe { actions(fa) } {
             match *action {
                 SpawnAction::Close { fd } if is_report_fd(fd, *report) => {
-                    // Not open as far as the caller knows: an ignored `EBADF`.
-                    errno.0 = EBADF;
+                    // Not open as far as the caller knows: ignored `EBADF`,
+                    // without poisoning the spawn errno for a later success.
                 }
                 SpawnAction::Dup2 { fd, .. }
                 | SpawnAction::Fchdir { fd }
@@ -1145,12 +1144,14 @@ unsafe fn child_setup(
                     return Err(());
                 }
                 SpawnAction::Close { fd } => {
+                    // POSIX/glibc: `EBADF` for an already-closed fd is ignored.
+                    // Any other close failure must fail the spawn so the fd is
+                    // not inherited across `exec`.
                     if errno.check(raw_close(fd)).is_err() {
-                        let limit = *fdlimit.get_or_insert_with(|| nofile_limit(errno));
-                        // Only a descriptor outside the valid range is an error.
-                        if fd < 0 || fd as u64 >= limit {
+                        if errno.0 != EBADF {
                             return Err(());
                         }
+                        errno.0 = 0;
                     }
                 }
                 SpawnAction::Open {
@@ -1574,7 +1575,7 @@ unsafe fn spawnix(
         errno_in: cur_errno,
         errno_out: AtomicI32::new(cur_errno),
         err: AtomicI32::new(0),
-        pidfd: 0,
+        pidfd: -1,
         report_fd: report[1],
         report_peer: report[0],
     };
@@ -1697,7 +1698,7 @@ unsafe fn spawnix(
             // The child already exited: reap it so it does not linger.
             // SAFETY: `waitid` with a null `infop`.
             let _ = unsafe { syscall5(nr::WAITID, idtype as usize, id, 0, WEXITED as usize, 0) };
-            if use_pidfd {
+            if use_pidfd && pidfd >= 0 {
                 let _ = raw_close(pidfd);
             }
         }
@@ -1710,14 +1711,22 @@ unsafe fn spawnix(
     }
 
     unmap();
-    if ec == 0 && !pid.is_null() {
-        // SAFETY: `pid` is writable; the kernel stored `pidfd` for `CLONE_PIDFD`.
-        unsafe {
-            *pid = if use_pidfd {
-                ptr::read_volatile(&raw const (*args_ptr).pidfd)
-            } else {
-                new_pid as pid_t
-            };
+    if ec == 0 {
+        if use_pidfd {
+            // SAFETY: kernel stored the pidfd for `CLONE_PIDFD` on success.
+            let child_pidfd = unsafe { ptr::read_volatile(&raw const (*args_ptr).pidfd) };
+            if child_pidfd >= 0 {
+                if !pid.is_null() {
+                    // SAFETY: `pid` is writable per the spawn contract.
+                    unsafe { *pid = child_pidfd };
+                } else {
+                    // No output slot — close the descriptor rather than leak it.
+                    let _ = raw_close(child_pidfd);
+                }
+            }
+        } else if !pid.is_null() {
+            // SAFETY: `pid` is writable; plain spawn returns the process id.
+            unsafe { *pid = new_pid as pid_t };
         }
     }
     set_signal_mask_raw(oldmask);
