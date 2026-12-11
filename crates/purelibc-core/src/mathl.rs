@@ -2613,9 +2613,23 @@ pub fn ldbl_modf(x: LongDouble) -> (LongDouble, LongDouble) {
 
 /// Evaluates `ilogbl(x)`.
 pub fn ldbl_ilogb(x: LongDouble) -> c_int {
+    // Same `FP_ILOGB*` policy as [`crate::math::ilogb`].
+    #[cfg(target_arch = "aarch64")]
+    const FP_ILOGB0: c_int = -i32::MAX;
+    #[cfg(target_arch = "aarch64")]
+    const FP_ILOGBNAN: c_int = i32::MAX;
+    #[cfg(target_arch = "x86_64")]
+    const FP_ILOGB0: c_int = i32::MIN;
+    #[cfg(target_arch = "x86_64")]
+    const FP_ILOGBNAN: c_int = i32::MIN;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const FP_ILOGB0: c_int = -i32::MAX;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const FP_ILOGBNAN: c_int = i32::MAX;
+
     if x.is_nan {
         let _ = fp_invalid_f64(1.0);
-        return i32::MIN;
+        return FP_ILOGBNAN;
     }
     if x.is_inf {
         let _ = fp_invalid_f64(1.0);
@@ -2623,7 +2637,7 @@ pub fn ldbl_ilogb(x: LongDouble) -> c_int {
     }
     if x.is_zero || x.sig == 0 {
         let _ = fp_invalid_f64(1.0);
-        return i32::MIN;
+        return FP_ILOGB0;
     }
     Fp128::from_ldbl(x).exp
 }
@@ -2844,8 +2858,16 @@ mod tests {
     fn ldbl_edge_cases_preserve_invariants() {
         assert_eq!(ldbl_ilogb(LongDouble::infinity(false)), i32::MAX);
         assert_eq!(ldbl_ilogb(LongDouble::infinity(true)), i32::MAX);
-        assert_eq!(ldbl_ilogb(LongDouble::nan(false)), i32::MIN);
-        assert_eq!(ldbl_ilogb(LongDouble::zero(false)), i32::MIN);
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(ldbl_ilogb(LongDouble::nan(false)), i32::MAX);
+            assert_eq!(ldbl_ilogb(LongDouble::zero(false)), -i32::MAX);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(ldbl_ilogb(LongDouble::nan(false)), i32::MIN);
+            assert_eq!(ldbl_ilogb(LongDouble::zero(false)), i32::MIN);
+        }
 
         let pred = ldbl_nextafter(LongDouble::infinity(false), LongDouble::infinity(true));
         assert!(!pred.is_inf && !pred.is_zero && !pred.neg);

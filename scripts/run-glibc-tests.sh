@@ -99,18 +99,34 @@ case " $SUBDIRS " in
     *) SUBDIRS="support $SUBDIRS" ;;
 esac
 
+# Prefer a real shell binary OrbStack/Docker can still exec after heavy
+# parallel link waves (plain `/bin/sh` has intermittently vanished with
+# "not found" / "Permission denied" on this host).
+glibc_test_shell() {
+    if [ -x /usr/bin/dash ]; then
+        printf '%s\n' /usr/bin/dash
+    elif [ -x /bin/dash ]; then
+        printf '%s\n' /bin/dash
+    elif [ -x /usr/bin/bash ]; then
+        printf '%s\n' /usr/bin/bash
+    else
+        printf '%s\n' /bin/sh
+    fi
+}
+GLIBC_TEST_SHELL="$(glibc_test_shell)"
+
 run_parallel() {
-    # Absolute /bin/sh: a relative `sh` has failed with "Permission denied"
+    # Absolute shell path: a relative `sh` has failed with "Permission denied"
     # under xargs after large parallel link phases (PATH / process-table
     # pressure). Keep the interpreter path fixed.
     # shellcheck disable=SC2086
-    xargs -r -n "$1" -P "$JOBS" /bin/sh "$STEP" "$2"
+    xargs -r -n "$1" -P "$JOBS" "$GLIBC_TEST_SHELL" "$STEP" "$2"
 }
 
 # Run tests without xargs -P: after compiling/linking hundreds of PIEs in
-# parallel, OrbStack/Docker has intermittently refused to exec /bin/sh via
-# xargs ("Permission denied"), aborting the suite mid-run. Batch with a
-# small fixed pool and a plain wait so each wave fully reaps.
+# parallel, OrbStack/Docker has intermittently refused to exec `/bin/sh`,
+# aborting the suite mid-run. Batch with a small fixed pool and a plain wait
+# so each wave fully reaps. Use `$GLIBC_TEST_SHELL` (dash/bash) for resilience.
 run_tests() {
     max=2
     set --
@@ -119,7 +135,7 @@ run_tests() {
         set -- "$@" "$path"
         if [ "$#" -ge "$max" ]; then
             for p do
-                /bin/sh "$STEP" run "$p" &
+                "$GLIBC_TEST_SHELL" "$STEP" run "$p" &
             done
             wait
             set --
@@ -127,7 +143,7 @@ run_tests() {
     done
     if [ "$#" -gt 0 ]; then
         for p do
-            /bin/sh "$STEP" run "$p" &
+            "$GLIBC_TEST_SHELL" "$STEP" run "$p" &
         done
         wait
     fi
@@ -376,7 +392,7 @@ run_tests <"$OUT/lists/run-now"
 echo "==> running $(wc -l <"$OUT/lists/special") tests-special"
 while IFS= read -r sp || [ -n "${sp:-}" ]; do
     [ -n "$sp" ] || continue
-    /bin/sh "$STEP" special "$sp"
+    "$GLIBC_TEST_SHELL" "$STEP" special "$sp"
 done <"$OUT/lists/special"
 
 cat "$OUT/results/build" "$OUT/results/run" 2>/dev/null | sort >"$OUT/REPORT"

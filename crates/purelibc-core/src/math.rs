@@ -629,18 +629,33 @@ pub fn modf_pair(x: c_double) -> (c_double, c_double) {
     (frac, int_part)
 }
 
+// Match `<bits/fp-logb.h>`: aarch64 uses `-INT_MAX` / `INT_MAX`; x86_64 uses
+// `INT_MIN` for both (`__FP_LOGB{0,NAN}_IS_MIN`).
+#[cfg(target_arch = "aarch64")]
+const FP_ILOGB0: c_int = -i32::MAX;
+#[cfg(target_arch = "aarch64")]
+const FP_ILOGBNAN: c_int = i32::MAX;
+#[cfg(target_arch = "x86_64")]
+const FP_ILOGB0: c_int = i32::MIN;
+#[cfg(target_arch = "x86_64")]
+const FP_ILOGBNAN: c_int = i32::MIN;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+const FP_ILOGB0: c_int = -i32::MAX;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+const FP_ILOGBNAN: c_int = i32::MAX;
+
 /// Binary exponent of `x` (`ilogb`).
 pub fn ilogb(x: c_double) -> c_int {
     let bits = x.to_bits() & !(1u64 << 63);
     if bits == 0 {
         raise_invalid();
-        return i32::MIN;
+        return FP_ILOGB0;
     }
     let e = (bits >> 52) as i32;
     if e == 0x7ff {
         raise_invalid();
         return if (bits & 0x000f_ffff_ffff_ffff) != 0 {
-            i32::MIN
+            FP_ILOGBNAN
         } else {
             i32::MAX
         };
@@ -656,13 +671,13 @@ pub fn ilogbf(x: c_float) -> c_int {
     let bits = x.to_bits() & !(1u32 << 31);
     if bits == 0 {
         raise_invalid();
-        return i32::MIN;
+        return FP_ILOGB0;
     }
     let e = (bits >> 23) as i32;
     if e == 0xff {
         raise_invalid();
         return if (bits & 0x007f_ffff) != 0 {
-            i32::MIN
+            FP_ILOGBNAN
         } else {
             i32::MAX
         };

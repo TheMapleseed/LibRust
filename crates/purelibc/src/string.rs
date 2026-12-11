@@ -1431,7 +1431,12 @@ pub unsafe extern "C" fn __xpg_basename(path: *mut c_char) -> *mut c_char {
         end -= 1;
     }
     if end == 1 && bytes[0] == b'/' {
-        return path; // "/"
+        // All-slash inputs ("/", "///", …) collapse to "/" — must NUL-terminate
+        // after the first slash or callers still see the original trailing '/'.
+        // SAFETY: `path` has length ≥ 1 and room for a terminator at index 1
+        // (either the original NUL for `"/"`, or a former slash byte).
+        unsafe { *path.add(1) = 0 };
+        return path;
     }
     // Find start of last component.
     let mut start = end;
@@ -2413,5 +2418,11 @@ mod tests {
         // SAFETY: mutable NUL-terminated buffer.
         let d2 = unsafe { CStr::from_ptr(dirname(p2.as_mut_ptr().cast())) };
         assert_eq!(d2.to_bytes(), b"/");
+
+        // XPG `libgen.h` basename: all-slash paths collapse to "/".
+        let mut p3 = *b"///\0";
+        // SAFETY: mutable NUL-terminated buffer.
+        let b3 = unsafe { CStr::from_ptr(__xpg_basename(p3.as_mut_ptr().cast())) };
+        assert_eq!(b3.to_bytes(), b"/");
     }
 }

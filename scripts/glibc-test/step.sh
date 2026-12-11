@@ -292,7 +292,7 @@ step_module() {
     split_path "$so"
     d="$PROBE/$sub/link/$file"
     log="$OUT/logs/$sub/$file.log"
-    mkdir -p "$(dirname "$log")"
+    mkdir -p "$(dirname "$log")" "$(dirname "$so")"
     set --
     require_lines_file "$d/inputs"
     while IFS= read -r f || [ -n "$f" ]; do
@@ -306,6 +306,31 @@ step_module() {
             return 0
         fi
     done
+    # Versioned soname install names (libnss_*.so.2, …) are often probed as
+    # link slots with a single `.so` input and no `ldflags` — install a
+    # symlink instead of aborting the whole suite on a missing probe file.
+    if [ ! -f "$d/ldflags" ]; then
+        case "$file" in
+            *.so.[0-9]|*.so.[0-9].*|*.so.[0-9][0-9]|*.so.[0-9][0-9].*)
+                if [ "$#" -eq 1 ]; then
+                    tgt="$1"
+                    # Prefer a same-directory relative name when possible.
+                    if [ "$(dirname "$tgt")" = "$(dirname "$so")" ]; then
+                        tgt="$(basename "$tgt")"
+                    fi
+                    ln -sfn "$tgt" "$so"
+                    echo "soname symlink -> $tgt" >"$log"
+                    return 0
+                fi
+                ;;
+        esac
+        echo "missing ldflags for module" >"$log"
+        record BUILD-FAIL "$sub/$file" build
+        return 0
+    fi
+    if [ ! -f "$d/ldlibs" ]; then
+        : >"$d/ldlibs"
+    fi
     words_to_lines "$d/ldflags" "$d/ldflags.args" filter_ldflag
     words_to_lines "$d/ldlibs" "$d/ldlibs.args" filter_ldflag
     set -- -shared -o "$so"

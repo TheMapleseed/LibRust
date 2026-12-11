@@ -834,12 +834,17 @@ unsafe fn flush_unlocked(f: &mut FILE) -> c_int {
     if (f.flags & F_MEM) != 0 {
         if (f.flags & F_MEM_GROW) != 0 && !f.mem_user_bufp.is_null() {
             // `open_memstream` / `open_wmemstream`: publish current pointer and size.
+            // High-water `mem_len` is the published size: seeking back and writing
+            // must not shrink or NUL-clobber bytes still within the stream
+            // (libc-test `memstream` expects "eq" after seek-to-0 + overwrite).
             // Seek past end may leave `mem_pos` beyond `mem_cap`; grow and
-            // zero-fill before publishing so `*sizeloc` never exceeds the buffer.
+            // zero-fill **before** advancing `mem_len` / writing the terminator
+            // so a failed realloc never leaves `mem_len > mem_cap`.
             // SAFETY: caller pointers from `open_[w]memstream` remain valid until close.
             unsafe {
                 if (f.flags & F_WMEM) != 0 {
-                    let need = f.mem_pos.saturating_add(4).max(f.mem_len.saturating_add(4));
+                    let publish = f.mem_len.max(f.mem_pos);
+                    let need = publish.saturating_add(4);
                     if !mem_ensure_cap(f, need) {
                         return EOF;
                     }
@@ -850,13 +855,15 @@ unsafe fn flush_unlocked(f: &mut FILE) -> c_int {
                             f.mem_pos - f.mem_len,
                         );
                     }
-                    core::ptr::copy_nonoverlapping([0u8; 4].as_ptr(), f.mem_buf.add(f.mem_pos), 4);
+                    f.mem_len = publish;
+                    core::ptr::copy_nonoverlapping([0u8; 4].as_ptr(), f.mem_buf.add(f.mem_len), 4);
                     *f.mem_user_bufp = f.mem_buf.cast();
                     if !f.mem_user_sizep.is_null() {
-                        *f.mem_user_sizep = f.mem_pos / 4;
+                        *f.mem_user_sizep = f.mem_len / 4;
                     }
                 } else {
-                    let need = f.mem_pos.saturating_add(1).max(f.mem_len.saturating_add(1));
+                    let publish = f.mem_len.max(f.mem_pos);
+                    let need = publish.saturating_add(1);
                     if !mem_ensure_cap(f, need) {
                         return EOF;
                     }
@@ -867,11 +874,12 @@ unsafe fn flush_unlocked(f: &mut FILE) -> c_int {
                             f.mem_pos - f.mem_len,
                         );
                     }
-                    // NUL immediately after the published region (`mem_pos`).
-                    *f.mem_buf.add(f.mem_pos) = 0;
+                    f.mem_len = publish;
+                    // NUL immediately after the high-water mark.
+                    *f.mem_buf.add(f.mem_len) = 0;
                     *f.mem_user_bufp = f.mem_buf.cast();
                     if !f.mem_user_sizep.is_null() {
-                        *f.mem_user_sizep = f.mem_pos;
+                        *f.mem_user_sizep = f.mem_len;
                     }
                 }
             }

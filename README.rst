@@ -8,28 +8,63 @@ for freestanding Linux programs: ISO C, POSIX, and the common Linux userspace
 ABI, delivered as a **static archive** — no glibc, no musl, and no ``libc``
 crate in the final link.
 
+Purpose
+=======
+
+LibRust exists so C and ``#![no_std]`` Rust programs can link a **complete,
+auditable Linux libc** without depending on the host’s glibc or musl:
+
+- Ship a **static** ``libpurelibc_c.a`` + freestanding headers under ``include/``.
+- Match the **public** Linux/glibc userspace contract programs actually call
+  (ISO C, POSIX, pthreads, stdio, resolv/NSS ``files``/``dns``/``compat``,
+  ``dlopen`` for in-process DSOs, …).
+- Prefer **fail-closed** security behavior (credentials, ``AT_SECURE``, NSS
+  reload, resolver sticky state, spawn/fd hygiene) over silent mixed state —
+  rules live in ``docs/security-policy.kdl``.
+- Validate continuously with Docker-hosted gates (``scripts/check.sh``), and
+  drive long-term behavioral parity with the **GNU C Library testsuite**.
+
+It is **not** a Rust ``libc`` crate substitute, not a musl fork, and not a
+dynamic ``libc.so.6`` / ``ld.so`` replacement.
+
 Status
 ======
 
-- **Target OS:** Linux only (``x86_64`` and ``aarch64``).
+- **Maturity:** active development — production-minded static Linux libc under
+  continuous review, **not** an auditor-certified glibc substitute.
+- **Target OS / arches:** Linux only — ``aarch64`` and ``x86_64``.
 - **Completeness goal:** public Linux libc drop-in (ISO C + POSIX + common
-  Linux userspace; not glibc-private ``_IO_*`` / RPC / loadable NSS ``.so``).
-  Headers under ``include/``; required-symbol contract in
-  ``abi/drop-in-required.kdl``. That KDL is a growing checklist, not proof that
-  every historical libc API already exists or has been behaviorally verified.
-- **Host OS for development:** any machine with Docker (including macOS). Purelibc
-  has no macOS/Windows syscall ABI; all builds and tests run in Linux containers
-  or on Linux CI runners.
+  Linux userspace; not glibc-private ``_IO_*`` / RPC / loadable NSS ``.so``
+  plugins). Headers under ``include/``; required-symbol contract in
+  ``abi/drop-in-required.kdl`` (growing checklist, not behavioral proof).
+- **Host OS for development:** any machine with Docker (including macOS).
+  Purelibc has no macOS/Windows syscall ABI; builds and tests run in Linux
+  containers or on Linux CI runners.
 - **Formal compliance driver:** the **GNU C Library testsuite**
   (``scripts/run-glibc-tests.sh``) — upstream glibc ``tst-*.c`` / ``test-*.c``
-  sources compiled and run against purelibc. This is the suite that validates
-  glibc itself; it is the bar for glibc/libc behavioral compliance here.
-- **Engineering checks (not the compliance claim):** ``scripts/check.sh``
-  (format/clippy/unit tests, link purity, symbol checklist). Optional
-  portable `libc-test`_ remains available but is **not** the glibc formal suite.
-  Latest local matrix results are recorded in ``TEST_RESULTS.kdl``.
-- **Compilers exercised:** GCC and Clang, on both ``linux/arm64`` and
-  ``linux/amd64``.
+  against purelibc. That is the bar for glibc behavioral compliance.
+- **Engineering gate (merge bar):** ``scripts/check.sh`` — rustfmt, clippy
+  ``-D warnings``, workspace unit tests, freestanding ELF purity, archive +
+  drop-in ABI audit, multi-file C11 ``purelibc-cc`` probe, glibc crt startup,
+  fortify abort diagnostics, ``[patch.crates-io] libc`` consumer.
+- **Optional portable suite:** `libc-test`_ (``scripts/run-libc-test.sh``) —
+  useful ISO/POSIX signal, **not** a substitute for the glibc suite.
+- **Compilers / platforms exercised:** GCC and Clang; ``linux/arm64`` and
+  ``linux/amd64`` via ``scripts/in-docker.sh`` / the matrix runner.
+- **Latest verified local battery** (2026-12-11, Docker ``linux/arm64``,
+  ``PURELIBC_CC_HOST=gcc``), recorded in ``TEST_RESULTS.kdl``:
+
+  =============== ============================================================
+  Suite           Result
+  =============== ============================================================
+  ``check.sh``    **PASS** (full gate, including 115 ``purelibc`` unit tests)
+  ``libc-test``   **23 FAIL** (known gaps; ``popen`` fixed; not the merge bar)
+  glibc suite     **Not green** — harness advanced past module link; run phase
+                  incomplete this pass (OrbStack ``/bin/sh`` exec failures after
+                  heavy parallel link). Assembled partial: **334 PASS**,
+                  **103 FAIL**, large **BUILD-FAIL** residue (math/elf/…);
+                  formal compliance remains WIP.
+  =============== ============================================================
 
 .. _libc-test: https://repo.or.cz/libc-test.git
 .. _glibc: https://sourceware.org/glibc/
@@ -62,7 +97,7 @@ Non-goals
   modules (``nsswitch.conf`` ``files``/``dns``/``compat`` are honored), versioned
   ``GLIBC_*`` binary drop-in of ``libc.so.6``.
 - Bit-identical glibc/musl internals. The product is a **Linux libc drop-in**
-  for C programs (headers + archive + libc-test), not a Rust ``libc`` crate
+  for C programs (headers + archive + test gates), not a Rust ``libc`` crate
   substitute and not a musl fork.
 
 Repository layout
@@ -163,8 +198,14 @@ Architecture choice
 Testing
 =======
 
-Full in-tree check
-------------------
+Run the full local battery (what Status above summarizes)::
+
+   ./scripts/in-docker.sh sh scripts/check.sh
+   PURELIBC_CC_HOST=gcc ./scripts/in-docker.sh sh scripts/run-libc-test.sh
+   PURELIBC_CC_HOST=gcc ./scripts/in-docker.sh sh scripts/run-glibc-tests.sh
+
+Full in-tree check (merge bar)
+------------------------------
 
 ``scripts/check.sh`` runs fmt, clippy (``-D warnings``), unit tests, freestanding
 ELF audits, multi-file C11 integration via ``purelibc-cc``, and related gates::
@@ -184,7 +225,8 @@ Clones upstream `glibc`_ into ``$CARGO_TARGET_DIR/glibc`` (first run), compiles
 its ``tst-*.c`` / ``test-*.c`` sources with ``purelibc-cc`` plus the support
 shim under ``scripts/glibc-test/``, and writes ``PASS`` / ``FAIL`` /
 ``BUILD-FAIL`` / ``UNSUPPORTED`` lines to
-``$CARGO_TARGET_DIR/glibc-test-run/REPORT``.
+``$CARGO_TARGET_DIR/glibc-test-run/REPORT``. Prefer a native Linux runner when
+OrbStack intermittently fails to exec ``/bin/sh`` after heavy parallel links.
 
 Optional: portable libc-test
 ----------------------------
@@ -434,9 +476,15 @@ Known gaps
   ``RTLD_NEXT`` unsupported).
 - Rosetta / VirtualApple soft ``PROT_NONE`` / ``RLIMIT_DATA`` paths are
   host-specific workarounds, not general Linux semantics.
-- Optional ``libc-test`` still reports known failures outside the ``check.sh``
-  gate (e.g. some ``basename`` / ``memstream`` / cancel / ``strftime`` /
-  ``malloc-brk-fail`` cases). Formal compliance remains the glibc testsuite.
+- **``libc-test`` (optional):** 23 known failures as of 2026-12-11, including
+  ``basename``, ``memstream``, ``pthread_cancel`` / cancel races, ``strftime``,
+  ``wordexp``, ``ilogb``, ``malloc-brk-fail``, ``clocale_mbfuncs``,
+  ``api/main``. ``popen``/``pclose`` after unread pipe buffer is fixed.
+- **glibc testsuite (formal bar):** not yet green; many ``BUILD-FAIL`` entries
+  (especially ``math`` / ``elf`` / ``iconvdata``) and remaining runtime
+  ``FAIL`` s. Harness also hits intermittent OrbStack ``/bin/sh`` exec
+  failures after large parallel link waves — re-run on native Linux CI for a
+  cleaner signal.
 - Treat production use as a **Linux static libc under active review**, not as
   an auditor-certified glibc substitute.
 
