@@ -83,6 +83,7 @@ Repository layout
    tools/librust-matrix/ Host matrix runner (Tokio + Rayon; not in libc workspace)
    docker/               Debian Bookworm + Rust + gcc/clang image
    examples/             Freestanding Rust hello / smoke binary
+   docs/                 Security policy (``.kdl``) and related notes
    abi/                  ABI notes / audit helpers
    TEST_RESULTS.kdl      Last matrix summary (auto-generated)
    .github/workflows/    CI (this repo + reusable consumer workflow)
@@ -375,16 +376,54 @@ Design notes
   trapping under Apple’s x86_64 emulation. Real Linux kernels keep the normal
   syscall path.
 
+Security / fail-closed
+======================
+
+House rules live in ``docs/security-policy.kdl``. Product paths prefer aborting
+or returning ``EAGAIN`` over leaving mixed credentials, wiping a trusted
+``nsswitch.conf`` on a single I/O glitch, or freeing live resolver state.
+
+======= ================================================================
+Area    Policy summary
+======= ================================================================
+setxid  Create-gate + ``/proc/self/task`` census; orphan ``(tid,cookie)``
+        tickets; abort after ``direct()`` if a sibling still holds old
+        credentials. No ``/proc`` → ``EAGAIN`` (no single-thread fast path).
+NSS     ``ConfProbe::{Present,Missing,Unknown}``; blank a previously loaded
+        config only after dual-confirmed ``ENOENT``/``ENOTDIR`` streaks
+        (``NSS_MISSING_CONFIRM``). Transient ``stat`` errors never credit
+        deletion. ``__nss_configure_lookup`` denied under ``AT_SECURE``.
+resolv  Per-thread ``__res_state`` (TLS + sticky ``tid``/cookie table).
+        Reclaim only on cookie mismatch or listing-proven task absence;
+        mid-publish (``cookie == 0``) is never freed. ``fork`` child resets
+        sticky slots (TLS-owned pointer kept).
+fork    Async cancel disabled across the library-lock bundle so cancel cannot
+        orphan module ``lock_raw`` holds (pwd/grp/shadow/netdb/nss/…).
+fds     ``closefrom`` / spawn fail closed on non-``EBADF``; corrupt dents →
+        ``EINVAL``. ``fexecve`` is ``execveat(AT_EMPTY_PATH)`` only.
+signals User APIs cannot inject or permanently block ``SIGCANCEL`` /
+        ``SIGSETXID`` (internal mask stripped from temporary masks).
+AT_SECURE
+        CRT builds fail closed until the auxiliary vector is installed;
+        once latched from ``AT_SECURE``, sticky for the process. Non-CRT
+        builds (unit tests) do not treat a missing vector as permanent
+        secure execution. ``uid``/``gid`` mismatch is re-checked live.
+======= ================================================================
+
 Contributing / development loop
 ===============================
 
 1. Prefer ``./scripts/in-docker.sh`` for all builds and tests.
 2. Keep warnings denied (``RUSTFLAGS=-D warnings``, clippy ``-D warnings``).
-3. After behavioral changes, run at least::
+3. Keep ``docs/security-policy.kdl`` in sync when changing setxid, NSS,
+   resolv sticky state, fork lock bundling, spawn/closefrom, or ``PURELIBC_*``
+   trust boundaries.
+4. After behavioral changes, run at least::
 
+     ./scripts/in-docker.sh sh scripts/check.sh
      PURELIBC_CC_HOST=gcc ./scripts/in-docker.sh sh scripts/run-libc-test.sh
 
-4. For a release-quality signal, run ``./scripts/run-test-matrix.sh`` and commit
+5. For a release-quality signal, run ``./scripts/run-test-matrix.sh`` and commit
    the updated ``TEST_RESULTS.kdl`` when you intend to publish a status snapshot.
 
 Known gaps
@@ -395,6 +434,9 @@ Known gaps
   ``RTLD_NEXT`` unsupported).
 - Rosetta / VirtualApple soft ``PROT_NONE`` / ``RLIMIT_DATA`` paths are
   host-specific workarounds, not general Linux semantics.
+- Optional ``libc-test`` still reports known failures outside the ``check.sh``
+  gate (e.g. some ``basename`` / ``memstream`` / cancel / ``strftime`` /
+  ``malloc-brk-fail`` cases). Formal compliance remains the glibc testsuite.
 - Treat production use as a **Linux static libc under active review**, not as
   an auditor-certified glibc substitute.
 

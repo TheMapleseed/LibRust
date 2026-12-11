@@ -331,7 +331,7 @@ shadow:         files
         // Oversized single `[` token must abort the db line (fail closed).
         let huge = {
             let mut line = b"hosts: files dns [".to_vec();
-            line.extend(core::iter::repeat(b'A').take(600));
+            line.extend(core::iter::repeat_n(b'A', 600));
             line.push(b'\n');
             line
         };

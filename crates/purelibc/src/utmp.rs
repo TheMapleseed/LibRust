@@ -5,8 +5,8 @@ use core::ptr::{copy_nonoverlapping, null_mut};
 
 use crate::errno::{EINVAL, set_errno};
 use crate::fcntl::{O_APPEND, O_CLOEXEC, O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_WRONLY, open};
-use crate::types::timeval;
 use crate::sys::stat::{S_IFMT, S_IFREG, fstat};
+use crate::types::timeval;
 use crate::unistd::{close, getpid, write};
 use crate::utmpx::{
     DEAD_PROCESS, USER_PROCESS, endutxent, getutxent, getutxid, getutxline, pututxline, setutxent,

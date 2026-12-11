@@ -37,13 +37,7 @@ pub(crate) fn fill_exact(out: &mut [u8]) -> bool {
     let mut done = 0usize;
     while done < out.len() {
         // SAFETY: remaining subslice of `out` is writable.
-        let n = unsafe {
-            getrandom(
-                out.as_mut_ptr().add(done).cast(),
-                out.len() - done,
-                0,
-            )
-        };
+        let n = unsafe { getrandom(out.as_mut_ptr().add(done).cast(), out.len() - done, 0) };
         if n > 0 {
             done += n as usize;
             continue;
@@ -72,12 +66,7 @@ pub(crate) fn fill_exact_or_abort(out: &mut [u8]) {
     let msg = b"*** purelibc: getrandom failed for CSPRNG buffer ***\n";
     // SAFETY: write(2) to stderr with a static message buffer.
     let _ = unsafe {
-        pure_syscall::syscall3(
-            pure_syscall::nr::WRITE,
-            2,
-            msg.as_ptr() as usize,
-            msg.len(),
-        )
+        pure_syscall::syscall3(pure_syscall::nr::WRITE, 2, msg.as_ptr() as usize, msg.len())
     };
     crate::stdlib::abort();
 }

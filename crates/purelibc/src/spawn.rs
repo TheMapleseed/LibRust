@@ -22,9 +22,10 @@ use core::sync::atomic::{AtomicI32, Ordering};
 use pure_syscall::{decode, nr, syscall0, syscall1, syscall2, syscall3, syscall4, syscall5};
 use purelibc_arch::thread::{purelibc_clone_fn, purelibc_clone3_fn};
 pub use purelibc_core::io_events::{
-    POSIX_SPAWN_CLOEXEC_DEFAULT, POSIX_SPAWN_RESETIDS, POSIX_SPAWN_SETCGROUP, POSIX_SPAWN_SETPGROUP,
-    POSIX_SPAWN_SETSCHEDPARAM, POSIX_SPAWN_SETSCHEDULER, POSIX_SPAWN_SETSID, POSIX_SPAWN_SETSIGDEF,
-    POSIX_SPAWN_SETSIGMASK, POSIX_SPAWN_USEVFORK, posix_spawn_file_actions_t, posix_spawnattr_t,
+    POSIX_SPAWN_CLOEXEC_DEFAULT, POSIX_SPAWN_RESETIDS, POSIX_SPAWN_SETCGROUP,
+    POSIX_SPAWN_SETPGROUP, POSIX_SPAWN_SETSCHEDPARAM, POSIX_SPAWN_SETSCHEDULER, POSIX_SPAWN_SETSID,
+    POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK, POSIX_SPAWN_USEVFORK,
+    posix_spawn_file_actions_t, posix_spawnattr_t,
 };
 use purelibc_core::mman::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_STACK, PROT_NONE, PROT_READ, PROT_WRITE,
@@ -907,7 +908,10 @@ fn mark_cloexec_via_procfd(report: c_int, errno: &mut ChildErrno) -> Result<(), 
             }
             let name_start = off + 19;
             let raw_name = &buf[name_start..off + reclen];
-            let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+            let name_len = raw_name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(raw_name.len());
             let name = &raw_name[..name_len];
             off += reclen;
             if name == b"." || name == b".." {
@@ -1206,19 +1210,10 @@ unsafe fn child_setup(
                         // POSIX: `O_CLOEXEC` in `oflag` must survive relocation onto `fd`.
                         // `dup3(..., 0)` would clear `FD_CLOEXEC` and leak the descriptor
                         // across a later `exec`.
-                        let dup_flags = if oflag & O_CLOEXEC != 0 {
-                            O_CLOEXEC
-                        } else {
-                            0
-                        };
+                        let dup_flags = if oflag & O_CLOEXEC != 0 { O_CLOEXEC } else { 0 };
                         // SAFETY: `dup3` takes no pointer arguments.
                         errno.check(unsafe {
-                            syscall3(
-                                nr::DUP3,
-                                opened as usize,
-                                fd as usize,
-                                dup_flags as usize,
-                            )
+                            syscall3(nr::DUP3, opened as usize, fd as usize, dup_flags as usize)
                         })?;
                         errno.check(raw_close(opened))?;
                     }

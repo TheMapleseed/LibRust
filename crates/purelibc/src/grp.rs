@@ -69,11 +69,15 @@ fn fill_group_buf(entry: &GroupEntry<'_>, grp: &mut group, buf: &mut [u8]) -> Re
     let align_pad = (ptr_size - (base_addr % ptr_size)) % ptr_size;
     let ptrs_bytes = (mcount + 1) * ptr_size;
     let mut str_need = entry.name.len().saturating_add(1);
-    str_need = str_need.saturating_add(entry.passwd.len()).saturating_add(1);
+    str_need = str_need
+        .saturating_add(entry.passwd.len())
+        .saturating_add(1);
     for member in mem_slices.iter().take(mcount) {
         str_need = str_need.saturating_add(member.len()).saturating_add(1);
     }
-    let need = align_pad.saturating_add(ptrs_bytes).saturating_add(str_need);
+    let need = align_pad
+        .saturating_add(ptrs_bytes)
+        .saturating_add(str_need);
     // Preflight so ERANGE cannot partially overwrite a prior SUCCESS hit.
     if need > buf.len() {
         return Err(ERANGE);
@@ -553,9 +557,7 @@ pub unsafe extern "C" fn getgrouplist(
         set_errno(ENOMEM);
         return -1;
     }
-    if !any_db_ok
-        && let Some(err) = soft_unavail
-    {
+    if !any_db_ok && let Some(err) = soft_unavail {
         // No source yielded a readable database — fail closed rather than
         // reporting a primary-only membership list.
         set_errno(err);

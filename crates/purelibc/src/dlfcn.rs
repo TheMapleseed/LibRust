@@ -2064,8 +2064,7 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
             let off = ph.p_offset as usize;
             let fsz = ph.p_filesz as usize;
             if phoff >= off && phoff + phnum * core::mem::size_of::<Elf64Phdr>() <= off + fsz {
-                mapped_phdr =
-                    (load_bias + ph.p_vaddr as usize + (phoff - off)) as *const Elf64Phdr;
+                mapped_phdr = (load_bias + ph.p_vaddr as usize + (phoff - off)) as *const Elf64Phdr;
                 break;
             }
         }
@@ -2634,13 +2633,8 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
             continue;
         }
         let start = align_down(load_bias + ph.p_vaddr as usize, PAGE);
-        let end = align_down(
-            load_bias + ph.p_vaddr as usize + ph.p_memsz as usize,
-            PAGE,
-        );
-        if end > start
-            && unsafe { mprotect(start as *mut c_void, end - start, PROT_READ) } != 0
-        {
+        let end = align_down(load_bias + ph.p_vaddr as usize + ph.p_memsz as usize, PAGE);
+        if end > start && unsafe { mprotect(start as *mut c_void, end - start, PROT_READ) } != 0 {
             module_store(modid, null_mut());
             abort_load(
                 modid,

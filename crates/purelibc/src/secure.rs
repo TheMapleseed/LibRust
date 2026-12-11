@@ -25,11 +25,14 @@ fn at_secure_latched() -> bool {
         1 => false,
         _ => {
             // `getauxval` returns 0 while the CRT has not installed the vector.
-            // Fail closed in that window (and do not latch): file-capability /
-            // LSM `AT_SECURE` with matching ruid/euid must not be treated as
-            // ordinary before the vector is readable.
+            // CRT builds: fail closed in that window (and do not latch) so
+            // file-capability / LSM `AT_SECURE` with matching ruid/euid is not
+            // treated as ordinary before the vector is readable.
+            // Non-CRT builds (unit tests / embeds without our `_start`) never
+            // install auxv — treating that as permanently secure would refuse
+            // `popen` and other policy gates for the process lifetime.
             if !crate::sys::auxv::is_installed() {
-                return true;
+                return cfg!(feature = "crt");
             }
             let set = getauxval(AT_SECURE) != 0;
             AT_SECURE_LATCH.store(if set { 2 } else { 1 }, Ordering::Release);
@@ -56,10 +59,7 @@ pub(crate) fn is_secure_execution() -> bool {
 /// `AT_SECURE` / setuid scrubbing (see `docs/security-policy.kdl`).
 #[cfg(feature = "crt")]
 fn env_name_is_untrusted(name: &[u8]) -> bool {
-    if name.starts_with(b"LD_")
-        || name.starts_with(b"MALLOC_")
-        || name.starts_with(b"PURELIBC_")
-    {
+    if name.starts_with(b"LD_") || name.starts_with(b"MALLOC_") || name.starts_with(b"PURELIBC_") {
         return true;
     }
     matches!(

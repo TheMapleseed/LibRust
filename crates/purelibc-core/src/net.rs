@@ -1745,8 +1745,8 @@ pub fn decode_dns_response_ex(
             return DnsStatus::Fail;
         }
         if rclass == DNS_CLASS_IN {
-            let owner_ok = active_len == 0
-                || dns_qname_eq(&owner[..owner_len], &active_owner[..active_len]);
+            let owner_ok =
+                active_len == 0 || dns_qname_eq(&owner[..owner_len], &active_owner[..active_len]);
             if rtype == DNS_TYPE_CNAME && !canon_out.is_empty() {
                 if owner_ok {
                     // Follow in-packet CNAME chain: last target becomes the

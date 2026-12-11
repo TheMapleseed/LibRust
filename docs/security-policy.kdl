@@ -1,6 +1,16 @@
 // purelibc entropy + PURELIBC_* environment trust policy (Phase 0 inventory).
 // Product code must follow these rules; harness/build tooling is separate.
 
+policy "AT_SECURE_latch" {
+    // CRT builds fail closed until auxv is installed (do not latch "clear").
+    // Non-CRT builds never install auxv — must not treat that as permanent
+    // secure execution (would refuse popen / env policy for the lifetime).
+    rule "crt_fail_closed_until_auxv_installed"
+    rule "non_crt_missing_auxv_is_not_secure"
+    rule "AT_SECURE_sticky_once_latched_from_vector"
+    rule "uid_gid_mismatch_rechecked_live"
+}
+
 policy "PURELIBC_env" {
     rule "under_AT_SECURE_scrub_all_PURELIBC_star"
     rule "never_honor_PURELIBC_star_via_plain_getenv"
@@ -54,4 +64,65 @@ policy "entropy_fail_closed" {
     site "sem_open_tmp_name" kind="CSPRNG_adjacent" action="retry_or_fail_open"
 
     site "mtrace_hooks" kind="allocator_trace" action="MALLOC_TRACE_log_plus_mtrace_check"
+}
+
+// Credential / name-service / resolver isolation (fail closed; never leave
+// mixed credentials or wipe trusted config on a single transient I/O glitch).
+policy "setxid_fail_closed" {
+    rule "CreateGateExclusive_before_thread_census"
+    rule "EAGAIN_when_proc_self_task_unavailable"
+    rule "EAGAIN_when_UNTRACKED_SIBLING_THREADS"
+    rule "broadcast_uses_orphan_tid_cookie_tickets"
+    rule "abort_on_mixed_credentials_after_direct"
+    rule "strip_INTERNAL_SIG_MASK_from_user_masks"
+    rule "reject_user_injection_of_SIGCANCEL_SIGSETXID"
+}
+
+policy "nss_conf_reload" {
+    rule "AT_SECURE_denies_nss_configure_lookup"
+    rule "dual_confirm_ENOENT_ENOTDIR_before_blanking_loaded_config"
+    rule "ConfProbe_Present_Missing_Unknown"
+    rule "Unknown_stat_never_credits_deletion_streak"
+    rule "cheap_path_mtime_match_clears_missing_hits"
+    rule "NSS_MISSING_CONFIRM_consecutive_dual_misses"
+    rule "cancel_safe_lock_on_NSS_hot_paths"
+}
+
+policy "resolv_sticky_state" {
+    rule "TLS_res_state_plus_sticky_tid_cookie_table"
+    rule "reclaim_only_on_cookie_mismatch_or_listing_proven_absence"
+    rule "never_free_on_task_cookie_None_alone"
+    rule "cookie_zero_is_incomplete_publish_unreclaimable"
+    rule "fork_child_resets_sticky_table_keep_TLS_owned"
+    rule "pthread_exit_clears_sticky_for_tid"
+    // Intentional: cookie unavailable → locked shared `_res` (isolation loss
+    // preferred over UAF / silent free of a live resolver state).
+    rule "task_cookie_unavailable_falls_back_to_shared_res"
+}
+
+policy "fork_library_locks" {
+    rule "disable_cancel_across_library_lock_bundle"
+    rule "NSS_lock_for_fork_nested_cancel_safe"
+    rule "release_restores_prior_cancel_state"
+}
+
+policy "spawn_fd_hygiene" {
+    rule "closefrom_non_EBADF_fails_closed"
+    rule "corrupt_directory_dents_return_EINVAL"
+    rule "fexecve_execveat_AT_EMPTY_PATH_only"
+}
+
+policy "grantpt" {
+    rule "ptsname_r_validates_master"
+    rule "unlocked_slave_grant_via_O_NOFOLLOW_fd_no_path_TOCTOU"
+    // POSIX: grantpt before unlockpt. Locked unix98 open → EIO; kernel
+    // already applied uid/0620 at allocation — return success.
+    rule "locked_unix98_slave_EIO_accepts_kernel_devpts_ownership"
+}
+
+policy "stdio_flush_input" {
+    // fflush/fclose on a read stream: rewind when seekable; on ESPIPE/EINVAL
+    // (pipes/sockets) discard unread buffer — required for pclose after fgets.
+    rule "seekable_rewind_unread_buffer"
+    rule "nonseekable_ESPIPE_EINVAL_discards_unread"
 }

@@ -511,12 +511,7 @@ fn flush_oldest_large(heap: &mut Heap) {
     }
 }
 
-fn quarantine_large(
-    heap: &mut Heap,
-    payload: *mut u8,
-    mapping_len: usize,
-    alias: Option<*mut u8>,
-) {
+fn quarantine_large(heap: &mut Heap, payload: *mut u8, mapping_len: usize, alias: Option<*mut u8>) {
     if heap.large_hold_n == LARGE_HOLD {
         flush_oldest_large(heap);
     }

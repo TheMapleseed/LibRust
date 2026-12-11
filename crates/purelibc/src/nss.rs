@@ -216,8 +216,7 @@ pub(crate) fn hosts_sources(out: &mut [NssEntry; MAX_NSS_SOURCES]) -> usize {
 }
 
 /// Previous cancel state saved across [`lock_for_fork`] / [`unlock_for_fork`].
-static NSS_FORK_CANCEL_PREV: core::sync::atomic::AtomicI32 =
-    core::sync::atomic::AtomicI32::new(0);
+static NSS_FORK_CANCEL_PREV: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 
 /// Acquires NSS cache lock for fork bundling.
 pub(crate) fn lock_for_fork() {

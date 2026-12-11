@@ -609,8 +609,7 @@ fn search_locale(
         let Some(n) = exploded.write_variant(variant, &mut locale) else {
             continue;
         };
-        if locale[..n].contains(&b'/') || &locale[..n] == b".." || locale[..n].starts_with(b"../")
-        {
+        if locale[..n].contains(&b'/') || &locale[..n] == b".." || locale[..n].starts_with(b"../") {
             continue;
         }
         let mut path = PathBuf {

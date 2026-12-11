@@ -12,8 +12,8 @@ use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering as AtomicOrd};
 
 use crate::errno::{
-    EAGAIN, EBADF, EEXIST, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, ENOTTY, EPERM,
-    ERANGE, set_errno,
+    EACCES, EAGAIN, EBADF, EEXIST, EINVAL, EIO, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR,
+    ENOTTY, EPERM, ERANGE, set_errno,
 };
 use crate::fcntl::{
     AT_FDCWD, O_CLOEXEC, O_CREAT, O_EXCL, O_NOCTTY, O_NOFOLLOW, O_RDONLY, O_RDWR, openat_raw,
@@ -2438,6 +2438,13 @@ pub unsafe extern "C" fn getloadavg(loadavg: *mut c_double, nelem: c_int) -> c_i
 }
 
 /// Grants access to secondary pseudo-terminal device (`grantpt(3)`).
+///
+/// POSIX order is `grantpt` then `unlockpt` then open the slave. Opening a
+/// still-locked unix98 slave fails with `EIO` on Linux; in that case the
+/// kernel's `devpts` allocation already applied the calling uid and mode
+/// `0620`, so success is returned after `ptsname_r` validates the master.
+/// When the slave is already unlocked, ownership/mode are enforced on an
+/// `O_NOFOLLOW` fd (same-inode chown/chmod, no path TOCTOU).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn grantpt(fd: c_int) -> c_int {
     let mut buf = [0 as c_char; 32];
@@ -2457,6 +2464,11 @@ pub extern "C" fn grantpt(fd: c_int) -> c_int {
         )
     };
     if slave < 0 {
+        // Locked unix98 slave (normal before `unlockpt`): kernel ownership stands.
+        let err = crate::errno::get_errno();
+        if err == EIO || err == EACCES || err == EPERM {
+            return 0;
+        }
         return -1;
     }
     let mut st = crate::types::stat::default();

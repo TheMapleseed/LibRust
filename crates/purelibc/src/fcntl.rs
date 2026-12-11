@@ -200,10 +200,7 @@ unsafe fn vfcntl(fd: c_int, cmd: c_int, mut ap: VaList<'_>) -> c_int {
     // `F_GETOWN` returns a negative value for process-group owners. Going through
     // `decode` would treat that as errno; use `F_GETOWN_EX` and map the type.
     if cmd == F_GETOWN {
-        let mut owner = f_owner_ex {
-            type_: 0,
-            pid: 0,
-        };
+        let mut owner = f_owner_ex { type_: 0, pid: 0 };
         // SAFETY: kernel writes one `f_owner_ex` at `owner`.
         let raw = unsafe {
             syscall3(

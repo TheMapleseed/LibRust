@@ -11,7 +11,7 @@ use purelibc_core::resolv::{
 
 use crate::arpa::inet::htons;
 use crate::errno::{EADDRINUSE, EINTR, EINVAL, EMSGSIZE, ENOSYS, get_errno, set_errno};
-use crate::netinet::in_::{in6_addr, in_addr, sockaddr_in, sockaddr_in6, IPPROTO_TCP};
+use crate::netinet::in_::{IPPROTO_TCP, in_addr, in6_addr, sockaddr_in, sockaddr_in6};
 use crate::poll::{POLLIN, poll, pollfd};
 use crate::sync::SpinLock;
 use crate::sys::socket::{
@@ -161,7 +161,8 @@ static RES_TLS_KEY: AtomicI32 = AtomicI32::new(-1);
 /// inherit another thread's resolver. Cleared on thread exit and when cookies
 /// no longer match.
 const RES_STICKY_SLOTS: usize = 64;
-static RES_STICKY_TID: [AtomicI32; RES_STICKY_SLOTS] = [const { AtomicI32::new(0) }; RES_STICKY_SLOTS];
+static RES_STICKY_TID: [AtomicI32; RES_STICKY_SLOTS] =
+    [const { AtomicI32::new(0) }; RES_STICKY_SLOTS];
 static RES_STICKY_COOKIE: [AtomicU64; RES_STICKY_SLOTS] =
     [const { AtomicU64::new(0) }; RES_STICKY_SLOTS];
 static RES_STICKY_PTR: [AtomicUsize; RES_STICKY_SLOTS] =
@@ -603,8 +604,9 @@ fn push_ns6(st: &mut __res_state, addr: [u8; 16], scope: u32) -> bool {
         return false;
     }
     // SAFETY: exclusive writer under `RES_LOCK` / per-state owner.
-    let bytes =
-        unsafe { core::slice::from_raw_parts_mut(core::ptr::from_mut(&mut st._u).cast::<u8>(), 56) };
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(core::ptr::from_mut(&mut st._u).cast::<u8>(), 56)
+    };
     let off = NS6_HDR + n * NS6_REC;
     if off + NS6_REC > 56 {
         return false;
@@ -633,7 +635,8 @@ fn collect_ns(st: &__res_state, out: &mut [ResNs; MAXNS]) -> usize {
         }
     }
     // SAFETY: `_u` layout written only by `push_ns6` / `clear_ns6`.
-    let bytes = unsafe { core::slice::from_raw_parts(core::ptr::from_ref(&st._u).cast::<u8>(), 56) };
+    let bytes =
+        unsafe { core::slice::from_raw_parts(core::ptr::from_ref(&st._u).cast::<u8>(), 56) };
     for i in 0..v6_n {
         if n >= MAXNS {
             break;
@@ -1298,8 +1301,7 @@ unsafe fn res_send_with(
                 // retry over TCP rather than returning a partial RRset.
                 if (flags & 0x0200) != 0 || r > anslen as isize {
                     // SAFETY: `msg`/`answer` bounds match `res_send_with` contract.
-                    let tcp =
-                        unsafe { res_send_tcp(ns, msg, msglen, answer, anslen, expected_id) };
+                    let tcp = unsafe { res_send_tcp(ns, msg, msglen, answer, anslen, expected_id) };
                     if let Some(n) = tcp {
                         return n;
                     }
@@ -1473,7 +1475,16 @@ pub unsafe extern "C" fn res_query(
     anslen: c_int,
 ) -> c_int {
     // SAFETY: forwarded to the global-state form.
-    unsafe { res_nquery(core::ptr::null_mut(), dname, class_val, type_val, answer, anslen) }
+    unsafe {
+        res_nquery(
+            core::ptr::null_mut(),
+            dname,
+            class_val,
+            type_val,
+            answer,
+            anslen,
+        )
+    }
 }
 
 /// Queries DNS with search-domain resolution (`res_search(3)`).
@@ -1490,7 +1501,16 @@ pub unsafe extern "C" fn res_search(
     anslen: c_int,
 ) -> c_int {
     // SAFETY: forwarded to the global-state form.
-    unsafe { res_nsearch(core::ptr::null_mut(), dname, class_val, type_val, answer, anslen) }
+    unsafe {
+        res_nsearch(
+            core::ptr::null_mut(),
+            dname,
+            class_val,
+            type_val,
+            answer,
+            anslen,
+        )
+    }
 }
 
 /// Queries DNS for `name` concatenated with optional `domain` (`res_querydomain(3)`).
@@ -1939,8 +1959,7 @@ pub unsafe extern "C" fn res_nsearch(
     for buf in search_bufs.iter().take(search_count) {
         let dom = buf.as_ptr().cast::<c_char>();
         // SAFETY: `dom` is a NUL-terminated local snapshot.
-        let rc =
-            unsafe { res_nquerydomain(state, name, dom, class_val, type_val, answer, anslen) };
+        let rc = unsafe { res_nquerydomain(state, name, dom, class_val, type_val, answer, anslen) };
         if rc >= 0 {
             if !dns_wire_continue_search(answer, rc) {
                 return rc;
@@ -2018,7 +2037,16 @@ pub unsafe extern "C" fn res_nquerydomain(
     joined[nb.len() + 1..nb.len() + 1 + db.len()].copy_from_slice(db);
     joined[nb.len() + 1 + db.len()] = 0;
     // SAFETY: `joined` is NUL-terminated.
-    unsafe { res_nquery(state, joined.as_ptr().cast(), class_val, type_val, answer, anslen) }
+    unsafe {
+        res_nquery(
+            state,
+            joined.as_ptr().cast(),
+            class_val,
+            type_val,
+            answer,
+            anslen,
+        )
+    }
 }
 
 /// Converts a compressed DNS name to presentation form (`ns_name_ntop`).

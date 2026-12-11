@@ -414,17 +414,11 @@ pub(crate) fn collate_weight(bytes: &[u8], i: usize, locale: &[u8]) -> Option<(u
     let b = *bytes.get(i)?;
     let next = bytes.get(i + 1).copied();
     let lower = |c: u8| c.to_ascii_lowercase();
-    if locale.starts_with(b"cs_CZ")
-        && lower(b) == b'c'
-        && next.is_some_and(|n| lower(n) == b'h')
-    {
+    if locale.starts_with(b"cs_CZ") && lower(b) == b'c' && next.is_some_and(|n| lower(n) == b'h') {
         // After `h` (0x68), before `i`.
         return Some((u32::from(b'h') + 1, 2));
     }
-    if locale.starts_with(b"da_DK")
-        && lower(b) == b'a'
-        && next.is_some_and(|n| lower(n) == b'a')
-    {
+    if locale.starts_with(b"da_DK") && lower(b) == b'a' && next.is_some_and(|n| lower(n) == b'a') {
         // Å is the last letter of the Danish alphabet.
         return Some((u32::from(b'z') + 1, 2));
     }

@@ -38,7 +38,7 @@ use purelibc_core::timefmt::{Str, StrptimeEnv, strftime_narrow};
 use purelibc_core::zoneinfo::tzif_local_time;
 
 use crate::errno::{EFAULT, EINVAL, EOVERFLOW, ESRCH, get_errno, set_errno};
-use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_DIRECTORY, O_RDONLY, open_how, openat2, openat_raw};
+use crate::fcntl::{AT_FDCWD, O_CLOEXEC, O_DIRECTORY, O_RDONLY, open_how, openat_raw, openat2};
 use crate::ffi::{SyncCell, cstr, slice_mut, write_out};
 use crate::locale::locale_t;
 use crate::malloc::{free, malloc};
@@ -289,7 +289,9 @@ fn read_tz_file(path: &[u8]) -> Option<(*mut u8, usize)> {
         if rel.is_empty()
             || rel.contains(&0)
             || rel.starts_with(b"/")
-            || rel.split(|&b| b == b'/').any(|c| c == b".." || c.is_empty())
+            || rel
+                .split(|&b| b == b'/')
+                .any(|c| c == b".." || c.is_empty())
         {
             return None;
         }

@@ -1127,11 +1127,7 @@ fn setxid_signal_orphan(pid: c_int, tid: c_int) -> Result<bool, ()> {
             if XID_COMMAND.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
                 futex_wake(&XID_COMMAND.pending, 1);
             }
-            if e.0 == EAGAIN {
-                Err(())
-            } else {
-                Ok(false)
-            }
+            if e.0 == EAGAIN { Err(()) } else { Ok(false) }
         }
     }
 }
@@ -1216,9 +1212,13 @@ fn for_each_kernel_tid(mut f: impl FnMut(c_int)) -> bool {
             let name_start = off + 19;
             let name_end = off + reclen;
             let raw_name = &buf[name_start..name_end];
-            let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+            let name_len = raw_name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(raw_name.len());
             let name = &raw_name[..name_len];
-            if name != b"." && name != b".."
+            if name != b"."
+                && name != b".."
                 && let Some(tid) = parse_decimal_tid(name)
             {
                 f(tid);
@@ -1308,8 +1308,7 @@ fn setxid_task_cookie(tid: c_int) -> Option<u64> {
             nr::OPENAT,
             crate::fcntl::AT_FDCWD as usize,
             path.as_ptr() as usize,
-            (crate::fcntl::O_RDONLY | crate::fcntl::O_DIRECTORY | crate::fcntl::O_CLOEXEC)
-                as usize,
+            (crate::fcntl::O_RDONLY | crate::fcntl::O_DIRECTORY | crate::fcntl::O_CLOEXEC) as usize,
             0,
         )
     }) {
@@ -1371,12 +1370,14 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
     {
         let reg = REGISTRY.lock();
         let only_me = ACTIVE_THREAD_COUNT.load(Ordering::Acquire) <= 1
-            && !reg.active.iter().any(|&p| {
-                p != 0 && !core::ptr::eq(p as *mut ThreadRecord, me)
-            })
-            && !reg.active_tids.iter().any(|&(tid, p)| {
-                tid != 0 && p != 0 && !core::ptr::eq(p as *mut ThreadRecord, me)
-            });
+            && !reg
+                .active
+                .iter()
+                .any(|&p| p != 0 && !core::ptr::eq(p as *mut ThreadRecord, me))
+            && !reg
+                .active_tids
+                .iter()
+                .any(|&(tid, p)| tid != 0 && p != 0 && !core::ptr::eq(p as *mut ThreadRecord, me));
         if only_me {
             let me_tid = crate::unistd::gettid();
             let mut kernel_tasks = 0usize;
@@ -1622,11 +1623,7 @@ pub(crate) fn setxid(nr: usize, ids: [usize; 3]) -> c_int {
                     born = true;
                     return;
                 };
-                if !setxid_orphan_tracked(
-                    &signaled_orphans[..signaled_orphan_len],
-                    tid,
-                    cookie,
-                ) {
+                if !setxid_orphan_tracked(&signaled_orphans[..signaled_orphan_len], tid, cookie) {
                     born = true;
                 }
             });
@@ -3728,11 +3725,7 @@ pub unsafe extern "C" fn pthread_setname_np(thread: pthread_t, name: *const c_ch
     }
     // SAFETY: `fd` open; `name` readable for `write_len`.
     let w = unsafe { crate::unistd::write(fd, name.cast(), write_len) };
-    let err = if w < 0 {
-        crate::errno::get_errno()
-    } else {
-        0
-    };
+    let err = if w < 0 { crate::errno::get_errno() } else { 0 };
     // SAFETY: `fd` was opened above and is not otherwise closed.
     let _ = unsafe { crate::unistd::close(fd) };
     err

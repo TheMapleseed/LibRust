@@ -888,7 +888,11 @@ fn wcollate_weight(chars: &[wchar_t], i: usize, locale: &[u8]) -> Option<(u32, u
     let c = *chars.get(i)?;
     if c <= 0x7f {
         let b = c as u8;
-        let next = chars.get(i + 1).copied().filter(|&n| n <= 0x7f).map(|n| n as u8);
+        let next = chars
+            .get(i + 1)
+            .copied()
+            .filter(|&n| n <= 0x7f)
+            .map(|n| n as u8);
         let lower = |x: u8| x.to_ascii_lowercase();
         if locale.starts_with(b"cs_CZ")
             && lower(b) == b'c'
@@ -967,11 +971,7 @@ pub unsafe extern "C" fn wcscoll(s1: *const wchar_t, s2: *const wchar_t) -> c_in
 ///
 /// See [`wcscoll`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn wcscoll_l(
-    s1: *const wchar_t,
-    s2: *const wchar_t,
-    loc: locale_t,
-) -> c_int {
+pub unsafe extern "C" fn wcscoll_l(s1: *const wchar_t, s2: *const wchar_t, loc: locale_t) -> c_int {
     // SAFETY: `loc` is null, `LC_GLOBAL_LOCALE`, or a live `locale_t`.
     let name = unsafe { crate::locale::object_of(loc) }
         .category_name(crate::locale::LC_COLLATE)

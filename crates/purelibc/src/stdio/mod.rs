@@ -16,7 +16,7 @@ use purelibc_core::fcntl::{F_APPEND, F_READ, F_WRITE, parse_fopen_mode};
 
 use crate::errno::{EBADF, EINVAL, EISDIR, ENOMEM, EOVERFLOW, ESPIPE, get_errno, set_errno};
 use crate::fcntl::{
-    AT_FDCWD, FD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL,
+    AT_FDCWD, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL,
     O_RDWR, O_TRUNC, fcntl, openat_raw,
 };
 use crate::ffi::{SyncCell, cstr};
@@ -850,11 +850,7 @@ unsafe fn flush_unlocked(f: &mut FILE) -> c_int {
                             f.mem_pos - f.mem_len,
                         );
                     }
-                    core::ptr::copy_nonoverlapping(
-                        [0u8; 4].as_ptr(),
-                        f.mem_buf.add(f.mem_pos),
-                        4,
-                    );
+                    core::ptr::copy_nonoverlapping([0u8; 4].as_ptr(), f.mem_buf.add(f.mem_pos), 4);
                     *f.mem_user_bufp = f.mem_buf.cast();
                     if !f.mem_user_sizep.is_null() {
                         *f.mem_user_sizep = f.mem_pos / 4;
@@ -901,23 +897,25 @@ unsafe fn flush_unlocked(f: &mut FILE) -> c_int {
     } else if f.last_op == 1 {
         let unread = f.rlen - f.rpos + usize::from(f.unget_len);
         if unread > 0 {
+            // Prefer rewinding so a later reader of the same fd sees unread
+            // bytes. On non-seekable fds (pipes/sockets) Linux/`fflush(3)`
+            // discards the buffered input — failing with `ESPIPE` would break
+            // `pclose` after `fgets` left a newline in the buffer.
             if (f.flags & F_COOKIE) != 0 {
-                let Some(seek_fn) = f.cookie_io.seek else {
-                    // No seek callback: cannot restore the cookie position.
-                    f.flags |= F_ERR;
-                    set_errno(crate::errno::ESPIPE);
-                    return EOF;
-                };
-                let mut pos = -(unread as off_t);
-                // SAFETY: cookie seek with relative rewind of unread bytes.
-                if unsafe { seek_fn(f.cookie, &raw mut pos, SEEK_CUR) } != 0 {
-                    f.flags |= F_ERR;
-                    return EOF;
+                if let Some(seek_fn) = f.cookie_io.seek {
+                    let mut pos = -(unread as off_t);
+                    // SAFETY: cookie seek with relative rewind of unread bytes.
+                    if unsafe { seek_fn(f.cookie, &raw mut pos, SEEK_CUR) } != 0 {
+                        let err = get_errno();
+                        if err != ESPIPE && err != EINVAL {
+                            f.flags |= F_ERR;
+                            return EOF;
+                        }
+                    }
                 }
-            } else if f.fd >= 0 {
-                // Discarding unread data without a successful rewind loses input
-                // on pipes/sockets; surface the error instead (glibc/`musl`).
-                if lseek(f.fd, -(unread as off_t), SEEK_CUR) < 0 {
+            } else if f.fd >= 0 && lseek(f.fd, -(unread as off_t), SEEK_CUR) < 0 {
+                let err = get_errno();
+                if err != ESPIPE && err != EINVAL {
                     f.flags |= F_ERR;
                     return EOF;
                 }
@@ -1102,11 +1100,7 @@ pub(crate) unsafe fn fputc_unlocked_inner(f: &mut FILE, c: c_int) -> c_int {
                 // Zero the seek gap before writing.
                 // SAFETY: `mem_len..pos` is inside the grown buffer.
                 unsafe {
-                    crate::string::memset(
-                        f.mem_buf.add(f.mem_len).cast(),
-                        0,
-                        pos - f.mem_len,
-                    );
+                    crate::string::memset(f.mem_buf.add(f.mem_len).cast(), 0, pos - f.mem_len);
                 }
             }
             // SAFETY: `pos + 1 < f.mem_cap` after ensure.

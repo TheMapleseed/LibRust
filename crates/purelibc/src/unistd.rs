@@ -12,8 +12,8 @@ use crate::errno::{
     get_errno, set_errno,
 };
 use crate::fcntl::{
-    AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, FD_CLOEXEC, F_GETFD,
-    F_GETLK, F_SETFD, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK, O_CLOEXEC, O_NOFOLLOW, O_PATH, fcntl,
+    AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, F_GETFD, F_GETLK,
+    F_SETFD, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK, FD_CLOEXEC, O_CLOEXEC, O_NOFOLLOW, O_PATH, fcntl,
 };
 use crate::ffi::{SyncCell, cstr};
 use crate::signal::SIGCHLD;
@@ -1207,21 +1207,15 @@ unsafe fn faccessat_fallback(
         // inode we actually opened.
         // SAFETY: open the final component without following a trailing symlink.
         let pathfd = unsafe {
-            crate::fcntl::openat_raw(
-                dirfd,
-                pathname,
-                O_PATH | O_NOFOLLOW | O_CLOEXEC,
-                0,
-            )
+            crate::fcntl::openat_raw(dirfd, pathname, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0)
         };
         if pathfd < 0 {
             return -1;
         }
         let mut st = crate::sys::stat::stat::default();
         // SAFETY: empty path + `AT_EMPTY_PATH` stats `pathfd` itself.
-        let st_rc = unsafe {
-            crate::sys::stat::fstatat(pathfd, c"".as_ptr(), &mut st, AT_EMPTY_PATH)
-        };
+        let st_rc =
+            unsafe { crate::sys::stat::fstatat(pathfd, c"".as_ptr(), &mut st, AT_EMPTY_PATH) };
         // SAFETY: `pathfd` was opened above; keep access/`fstatat` errno.
         let _ = unsafe { syscall1(nr::CLOSE, pathfd as usize) };
         if st_rc != 0 {

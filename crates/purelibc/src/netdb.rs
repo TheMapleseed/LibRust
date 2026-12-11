@@ -1100,8 +1100,7 @@ pub unsafe extern "C" fn getaddrinfo(
                                     // NOTFOUND; `[NOTFOUND=return]` must not skip
                                     // later sources on `EAI_AGAIN` / `EAI_FAIL`.
                                     if rc == EAI_AGAIN {
-                                        if nss_ent.stop_on_tryagain || nss_ent.stop_on_unavail
-                                        {
+                                        if nss_ent.stop_on_tryagain || nss_ent.stop_on_unavail {
                                             return rc;
                                         }
                                         soft_nss_unavail = true;
