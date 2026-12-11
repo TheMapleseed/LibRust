@@ -677,7 +677,8 @@ mod tests {
             Some(b"?"),
             LangId::C,
         );
-        let exp = b"? ? ? ? ? ? 16843009 16843009:16843009:16843009 16844909 +467836 ?";
+        // Year 0x01010101+1900 is outside 0..=9999, so `%Y` (via `%c`) is signed.
+        let exp = b"? ? ? ? ? ? 16843009 16843009:16843009:16843009 +16844909 +467836 ?";
         assert_eq!(&big[..n], exp);
 
         let junk_neg = tm {

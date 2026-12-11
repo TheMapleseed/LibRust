@@ -64,7 +64,7 @@ use crate::sync::SpinLock;
 use crate::sys::mman::{MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE};
 use crate::time::{CLOCK_MONOTONIC, CLOCK_REALTIME};
 use crate::types::{clockid_t, pid_t, siginfo_t, size_t, timespec};
-use purelibc_core::signal::{INTERNAL_SIG_MASK, SI_TKILL, SIGCANCEL, SIGSETXID};
+use purelibc_core::signal::{SI_TKILL, SIGCANCEL, SIGSETXID};
 
 const JOINABLE: i32 = 0;
 const DETACHED: i32 = 1;
@@ -156,6 +156,10 @@ struct ThreadRecord {
     start_sigmask: [u64; 16],
     /// Whether [`Self::start_sigmask`] should be installed.
     start_sigmask_set: bool,
+    /// Parent mask captured around `clone` (all signals blocked in the child
+    /// until the trampoline finishes registry setup — prevents fork-in-handler
+    /// deadlocking on `REGISTRY`).
+    start_inherited_mask: u64,
     specific: [AtomicUsize; PTHREAD_KEYS_MAX],
     specific_gen: [AtomicU32; PTHREAD_KEYS_MAX],
 }
@@ -198,6 +202,7 @@ impl ThreadRecord {
             robust_registered: AtomicBool::new(false),
             start_sigmask: [0; 16],
             start_sigmask_set: false,
+            start_inherited_mask: 0,
             robust_head: RobustListHead {
                 list: purelibc_core::pthread::RobustListNode {
                     next: AtomicUsize::new(0),
@@ -2124,34 +2129,18 @@ unsafe extern "C" fn thread_trampoline(arg: *mut c_void) -> ! {
         }
         let _ = futex_wait(&rec.start_gate, 1, None);
     }
+    // Restore the application mask only after registry/TLS setup. The child
+    // inherited a fully blocked mask from `pthread_create` so a concurrent
+    // `pthread_kill` cannot run a handler that `fork`s while we hold `REGISTRY`.
     if rec.start_sigmask_set {
-        // Linux `rt_sigprocmask` requires `sizeof(kernel_sigset_t)` (== 8), not
-        // the userspace `[u64; 16]` footprint — a larger size returns `EINVAL`
-        // and the attr mask would never install. Attr masks strip internals, so
-        // this also unblocks `SIGSETXID` after `bind_self_record` above.
-        // SAFETY: kernel reads 8 bytes from the start of `start_sigmask`.
-        let _ = unsafe {
-            syscall4(
-                nr::RT_SIGPROCMASK,
-                crate::signal::SIG_SETMASK as usize,
-                (&raw const rec.start_sigmask) as usize,
-                0,
-                core::mem::size_of::<u64>(),
-            )
-        };
+        // Linux `rt_sigprocmask` uses `sizeof(kernel_sigset_t)` (== 8), so only
+        // the first word of the userspace `[u64; 16]` attr mask is applied.
+        // Attr masks strip internals, which also unblocks `SIGSETXID` after
+        // `bind_self_record` above. Fail-closed: a silent install miss would
+        // leave the create-time full block (including `SIGCANCEL`/`SIGSETXID`).
+        crate::signal::set_signal_mask_raw(rec.start_sigmask[0]);
     } else {
-        // Inherited clone mask blocked internals; unblock now that TLS is bound.
-        let unblock = INTERNAL_SIG_MASK;
-        // SAFETY: 8-byte kernel sigset.
-        let _ = unsafe {
-            syscall4(
-                nr::RT_SIGPROCMASK,
-                crate::signal::SIG_UNBLOCK as usize,
-                (&raw const unblock) as usize,
-                0,
-                core::mem::size_of::<u64>(),
-            )
-        };
+        crate::signal::set_signal_mask_raw(rec.start_inherited_mask);
     }
     let (func, user_arg) = (rec.start_routine, rec.arg);
     let ret = match func {
@@ -3261,20 +3250,14 @@ pub unsafe extern "C" fn pthread_create(
     // SAFETY: `rec` stays alive until joined/retired.
     let tid_ptr = unsafe { (*rec).tid_futex.as_ptr() };
     ACTIVE_THREAD_COUNT.fetch_add(1, Ordering::AcqRel);
-    // Inherit a mask with libc-internal signals blocked so a concurrent
-    // `set*id` cannot deliver `SIGSETXID` before `bind_self_record`.
-    let mut parent_mask = 0u64;
-    let block_internal = INTERNAL_SIG_MASK;
-    // SAFETY: kernel reads/writes 8-byte `kernel_sigset_t` words.
-    let _ = unsafe {
-        syscall4(
-            nr::RT_SIGPROCMASK,
-            crate::signal::SIG_BLOCK as usize,
-            (&raw const block_internal) as usize,
-            (&raw mut parent_mask) as usize,
-            core::mem::size_of::<u64>(),
-        )
-    };
+    // Block every signal across `clone` (glibc). The child inherits the full
+    // block so application RT signals cannot interrupt trampoline registry
+    // work; the parent restores immediately after `clone` returns.
+    let parent_mask = crate::signal::block_all_signals_raw();
+    // SAFETY: `rec` stays alive until joined/retired.
+    unsafe {
+        (*rec).start_inherited_mask = parent_mask;
+    }
     // SAFETY: `stack_top` has writable bytes; `tid_ptr` stays valid until exit; `thread_trampoline` never returns.
     // The child receives `rec` via the trampoline argument (not `*thread`).
     let raw = unsafe {
@@ -3288,16 +3271,7 @@ pub unsafe extern "C" fn pthread_create(
             rec.cast(),
         )
     };
-    // SAFETY: restore the parent's prior mask (child keeps the blocked copy).
-    let _ = unsafe {
-        syscall4(
-            nr::RT_SIGPROCMASK,
-            crate::signal::SIG_SETMASK as usize,
-            (&raw const parent_mask) as usize,
-            0,
-            core::mem::size_of::<u64>(),
-        )
-    };
+    crate::signal::set_signal_mask_raw(parent_mask);
     match decode(raw) {
         Ok(child_tid) => {
             if needs_sched {

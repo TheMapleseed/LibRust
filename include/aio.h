@@ -146,7 +146,7 @@ extern int aio_write (struct aiocb *__aiocbp) __THROW __nonnull ((1));
 
 /* Initiate list of I/O requests.  */
 extern int lio_listio (int __mode,
-		       struct aiocb *const __list[__restrict_arr],
+		       struct aiocb *__restrict const __list[__restrict_arr],
 		       int __nent, struct sigevent *__restrict __sig)
   __THROW __nonnull ((2));
 
@@ -181,7 +181,7 @@ extern int __REDIRECT_NTH (aio_write, (struct aiocb *__aiocbp), aio_write64)
 
 extern int __REDIRECT_NTH (lio_listio,
 			   (int __mode,
-			    struct aiocb *const __list[__restrict_arr],
+			    struct aiocb *__restrict const __list[__restrict_arr],
 			    int __nent, struct sigevent *__restrict __sig),
 			   lio_listio64) __nonnull ((2));
 
@@ -229,7 +229,7 @@ extern int aio_read64 (struct aiocb64 *__aiocbp) __THROW __nonnull ((1));
 extern int aio_write64 (struct aiocb64 *__aiocbp) __THROW __nonnull ((1));
 
 extern int lio_listio64 (int __mode,
-			 struct aiocb64 *const __list[__restrict_arr],
+			 struct aiocb64 *__restrict const __list[__restrict_arr],
 			 int __nent, struct sigevent *__restrict __sig)
   __THROW __nonnull ((2));
 

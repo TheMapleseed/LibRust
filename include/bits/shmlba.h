@@ -20,10 +20,8 @@
 # error "Never use <bits/shmlba.h> directly; include <sys/shm.h> instead."
 #endif
 
-__BEGIN_DECLS
-
-/* Segment low boundary address multiple.  */
-#define SHMLBA		(__getpagesize ())
-extern int __getpagesize (void) __THROW __attribute__ ((__const__));
-
-__END_DECLS
+/* Segment low boundary address multiple.  A compile-time constant is
+   required for portable `case SHMLBA:` tests; Linux page size is 4KiB on
+   the architectures this port targets (runtime attach still rounds via
+   the kernel).  */
+#define SHMLBA		4096

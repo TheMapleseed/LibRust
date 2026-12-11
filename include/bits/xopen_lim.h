@@ -61,6 +61,10 @@
    to `readv', `writev', etc.  */
 #define	_XOPEN_IOV_MAX	_POSIX_UIO_MAXIOV
 
+/* XPG4.2 minima for path components (sysconf may return a larger value).  */
+#define _XOPEN_NAME_MAX	255
+#define _XOPEN_PATH_MAX	1024
+
 #include <bits/uio_lim.h>
 #ifdef __IOV_MAX
 # define IOV_MAX __IOV_MAX

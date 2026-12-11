@@ -148,10 +148,11 @@
 /* Maximum number of bytes that can be buffered on a socket for send
    or receive.  */
 # define _POSIX_HIWAT		_POSIX_PIPE_BUF
-
-/* Maximum number of elements in an `iovec' array.  */
-# define _POSIX_UIO_MAXIOV	16
 #endif
+
+/* Maximum number of elements in an `iovec' array.  Always defined so
+   `_XOPEN_IOV_MAX` in <bits/xopen_lim.h> stays usable under `_XOPEN_SOURCE=700`.  */
+#define _POSIX_UIO_MAXIOV	16
 
 /* Maximum clock resolution in nanoseconds.  */
 #define _POSIX_CLOCKRES_MIN	20000000

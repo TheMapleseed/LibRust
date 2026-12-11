@@ -908,8 +908,12 @@ fn wcollate_weight(chars: &[wchar_t], i: usize, locale: &[u8]) -> Option<(u32, u
         }
         return Some((u32::from(lower(b)), 1));
     }
-    // Non-ASCII: stable codepoint order (same fallback as narrow non-digraph bytes).
-    Some((c, 1))
+    // Non-ASCII: stable code-unit order (same fallback as narrow non-digraph bytes).
+    // `wchar_t` is `i32` on x86_64 and `u32` on aarch64 — cast to a uniform key.
+    #[allow(clippy::unnecessary_cast)]
+    {
+        Some((c as u32, 1))
+    }
 }
 
 fn wcscoll_chars(a: &[wchar_t], b: &[wchar_t], locale: &[u8]) -> c_int {

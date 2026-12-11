@@ -283,6 +283,8 @@ pub const _SC_NPROCESSORS_ONLN: c_int = 84;
 pub const _SC_MINSIGSTKSZ: c_int = 249;
 /// `sysconf`: recommended alternate signal stack size (glibc `bits/confname.h`).
 pub const _SC_SIGSTKSZ: c_int = 250;
+/// `sysconf`: X/Open UUCP utilities (appended after `_SC_SIGSTKSZ`; not in older glibc).
+pub const _SC_XOPEN_UUCP: c_int = 251;
 /// `sysconf`: max `atexit` callbacks.
 pub const _SC_ATEXIT_MAX: c_int = 87;
 /// `sysconf`: X/Open version.
@@ -1165,8 +1167,9 @@ unsafe fn faccessat_fallback(
             return -1;
         }
         // Mode-bit checks ignore ACLs / file capabilities. Prefer fail-closed
-        // `ENOSYS` over a forged allow when `faccessat2` is unavailable.
-        if flags & AT_EACCESS != 0 {
+        // `ENOSYS` over a forged allow when `faccessat2` is unavailable —
+        // unless euid/egid already equal ruid/rgid (`AT_EACCESS` is then a no-op).
+        if flags & AT_EACCESS != 0 && (geteuid() != getuid() || getegid() != getgid()) {
             set_errno(ENOSYS);
             return -1;
         }
@@ -1223,8 +1226,11 @@ unsafe fn faccessat_fallback(
         }
         // Mode bits ignore ACLs/capabilities. Without `faccessat2`, any R/W/X
         // check can forge allow under a denying ACL — fail closed. `F_OK`
-        // (existence) is still answered from the inode we opened.
-        if flags & AT_EACCESS != 0 || (mode & 0o7) != 0 {
+        // (existence) is still answered from the inode we opened. When
+        // euid/egid == ruid/rgid, `AT_EACCESS` does not change the check.
+        let eaccess_mismatch =
+            flags & AT_EACCESS != 0 && (geteuid() != getuid() || getegid() != getgid());
+        if eaccess_mismatch || (mode & 0o7) != 0 {
             set_errno(ENOSYS);
             return -1;
         }
@@ -1234,11 +1240,24 @@ unsafe fn faccessat_fallback(
     // Old `faccessat` ignores `AT_EACCESS` and checks the real uid/gid. After
     // `seteuid(nobody)` with real uid 0 that wrongly allows access. Prefer
     // fail-closed `ENOSYS` over a forged allow (do not invent setuid dances).
-    if flags & AT_EACCESS != 0 {
-        set_errno(ENOSYS);
-        return -1;
+    // When effective IDs already equal real IDs, `AT_EACCESS` is a no-op
+    // relative to the historical check — safe to use plain `faccessat`
+    // (covers Docker/root and qemu guests without `faccessat2`).
+    let flags = if flags & AT_EACCESS != 0 {
+        if geteuid() != getuid() || getegid() != getgid() {
+            set_errno(ENOSYS);
+            return -1;
+        }
+        flags & !AT_EACCESS
+    } else {
+        flags
+    };
+    if flags != 0 {
+        // Remaining flags (e.g. `AT_SYMLINK_NOFOLLOW`) need their own paths.
+        // SAFETY: same caller contract; `AT_EACCESS` already stripped.
+        return unsafe { faccessat_fallback(dirfd, pathname, mode, flags) };
     }
-    // Residual non-EACCESS flags: historical real-uid check.
+    // Residual: historical real-uid check (equivalent to euid when equal).
     // SAFETY: kernel validates `pathname`.
     let raw = unsafe {
         syscall4(
@@ -2192,6 +2211,7 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
         | _SC_TRACE_INHERIT
         | _SC_TRACE_LOG
         | _SC_XOPEN_STREAMS
+        | _SC_XOPEN_UUCP
         | _SC_V7_ILP32_OFF32
         | _SC_V7_ILP32_OFFBIG
         | _SC_V7_LPBIG_OFFBIG

@@ -1151,6 +1151,11 @@ extern int getsubopt (char **__restrict __optionp,
 #endif
 
 
+#ifdef __USE_XOPEN
+/* Set the 64-bit DES key schedule used by `encrypt` / `setkey` (XSI).  */
+extern void setkey (const char *__key) __THROW __nonnull ((1));
+#endif
+
 /* X/Open pseudo terminal handling.  */
 
 #ifdef __USE_XOPEN2KXSI

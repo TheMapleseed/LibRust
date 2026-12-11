@@ -198,9 +198,11 @@ pub fn cached_rlimit_data_max() -> u64 {
 /// Enables the soft anonymous `PROT_NONE` budget on Rosetta / VirtualApple only.
 ///
 /// Real kernels leave it off. Emulators that trap on VA-fill instead of returning
-/// `ENOMEM` need a soft ceiling on `PROT_NONE` maps so libc-test OOM probes stay
-/// well-defined. Writable anonymous maps (heaps, stacks, TLS) are never limited
-/// by this policy.
+/// `ENOMEM` need a soft ceiling on anonymous `PROT_NONE` maps so libc-test OOM
+/// probes stay well-defined. Once that soft ceiling is hit, further anonymous
+/// growth (including RW heap expansion) also returns `ENOMEM`, matching a real
+/// VA-exhausted kernel — otherwise arenas already carved out keep satisfying
+/// `malloc` after `t_vmfill`.
 pub fn ensure_anon_mmap_budget_policy() {
     if ANON_BUDGET_POLICY_READY.load(Ordering::Acquire) {
         return;
@@ -230,8 +232,16 @@ pub fn prepare_anon_mmap_growth() {
 }
 
 fn host_needs_anon_mmap_budget() -> bool {
+    // Soft VA that traps / never returns `ENOMEM` on PROT_NONE fill:
+    // Rosetta, VirtualApple, and OrbStack Linux VMs. Do **not** key off Apple
+    // CPU implementer `0x61` alone — that also matches bare-metal Asahi, where
+    // the real kernel must keep unlimited anonymous growth.
+    // Trade-off on matched hosts: once the soft ceiling is reached, RW growth
+    // also fails with `ENOMEM` (see `anon_va_soft_exhausted`) so arenas cannot
+    // silently keep serving `malloc` after `t_vmfill`.
     contains_ascii_ci(b"/proc/cpuinfo", b"VirtualApple")
         || contains_ascii_ci(b"/proc/version", b"rosetta")
+        || contains_ascii_ci(b"/proc/version", b"orbstack")
 }
 
 fn contains_ascii_ci(path: &[u8], needle: &[u8]) -> bool {

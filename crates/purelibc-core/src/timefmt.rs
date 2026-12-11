@@ -622,19 +622,25 @@ impl<U: Unit> Out<'_, U> {
     }
 
     /// `do_number_sign_and_padding` plus the final copy.
+    ///
+    /// `force_sign`: emit `+` for non-negative values (glibc `%+` / ISO year rules).
     #[allow(clippy::too_many_arguments)]
     fn emit_digits(
         &mut self,
         cx: &Ctx<'_>,
         negative: bool,
+        force_sign: bool,
         digs: &[u8],
         digits: i64,
         pad: u8,
         mut width: i64,
         case: Case,
     ) -> Option<()> {
-        let mut neg_pending = negative;
-        let total = digs.len() as i64 + i64::from(negative);
+        let signed = negative || force_sign;
+        let mut sign_pending = signed;
+        let sign_byte = if negative { b'-' } else { b'+' };
+        let total = digs.len() as i64 + i64::from(signed);
+        let zero_pad = pad == b'0' || pad == b'+';
         if pad != b'-' {
             let padding = digits - total;
             if padding > 0 {
@@ -645,14 +651,14 @@ impl<U: Unit> Out<'_, U> {
                     }
                     self.fill(padding_u, u32::from(b' '));
                     width = if width > padding { width - padding } else { 0 };
-                } else {
+                } else if zero_pad {
                     if usize::try_from(digits).ok()? >= self.room() {
                         return None;
                     }
-                    if neg_pending {
-                        self.put(self.i, u32::from(b'-'));
+                    if sign_pending {
+                        self.put(self.i, u32::from(sign_byte));
                         self.i += 1;
-                        neg_pending = false;
+                        sign_pending = false;
                     }
                     self.fill(padding_u, u32::from(b'0'));
                     width = 0;
@@ -661,8 +667,8 @@ impl<U: Unit> Out<'_, U> {
         }
         let mut tmp = [0u8; 40];
         let mut n = 0usize;
-        if neg_pending {
-            tmp[n] = b'-';
+        if sign_pending {
+            tmp[n] = sign_byte;
             n += 1;
         }
         let take = digs.len().min(tmp.len() - n);
@@ -685,8 +691,11 @@ impl<U: Unit> Out<'_, U> {
         case: Case,
     ) -> Option<()> {
         let digits = d.max(width);
-        if spacepad && pad != b'0' && pad != b'-' {
+        if spacepad && pad != b'0' && pad != b'-' && pad != b'+' {
             pad = b'_';
+        } else if pad == 0 {
+            // Numeric fields default to zero-pad (`%H` → `05`, not `5`).
+            pad = b'0';
         }
         if modifier == b'O'
             && value >= 0
@@ -707,7 +716,78 @@ impl<U: Unit> Out<'_, U> {
             }
         }
         rev[..n].reverse();
-        self.emit_digits(cx, value < 0, &rev[..n], digits, pad, width, case)
+        // `%+`: force `+` when the field width leaves room for a sign digit.
+        let force_sign = pad == b'+' && value >= 0 && width > n as i64;
+        self.emit_digits(
+            cx,
+            value < 0,
+            force_sign,
+            &rev[..n],
+            digits,
+            pad,
+            width,
+            case,
+        )
+    }
+
+    /// glibc year/`%F` year field: default like `%+4Y` (min width 4; sign when
+    /// year is outside `0..=9999`, or `%+N` width demands an explicit `+`).
+    #[allow(clippy::too_many_arguments)]
+    fn number_year(
+        &mut self,
+        cx: &Ctx<'_>,
+        modifier: u8,
+        value: i64,
+        mut pad: u8,
+        width: i64,
+        case: Case,
+    ) -> Option<()> {
+        // Default `%Y` behaves like zero-padded width-4 with a sign only when
+        // the year is outside `0..=9999`. Explicit `%+N` also signs when width
+        // leaves room for `+`. An explicit `0`/`_`/`-` pad suppresses the
+        // automatic out-of-range `+` (`%05Y` on year 10009 → `10009`).
+        let explicit_plus = pad == b'+';
+        let default_pad = pad == 0;
+        if pad == 0 || pad == b'+' {
+            pad = b'+';
+        }
+        // Explicit width replaces the default 4; do not force `.max(4)` so
+        // `%02Y` can yield `00`.
+        let effective_width = if width < 0 { 4 } else { width };
+        let min_digits = effective_width;
+        if modifier == b'O'
+            && value >= 0
+            && let Some(alt) = cx.loc.alt_digit(value as usize, cx.wide)
+            && !alt.is_empty()
+        {
+            return self.cpy(cx, alt, effective_width, pad, case);
+        }
+        let mut rev = [0u8; 24];
+        let mut n = 0usize;
+        let mut u = value.unsigned_abs();
+        loop {
+            rev[n] = b'0' + (u % 10) as u8;
+            n += 1;
+            u /= 10;
+            if u == 0 {
+                break;
+            }
+        }
+        rev[..n].reverse();
+        let outside = !(0..=9999).contains(&value);
+        let force_sign = value >= 0
+            && ((outside && (default_pad || explicit_plus))
+                || (explicit_plus && effective_width > n as i64));
+        self.emit_digits(
+            cx,
+            value < 0,
+            force_sign,
+            &rev[..n],
+            min_digits,
+            pad,
+            effective_width,
+            case,
+        )
     }
 
     /// `subformat:`.
@@ -721,21 +801,32 @@ impl<U: Unit> Out<'_, U> {
         case: Case,
     ) -> Option<()> {
         let len = run::<U>(cx, sub, None, yr_spec)?;
-        let delta = if width < 0 || (width as u64) < len as u64 {
+        // glibc `%+N` on a composite field (`%F`): if width exceeds the body,
+        // emit a leading `+` then zero-pad (ISO extended year style).
+        let plus_pad = pad == b'+';
+        let need_plus = plus_pad && width > len as i64;
+        let body_with_sign = len + usize::from(need_plus);
+        let delta = if width < 0 || (width as u64) < body_with_sign as u64 {
             0
         } else {
-            usize::try_from(width).ok()? - len
+            usize::try_from(width).ok()? - body_with_sign
         };
-        let incr = len.checked_add(delta)?;
+        let incr = body_with_sign.checked_add(delta)?;
         if incr >= self.room() {
             return None;
         }
         let start = self.i;
         if self.buf.is_some() {
-            let padc = if pad == b'0' { b'0' } else { b' ' };
+            if need_plus {
+                self.put(self.i, u32::from(b'+'));
+                self.i += 1;
+            }
+            let padc = if pad == b'0' || plus_pad { b'0' } else { b' ' };
             for k in 0..delta {
                 self.put(self.i + k, u32::from(padc));
             }
+        } else if need_plus {
+            self.i += 1;
         }
         self.i += delta;
         if let Some(b) = self.buf.as_deref_mut() {
@@ -812,7 +903,11 @@ fn run<U: Unit>(
         loop {
             f += 1;
             match fmt.at(f) {
-                c if c == u32::from(b'_') || c == u32::from(b'-') || c == u32::from(b'0') => {
+                c if c == u32::from(b'_')
+                    || c == u32::from(b'-')
+                    || c == u32::from(b'0')
+                    || c == u32::from(b'+') =>
+                {
                     pad = c as u8;
                 }
                 c if c == u32::from(b'^') => to_up = true,
@@ -867,7 +962,11 @@ fn run<U: Unit>(
             };
         }
         let mut bad = at_end;
-        let year = t.tm_year.wrapping_add(1900);
+        // Use wrapping i32 only for fields that stay in-range; `%Y` / `%F` /
+        // `%G` / `%C` use the i64 year so `tm_year == INT_MAX` formats as
+        // `INT_MAX + 1900` rather than wrapping to a negative value.
+        let year_i32 = t.tm_year.wrapping_add(1900);
+        let year_i64 = i64::from(t.tm_year) + 1900;
         if !at_end {
             match fc {
                 b'%' => {
@@ -945,8 +1044,12 @@ fn run<U: Unit>(
                     {
                         out.cpy(cx, Str::Narrow(name), width, pad, cs!())?;
                     } else {
-                        let c = year / 100 - i32::from(year % 100 < 0);
-                        number!(1, c);
+                        let c = year_i64 / 100 - i64::from(year_i64 % 100 < 0);
+                        // Century defaults to width 2; an explicit width is
+                        // honoured as-is (`%01C` → `0`, not `00`).
+                        let wdig = if width < 0 { 2 } else { width };
+                        let c_pad = if pad == 0 { b'0' } else { pad };
+                        out.number(cx, modifier, wdig, c, false, c_pad, width, cs!())?;
                     }
                 }
                 b'x' => {
@@ -987,7 +1090,23 @@ fn run<U: Unit>(
                     if modifier != 0 {
                         bad = true;
                     } else {
-                        out.subformat(cx, Str::Narrow(b"%Y-%m-%d"), yr_spec, width, pad, cs!())?;
+                        // `%F` ≡ `%Y-%m-%d`, but pad/width apply to the year
+                        // only (glibc). Reserve 6 columns for `-MM-DD`.
+                        let year_width = if width < 0 { -1 } else { (width - 6).max(1) };
+                        out.number_year(cx, 0, year_i64, pad, year_width, cs!())?;
+                        out.cpy(cx, Str::Narrow(b"-"), -1, 0, cs!())?;
+                        out.number(
+                            cx,
+                            0,
+                            2,
+                            i64::from(t.tm_mon.wrapping_add(1)),
+                            false,
+                            b'0',
+                            -1,
+                            cs!(),
+                        )?;
+                        out.cpy(cx, Str::Narrow(b"-"), -1, 0, cs!())?;
+                        out.number(cx, 0, 2, i64::from(t.tm_mday), false, b'0', -1, cs!())?;
                     }
                 }
                 b'H' => {
@@ -1084,7 +1203,7 @@ fn run<U: Unit>(
                         }
                     }
                     rev[..n].reverse();
-                    out.emit_digits(cx, epoch < 0, &rev[..n], 1, pad, width, cs!())?;
+                    out.emit_digits(cx, epoch < 0, false, &rev[..n], 1, pad, width, cs!())?;
                 }
                 b'X' => {
                     if modifier == b'O' {
@@ -1115,7 +1234,7 @@ fn run<U: Unit>(
                     if modifier == b'E' {
                         bad = true;
                     } else {
-                        let mut iso_year = year;
+                        let mut iso_year = year_i32;
                         let mut days = iso_week_days(t.tm_yday, t.tm_wday);
                         if days < 0 {
                             iso_year = iso_year.wrapping_sub(1);
@@ -1135,7 +1254,16 @@ fn run<U: Unit>(
                         }
                         match fc {
                             b'g' => number!(2, (iso_year % 100 + 100) % 100),
-                            b'G' => number!(1, iso_year),
+                            b'G' => {
+                                out.number_year(
+                                    cx,
+                                    modifier,
+                                    i64::from(iso_year),
+                                    pad,
+                                    width,
+                                    cs!(),
+                                )?;
+                            }
                             _ => number!(2, days / 7 + 1),
                         }
                     }
@@ -1194,7 +1322,7 @@ fn run<U: Unit>(
                     if modifier == b'O' {
                         bad = true;
                     } else {
-                        number!(1, year);
+                        out.number_year(cx, modifier, year_i64, pad, width, cs!())?;
                     }
                 }
                 b'y' => {

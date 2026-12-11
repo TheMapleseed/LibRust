@@ -44,9 +44,10 @@ pub unsafe extern "C" fn mmap(
     let prot_none = anonymous && prot == PROT_NONE;
     if anonymous {
         purelibc_alloc::prepare_anon_mmap_growth();
-        // Writable anonymous maps only honor `RLIMIT_DATA`. The Rosetta soft
-        // ceiling applies exclusively to `PROT_NONE` VA-fill (libc-test OOM
-        // probes) so thread stacks / heaps / TLS stay unlimited.
+        // Soft-budget hosts: `PROT_NONE` fill is capped, and once that ceiling
+        // is reached `anon_mmap_try_reserve` also refuses RW growth so heaps
+        // cannot keep satisfying `malloc` after a VA-fill probe. Real kernels
+        // leave the soft budget off — only `RLIMIT_DATA` applies then.
         let allowed = if prot_none {
             purelibc_core::mman::anon_prot_none_try_reserve(len)
         } else {
@@ -72,8 +73,14 @@ pub unsafe extern "C" fn mmap(
     };
     match decode(raw) {
         Ok(address) => {
-            if prot_none {
-                let _ = purelibc_core::mman::anon_prot_none_register(address, len);
+            if prot_none && !purelibc_core::mman::anon_prot_none_register(address, len) {
+                // Tracking table full: fail closed. Ignoring this would leave
+                // charged bytes untracked forever so `munmap` could never
+                // release them and `malloc` would stay `ENOMEM`.
+                let _ = unsafe { syscall6(nr::MUNMAP, address, len, 0, 0, 0, 0) };
+                purelibc_core::mman::anon_prot_none_release(len);
+                set_errno(ENOMEM);
+                return MAP_FAILED;
             }
             address as *mut c_void
         }

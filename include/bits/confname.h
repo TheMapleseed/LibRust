@@ -63,8 +63,10 @@ enum
 #define _PC_ALLOC_SIZE_MIN		_PC_ALLOC_SIZE_MIN
     _PC_SYMLINK_MAX,
 #define _PC_SYMLINK_MAX			_PC_SYMLINK_MAX
-    _PC_2_SYMLINKS
+    _PC_2_SYMLINKS,
 #define _PC_2_SYMLINKS			_PC_2_SYMLINKS
+    _PC_TIMESTAMP_RESOLUTION
+#define _PC_TIMESTAMP_RESOLUTION	_PC_TIMESTAMP_RESOLUTION
   };
 
 /* Values for the argument to `sysconf'.  */
@@ -531,8 +533,12 @@ enum
     _SC_MINSIGSTKSZ,
 #define	_SC_MINSIGSTKSZ			_SC_MINSIGSTKSZ
 
-    _SC_SIGSTKSZ
+    _SC_SIGSTKSZ,
 #define	_SC_SIGSTKSZ			_SC_SIGSTKSZ
+
+    /* Appended: must not be inserted earlier (would shift glibc `_SC_*` ABI). */
+    _SC_XOPEN_UUCP
+#define _SC_XOPEN_UUCP			_SC_XOPEN_UUCP
   };
 
 /* Values for the NAME argument to `confstr'.  */
@@ -676,6 +682,12 @@ enum
 
     _CS_V6_ENV,
 #define _CS_V6_ENV			_CS_V6_ENV
-    _CS_V7_ENV
+    _CS_V7_ENV,
 #define _CS_V7_ENV			_CS_V7_ENV
+
+    /* Appended: must not precede `_CS_V6_ENV` (would shift glibc `_CS_*` ABI). */
+    _CS_POSIX_V7_THREADS_CFLAGS,
+#define _CS_POSIX_V7_THREADS_CFLAGS	_CS_POSIX_V7_THREADS_CFLAGS
+    _CS_POSIX_V7_THREADS_LDFLAGS
+#define _CS_POSIX_V7_THREADS_LDFLAGS	_CS_POSIX_V7_THREADS_LDFLAGS
   };

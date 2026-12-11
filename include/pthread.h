@@ -164,6 +164,19 @@ struct _pthread_cleanup_buffer
   struct _pthread_cleanup_buffer *__prev; /* Chaining of cleanup functions.  */
 };
 
+/* purelibc: push/pop onto the thread cleanup stack so `pthread_exit` /
+   cancellation run handlers (GCC `__cleanup__` / C++ dtors do not). */
+extern void _pthread_cleanup_push (struct _pthread_cleanup_buffer *__buffer,
+				   void (*__routine) (void *),
+				   void *__arg);
+extern void _pthread_cleanup_pop (struct _pthread_cleanup_buffer *__buffer,
+				  int __execute);
+extern void _pthread_cleanup_push_defer (struct _pthread_cleanup_buffer *__buffer,
+					 void (*__routine) (void *),
+					 void *__arg);
+extern void _pthread_cleanup_pop_restore (struct _pthread_cleanup_buffer *__buffer,
+					  int __execute);
+
 /* Cancellation */
 enum
 {
@@ -589,14 +602,21 @@ class __pthread_cleanup_class
 
    pthread_cleanup_push and pthread_cleanup_pop are macros and must always
    be used in matching pairs at the same nesting level of braces.  */
+/* Also register on the libc cleanup stack so `pthread_cancel` /
+   `pthread_exit` run the handler even without C++ exception unwind.
+   The C++ frame keeps `__do_it == 0` so the destructor does not
+   double-invoke on normal `pthread_cleanup_pop`.  */
 #  define pthread_cleanup_push(routine, arg) \
   do {									      \
-    __pthread_cleanup_class __clframe (routine, arg)
+    struct _pthread_cleanup_buffer __clbuf;				      \
+    _pthread_cleanup_push (&__clbuf, (routine), (arg));			      \
+    __pthread_cleanup_class __clframe (routine, arg);			      \
+    __clframe.__setdoit (0)
 
 /* Remove a cleanup handler installed by the matching pthread_cleanup_push.
    If EXECUTE is non-zero, the handler function is called. */
 #  define pthread_cleanup_pop(execute) \
-    __clframe.__setdoit (execute);					      \
+    _pthread_cleanup_pop (&__clbuf, (execute));				      \
   } while (0)
 
 #  ifdef __USE_GNU
@@ -605,15 +625,16 @@ class __pthread_cleanup_class
    cancellation.  */
 #   define pthread_cleanup_push_defer_np(routine, arg) \
   do {									      \
+    struct _pthread_cleanup_buffer __clbuf;				      \
+    _pthread_cleanup_push_defer (&__clbuf, (routine), (arg));		      \
     __pthread_cleanup_class __clframe (routine, arg);			      \
-    __clframe.__defer ()
+    __clframe.__setdoit (0)
 
 /* Remove a cleanup handler as pthread_cleanup_pop does, but also
    restores the cancellation type that was in effect when the matching
    pthread_cleanup_push_defer was called.  */
 #   define pthread_cleanup_pop_restore_np(execute) \
-    __clframe.__restore ();						      \
-    __clframe.__setdoit (execute);					      \
+    _pthread_cleanup_pop_restore (&__clbuf, (execute));			      \
   } while (0)
 #  endif
 # else
@@ -633,19 +654,22 @@ __pthread_cleanup_routine (struct __pthread_cleanup_frame *__frame)
    be called with arguments ARG when the matching pthread_cleanup_pop
    is executed with non-zero EXECUTE argument.
 
-   pthread_cleanup_push and pthread_cleanup_pop are macros and must always
-   be used in matching pairs at the same nesting level of braces.  */
+   Register on the libc cleanup stack (attribute cleanup alone does not
+   run under `pthread_cancel` without forced unwind). `__do_it` stays 0
+   so the attribute does not double-invoke on scope exit.  */
 #  define pthread_cleanup_push(routine, arg) \
   do {									      \
+    struct _pthread_cleanup_buffer __clbuf;				      \
+    _pthread_cleanup_push (&__clbuf, (routine), (arg));			      \
     struct __pthread_cleanup_frame __clframe				      \
       __attribute__ ((__cleanup__ (__pthread_cleanup_routine)))		      \
       = { .__cancel_routine = (routine), .__cancel_arg = (arg),	 	      \
-	  .__do_it = 1 };
+	  .__do_it = 0 };
 
 /* Remove a cleanup handler installed by the matching pthread_cleanup_push.
    If EXECUTE is non-zero, the handler function is called. */
 #  define pthread_cleanup_pop(execute) \
-    __clframe.__do_it = (execute);					      \
+    _pthread_cleanup_pop (&__clbuf, (execute));				      \
   } while (0)
 
 #  ifdef __USE_GNU
@@ -654,19 +678,18 @@ __pthread_cleanup_routine (struct __pthread_cleanup_frame *__frame)
    cancellation.  */
 #   define pthread_cleanup_push_defer_np(routine, arg) \
   do {									      \
+    struct _pthread_cleanup_buffer __clbuf;				      \
+    _pthread_cleanup_push_defer (&__clbuf, (routine), (arg));		      \
     struct __pthread_cleanup_frame __clframe				      \
       __attribute__ ((__cleanup__ (__pthread_cleanup_routine)))		      \
       = { .__cancel_routine = (routine), .__cancel_arg = (arg),		      \
-	  .__do_it = 1 };						      \
-    (void) pthread_setcanceltype (PTHREAD_CANCEL_DEFERRED,		      \
-				  &__clframe.__cancel_type)
+	  .__do_it = 0 };
 
 /* Remove a cleanup handler as pthread_cleanup_pop does, but also
    restores the cancellation type that was in effect when the matching
    pthread_cleanup_push_defer was called.  */
 #   define pthread_cleanup_pop_restore_np(execute) \
-    (void) pthread_setcanceltype (__clframe.__cancel_type, NULL);	      \
-    __clframe.__do_it = (execute);					      \
+    _pthread_cleanup_pop_restore (&__clbuf, (execute));			      \
   } while (0)
 #  endif
 # endif
@@ -676,38 +699,25 @@ __pthread_cleanup_routine (struct __pthread_cleanup_frame *__frame)
    be called with arguments ARG when the matching pthread_cleanup_pop
    is executed with non-zero EXECUTE argument.
 
+   purelibc registers on the thread cleanup stack (`_pthread_cleanup_push`)
+   so `pthread_exit` / cancellation actually run handlers. The glibc-style
+   sigsetjmp unwind path alone does not populate that stack.
+
    pthread_cleanup_push and pthread_cleanup_pop are macros and must always
    be used in matching pairs at the same nesting level of braces.  */
 # define pthread_cleanup_push(routine, arg) \
   do {									      \
-    __pthread_unwind_buf_t __cancel_buf;				      \
-    void (*__cancel_routine) (void *) = (routine);			      \
-    void *__cancel_arg = (arg);						      \
-    int __not_first_call = __sigsetjmp_cancel (__cancel_buf.__cancel_jmp_buf, \
-					       0);			      \
-    if (__glibc_unlikely (__not_first_call))				      \
-      {									      \
-	__cancel_routine (__cancel_arg);				      \
-	__pthread_unwind_next (&__cancel_buf);				      \
-	/* NOTREACHED */						      \
-      }									      \
-									      \
-    __pthread_register_cancel (&__cancel_buf);				      \
+    struct _pthread_cleanup_buffer __clbuf;				      \
+    _pthread_cleanup_push (&__clbuf, (routine), (arg));			      \
     do {
-extern void __pthread_register_cancel (__pthread_unwind_buf_t *__buf)
-     __cleanup_fct_attribute;
 
 /* Remove a cleanup handler installed by the matching pthread_cleanup_push.
    If EXECUTE is non-zero, the handler function is called. */
 # define pthread_cleanup_pop(execute) \
       do { } while (0);/* Empty to allow label before pthread_cleanup_pop.  */\
     } while (0);							      \
-    __pthread_unregister_cancel (&__cancel_buf);			      \
-    if (execute)							      \
-      __cancel_routine (__cancel_arg);					      \
+    _pthread_cleanup_pop (&__clbuf, (execute));				      \
   } while (0)
-extern void __pthread_unregister_cancel (__pthread_unwind_buf_t *__buf)
-  __cleanup_fct_attribute;
 
 # ifdef __USE_GNU
 /* Install a cleanup handler as pthread_cleanup_push does, but also
@@ -715,22 +725,9 @@ extern void __pthread_unregister_cancel (__pthread_unwind_buf_t *__buf)
    cancellation.  */
 #  define pthread_cleanup_push_defer_np(routine, arg) \
   do {									      \
-    __pthread_unwind_buf_t __cancel_buf;				      \
-    void (*__cancel_routine) (void *) = (routine);			      \
-    void *__cancel_arg = (arg);						      \
-    int __not_first_call = __sigsetjmp_cancel (__cancel_buf.__cancel_jmp_buf, \
-					       0);			      \
-    if (__glibc_unlikely (__not_first_call))				      \
-      {									      \
-	__cancel_routine (__cancel_arg);				      \
-	__pthread_unwind_next (&__cancel_buf);				      \
-	/* NOTREACHED */						      \
-      }									      \
-									      \
-    __pthread_register_cancel_defer (&__cancel_buf);			      \
+    struct _pthread_cleanup_buffer __clbuf;				      \
+    _pthread_cleanup_push_defer (&__clbuf, (routine), (arg));		      \
     do {
-extern void __pthread_register_cancel_defer (__pthread_unwind_buf_t *__buf)
-     __cleanup_fct_attribute;
 
 /* Remove a cleanup handler as pthread_cleanup_pop does, but also
    restores the cancellation type that was in effect when the matching
@@ -738,21 +735,9 @@ extern void __pthread_register_cancel_defer (__pthread_unwind_buf_t *__buf)
 #  define pthread_cleanup_pop_restore_np(execute) \
       do { } while (0);/* Empty to allow label before pthread_cleanup_pop.  */\
     } while (0);							      \
-    __pthread_unregister_cancel_restore (&__cancel_buf);		      \
-    if (execute)							      \
-      __cancel_routine (__cancel_arg);					      \
+    _pthread_cleanup_pop_restore (&__clbuf, (execute));			      \
   } while (0)
-extern void __pthread_unregister_cancel_restore (__pthread_unwind_buf_t *__buf)
-  __cleanup_fct_attribute;
 # endif
-
-/* Internal interface to initiate cleanup.  */
-extern void __pthread_unwind_next (__pthread_unwind_buf_t *__buf)
-     __cleanup_fct_attribute __attribute__ ((__noreturn__))
-# ifndef SHARED
-     __attribute__ ((__weak__))
-# endif
-     ;
 #endif
 
 /* Function used in the macros.  Calling __sigsetjmp, with its first

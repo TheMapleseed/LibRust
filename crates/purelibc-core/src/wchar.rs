@@ -237,21 +237,9 @@ pub fn mbrtowc_slice_codeset(
     use crate::locale::Codeset;
     match codeset {
         Codeset::Utf8 => mbrtowc_slice(state, bytes),
-        Codeset::Ascii => {
-            if bytes.is_empty() {
-                return MbDecode::Incomplete;
-            }
-            *state = mbstate_t::default();
-            let b = bytes[0];
-            if b == 0 {
-                return MbDecode::Nul;
-            }
-            if b < 0x80 {
-                MbDecode::Char(1, u32::from(b))
-            } else {
-                MbDecode::Invalid
-            }
-        }
+        // POSIX/glibc `"C"` / `"POSIX"`: every byte is a character; high bytes
+        // use the private-use map `0xDF80..=0xDFFF` (same as `mbrtowc_slice_locale(false)`).
+        Codeset::Ascii => mbrtowc_slice_locale(state, bytes, false),
         Codeset::Iso8859_1 => {
             if bytes.is_empty() {
                 return MbDecode::Incomplete;
@@ -522,7 +510,15 @@ pub fn wcrtomb_state(
             out[..n].copy_from_slice(&buf[..n]);
             Some(n)
         }
-        None if codeset != Codeset::Utf8 && wc >> 7 == 0xe_0000 >> 7 => Some(0),
+        // glibc iconv converters drop Unicode tag characters in legacy
+        // charsets. The POSIX `"C"` / ASCII locale must reject them (`EILSEQ`)
+        // so non-image wide chars are never silently accepted.
+        None if codeset != Codeset::Utf8
+            && codeset != Codeset::Ascii
+            && wc >> 7 == 0xe_0000 >> 7 =>
+        {
+            Some(0)
+        }
         None => None,
     }
 }
@@ -549,14 +545,8 @@ pub fn wcrtomb_slice_codeset(
     use crate::locale::Codeset;
     match codeset {
         Codeset::Utf8 => wcrtomb_slice(wc, out),
-        Codeset::Ascii => {
-            if wc < 0x80 {
-                out[0] = wc as u8;
-                Some(1)
-            } else {
-                None
-            }
-        }
+        // Inverse of the `"C"` decode map above (`wcrtomb_slice_locale(false)`).
+        Codeset::Ascii => wcrtomb_slice_locale(wc, false, out),
         Codeset::Iso8859_1 => {
             if wc <= 0xFF {
                 out[0] = wc as u8;

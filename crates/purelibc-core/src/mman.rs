@@ -24,8 +24,10 @@ static PROT_NONE_TRACK: [ProtNoneTrack; PROT_NONE_TRACK_SLOTS] =
 /// Soft ceiling on anonymous `PROT_NONE` virtual memory.
 ///
 /// Enabled only on hosts where VA-fill traps instead of returning `ENOMEM`
-/// (Rosetta / VirtualApple). Real kernels leave it disabled. RW anonymous maps
-/// (heaps, stacks, TLS) are never charged against this ceiling.
+/// (Rosetta / VirtualApple / OrbStack). Real kernels leave it disabled.
+/// `PROT_NONE` maps are charged against this ceiling; once it is exhausted,
+/// RW anonymous growth is also refused so heap arenas cannot keep serving
+/// `malloc` after a VA-fill probe.
 pub const ANON_PROT_NONE_BUDGET: usize = 8 << 20; // 8 MiB
 
 /// Cap on a single anonymous `PROT_NONE` mapping when the soft budget is enabled.
@@ -140,10 +142,14 @@ pub fn anon_prot_none_release(len: usize) {
 
 /// Records a successful anonymous `PROT_NONE` mapping charged against the soft budget.
 ///
-/// Returns `false` if the tracking table is full (bytes stay charged — safer tighter ceiling).
+/// Returns `true` when tracking is unnecessary (budget off / zero length) or the
+/// slot was claimed. Returns `false` only if the budget is on and the tracking
+/// table is full — callers must then undo the map and
+/// [`anon_prot_none_release`] the charge; leaving bytes charged but untracked
+/// would pin `anon_va_soft_exhausted` forever.
 pub fn anon_prot_none_register(addr: usize, len: usize) -> bool {
-    if addr == 0 || len == 0 || !anon_mmap_budget_enabled() {
-        return false;
+    if !anon_mmap_budget_enabled() || addr == 0 || len == 0 {
+        return true;
     }
     for slot in &PROT_NONE_TRACK {
         if slot
@@ -204,7 +210,9 @@ pub fn anon_prot_none_release_range(addr: usize, len: usize) {
         if lo > cur_addr {
             let left_len = lo - cur_addr;
             if !anon_prot_none_register(cur_addr, left_len) {
-                // Table full: keep bytes charged (safer tighter ceiling).
+                // Untracked remnant: drop its charge so the ceiling cannot stick
+                // after a later munmap that will not find a track slot.
+                anon_prot_none_release(left_len);
             }
         }
         // Right remnant `[hi, cur_end)` — may need a deferred slot if left also remains.
@@ -214,13 +222,15 @@ pub fn anon_prot_none_release_range(addr: usize, len: usize) {
                 splits[split_n] = (hi, right_len);
                 split_n += 1;
             } else if !anon_prot_none_register(hi, right_len) {
-                // Dropped tracking; charge already released for overlap only.
+                anon_prot_none_release(right_len);
             }
         }
     }
 
     for &(a, l) in splits.iter().take(split_n) {
-        let _ = anon_prot_none_register(a, l);
+        if !anon_prot_none_register(a, l) {
+            anon_prot_none_release(l);
+        }
     }
 }
 

@@ -3,17 +3,21 @@
 use core::ffi::{c_char, c_int};
 
 /// Reserve `p->we_offs` initial NULL slots in `p->we_wordv`.
-pub const WRDE_DOOFFS: c_int = 0x0001;
+///
+/// Flag bits must match `include/wordexp.h` / POSIX (`WRDE_NOCMD = 1<<2`).
+/// A shifted `WRDE_NOCMD` would treat the header value as `REUSE` and still run
+/// `/bin/sh` command substitution — fail-closed alignment is a security fix.
+pub const WRDE_DOOFFS: c_int = 1 << 0;
 /// Append newly expanded words to an existing `wordexp_t`.
-pub const WRDE_APPEND: c_int = 0x0002;
-/// Reuse a previously allocated `wordexp_t` (freeing existing entries first).
-pub const WRDE_REUSE: c_int = 0x0004;
-/// Permit printing shell/expansion diagnostics to `stderr`.
-pub const WRDE_SHOWERR: c_int = 0x0008;
-/// Fail with `WRDE_BADVAL` when an unset parameter is expanded without default.
-pub const WRDE_UNDEF: c_int = 0x0010;
+pub const WRDE_APPEND: c_int = 1 << 1;
 /// Fail with `WRDE_CMDSUB` if command substitution is requested.
-pub const WRDE_NOCMD: c_int = 0x0020;
+pub const WRDE_NOCMD: c_int = 1 << 2;
+/// Reuse a previously allocated `wordexp_t` (freeing existing entries first).
+pub const WRDE_REUSE: c_int = 1 << 3;
+/// Permit printing shell/expansion diagnostics to `stderr`.
+pub const WRDE_SHOWERR: c_int = 1 << 4;
+/// Fail with `WRDE_BADVAL` when an unset parameter is expanded without default.
+pub const WRDE_UNDEF: c_int = 1 << 5;
 
 /// Operation unsupported (returned if unsupported).
 pub const WRDE_NOSYS: c_int = -1;

@@ -332,12 +332,15 @@ pub unsafe extern "C" fn sigaction(
 
 /// Blocks every signal, the internal ones included, in the calling thread and
 /// returns the previous kernel mask (glibc `internal_signal_block_all`).
+///
+/// Fail-closed: if `rt_sigprocmask` fails the process aborts rather than
+/// continuing with an open raise/fork race window or a half-applied mask.
 /// Never touches `errno`.
 pub(crate) fn block_all_signals_raw() -> u64 {
     let full = u64::MAX;
     let mut old = 0u64;
     // SAFETY: the kernel reads `full` and writes `old`, both live 8-byte words.
-    let _ = unsafe {
+    let raw = unsafe {
         syscall4(
             nr::RT_SIGPROCMASK,
             SIG_BLOCK as usize,
@@ -346,14 +349,25 @@ pub(crate) fn block_all_signals_raw() -> u64 {
             size_of_kernel_sigset(),
         )
     };
+    if decode(raw).is_err() {
+        // Cannot guarantee the raise/fork critical section or create trampoline.
+        // Do not call `abort()`: it begins with `raise(SIGABRT)` → `raise_direct`
+        // → this helper again, which would recurse if the mask syscall stays
+        // failing (e.g. seccomp `EPERM`). Trap and `_exit` instead.
+        fatal_signal_mask_failure();
+    }
     old
 }
 
 /// Installs the kernel mask `mask` verbatim, internal signals included
-/// (glibc `internal_sigprocmask`). Never touches `errno`.
+/// (glibc `internal_sigprocmask`).
+///
+/// Fail-closed: a failed restore after `block_all_signals_raw` would leave
+/// `SIGCANCEL`/`SIGSETXID` blocked forever — abort rather than desync setxid.
+/// Never touches `errno`.
 pub(crate) fn set_signal_mask_raw(mask: u64) {
     // SAFETY: the kernel reads one live 8-byte word.
-    let _ = unsafe {
+    let raw = unsafe {
         syscall4(
             nr::RT_SIGPROCMASK,
             SIG_SETMASK as usize,
@@ -362,6 +376,17 @@ pub(crate) fn set_signal_mask_raw(mask: u64) {
             size_of_kernel_sigset(),
         )
     };
+    if decode(raw).is_err() {
+        fatal_signal_mask_failure();
+    }
+}
+
+/// Ends the process without going through [`crate::stdlib::abort`] / `raise`,
+/// so a broken `rt_sigprocmask` cannot recurse through `raise_direct`.
+#[inline(never)]
+fn fatal_signal_mask_failure() -> ! {
+    crate::stdlib::abort_instruction();
+    crate::unistd::_exit(127);
 }
 
 /// Returns the kernel's handler for `sig` (`SIG_DFL`, `SIG_IGN` or a function),
@@ -650,19 +675,30 @@ pub extern "C" fn __libc_allocate_rtsig(high: c_int) -> c_int {
     }
 }
 
-/// Sends `sig` to the calling thread with uncached `getpid`/`gettid` syscalls
-/// (glibc's `__raise_direct`), so it targets the right thread even after
-/// `vfork` or `fork`. Returns 0 or the error number.
+/// Sends `sig` to the calling thread (glibc `__raise_direct` / musl `raise`).
 ///
-/// No signals are blocked around `tgkill`: a signal sent to the thread itself
-/// is delivered synchronously, before this returns.
+/// Blocks every other signal around the tid/`tkill` window so a concurrent
+/// handler that `fork`s cannot observe a stale tid and signal the wrong task
+/// (libc-test `raise-race`). The signal being raised is left unblocked before
+/// `tkill` so delivery is synchronous: unblocking a *pending* oneshot
+/// (`SA_RESETHAND`) signal after `tkill` can take the default action on some
+/// kernels instead of running the handler (breaks `sysv_signal` + `raise`,
+/// libc-test `sigreturn`). `tkill` is used instead of `tgkill(getpid,…)` so a
+/// post-fork resume in the child still targets this thread's current tid.
+/// Returns 0 or the error number; never touches `errno`.
 pub(crate) fn raise_direct(sig: c_int) -> c_int {
-    // SAFETY: `getpid`/`gettid`/`tgkill` take no pointer arguments.
-    let raw = unsafe {
-        let pid = syscall0(nr::GETPID) as usize;
-        let tid = syscall0(nr::GETTID) as usize;
-        syscall3(nr::TGKILL, pid, tid, sig as usize)
-    };
+    let saved = block_all_signals_raw();
+    // SAFETY: `gettid` takes no pointer arguments.
+    let tid = unsafe { syscall0(nr::GETTID) as usize };
+    // Unblock only `sig` (kernel bit `sig-1`) so `tkill` delivers under the
+    // still-blocked mask for every other signal. Signal 0 is the POSIX
+    // existence check and never delivers.
+    if (1..=64).contains(&sig) {
+        set_signal_mask_raw(!(1u64 << (sig - 1)));
+    }
+    // SAFETY: `tkill` takes scalar integer arguments.
+    let raw = unsafe { syscall2(nr::TKILL, tid, sig as usize) };
+    set_signal_mask_raw(saved);
     match decode(raw) {
         Ok(_) => 0,
         Err(e) => e.0,

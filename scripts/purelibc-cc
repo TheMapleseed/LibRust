@@ -233,8 +233,15 @@ kernel_include_dir() {
                 ln -s "$src/$tree" "$tmp/$tree"
             fi
         done
+        # `mktemp -d` is mode 0700; the stage must stay world-traversable so
+        # later non-root (or umask-varied) compiler invocations can follow the
+        # kernel UAPI symlinks. Fail closed only on missing trees above.
+        chmod a+rX "$tmp"
         # Another compiler process may have published the directory first.
         mv -T "$tmp" "$stage" 2>/dev/null || rm -rf "$tmp"
+    elif [ ! -x "$stage" ] || [ ! -r "$stage" ]; then
+        # Repair a prior 0700 stage left by older toolchains.
+        chmod a+rX "$stage" 2>/dev/null || true
     fi
     printf '%s\n' "$stage"
 }

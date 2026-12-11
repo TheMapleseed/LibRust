@@ -153,6 +153,20 @@
 # define O_EMPTYPATH	__O_EMPTYPATH	/* Allow empty file name.  */
 #endif
 
+/* POSIX.1-2008: open for execute / search; Linux maps both to O_PATH.  */
+#if defined __USE_XOPEN2K8 || defined __USE_POSIX_IMPLICITLY
+# ifndef O_SEARCH
+#  define O_SEARCH	__O_PATH
+# endif
+# ifndef O_EXEC
+#  define O_EXEC	__O_PATH
+# endif
+/* No Linux-specific TTY init bits; keep the flag defined as 0.  */
+# ifndef O_TTY_INIT
+#  define O_TTY_INIT	0
+# endif
+#endif
+
 /* For now, Linux has no separate synchronicity options for read
    operations.  We define O_RSYNC therefore as the same as O_SYNC
    since this is a superset.  */
