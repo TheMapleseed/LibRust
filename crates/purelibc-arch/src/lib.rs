@@ -14,6 +14,8 @@ pub mod crt;
 pub mod efgcvt;
 pub mod fenv;
 pub mod ldbl;
+#[cfg(target_arch = "aarch64")]
+pub mod math_advsimd;
 pub mod numfmt;
 pub mod pkey;
 #[cfg(feature = "crt")]

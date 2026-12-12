@@ -15,6 +15,33 @@ use crate::sys::auxv::{AT_SECURE, getauxval};
 use crate::unistd::environ;
 use crate::unistd::{getegid, geteuid, getgid, getuid};
 
+c_data_object! {
+    /// glibc `AT_SECURE` latch exported for in-tree tests (`__libc_enable_secure`).
+    ///
+    /// Updated from [`sync_libc_enable_secure`] during CRT startup; readers that
+    /// only inspect the symbol (without going through [`is_secure_execution`])
+    /// still see the kernel auxv bit once CRT has run.
+    #[allow(non_upper_case_globals)]
+    pub static mut __libc_enable_secure: c_int = zeroed(0);
+    strong = "__libc_enable_secure";
+    weak = [];
+}
+
+/// Publish `secure` into the exported [`__libc_enable_secure`] data object.
+fn publish_libc_enable_secure(secure: bool) {
+    // SAFETY: writers are CRT startup or the latch path; readers treat the
+    // value as a process-wide sticky bit matching glibc.
+    unsafe {
+        __libc_enable_secure = c_int::from(secure);
+    }
+}
+
+/// Publish the current secure-execution bit into [`__libc_enable_secure`].
+#[cfg(feature = "crt")]
+pub(crate) fn sync_libc_enable_secure() {
+    publish_libc_enable_secure(is_secure_execution());
+}
+
 /// Latched `AT_SECURE` from the auxiliary vector: `0` unknown, `1` clear, `2` set.
 /// Sticky for the process lifetime (kernel bit does not change after exec).
 static AT_SECURE_LATCH: AtomicU8 = AtomicU8::new(0);
@@ -50,7 +77,9 @@ fn at_secure_latched() -> bool {
 /// remains secure forever.
 #[must_use]
 pub(crate) fn is_secure_execution() -> bool {
-    at_secure_latched() || getuid() != geteuid() || getgid() != getegid()
+    let secure = at_secure_latched() || getuid() != geteuid() || getgid() != getegid();
+    publish_libc_enable_secure(secure);
+    secure
 }
 
 /// Names that must be removed from `environ` under secure execution (glibc/musl-aligned).

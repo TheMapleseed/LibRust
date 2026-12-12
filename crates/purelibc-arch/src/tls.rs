@@ -115,6 +115,12 @@ pub(crate) fn pointer_guard() -> usize {
     POINTER_GUARD.load(Ordering::Acquire)
 }
 
+/// Process-wide pointer-guard value after [`init_main_tls`] has seeded it.
+#[cfg(feature = "crt")]
+pub(crate) fn pointer_guard_value() -> usize {
+    POINTER_GUARD.load(Ordering::Acquire)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 static mut FALLBACK_TCB: X86TcbHead = X86TcbHead {

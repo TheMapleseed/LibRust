@@ -351,40 +351,105 @@ pub extern "C" fn fminimum_mag_numf(x: c_float, y: c_float) -> c_float {
     fminimum_mag_num(f64::from(x), f64::from(y)) as c_float
 }
 
+/// Reduce `x` into roughly `[-1, 1]` half-turns for Annex F `*pi` evaluation.
+#[inline]
+fn reduce_half_turns(x: c_double) -> c_double {
+    let half = x * 0.5;
+    let n = crate::math::round(half);
+    x - 2.0 * n
+}
+
 /// Cosine of π·x (`cospi`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn cospi(x: c_double) -> c_double {
-    crate::math::cos(core::f64::consts::PI * x)
+    if x.is_nan() {
+        return x + x;
+    }
+    if x.is_infinite() {
+        crate::math::math_domain_error();
+        return c_double::NAN;
+    }
+    let r = reduce_half_turns(x);
+    if r == 0.0 {
+        return 1.0;
+    }
+    if r == 1.0 || r == -1.0 {
+        return -1.0;
+    }
+    if r == 0.5 || r == -0.5 {
+        return 0.0;
+    }
+    crate::math::cos(core::f64::consts::PI * r)
 }
 
 /// Single-precision `cospif`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn cospif(x: c_float) -> c_float {
-    crate::math::cosf(core::f32::consts::PI * x)
+    cospi(f64::from(x)) as c_float
 }
 
 /// Sine of π·x (`sinpi`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sinpi(x: c_double) -> c_double {
-    crate::math::sin(core::f64::consts::PI * x)
+    if x.is_nan() {
+        return x + x;
+    }
+    if x.is_infinite() {
+        crate::math::math_domain_error();
+        return c_double::NAN;
+    }
+    let r = reduce_half_turns(x);
+    // Annex F: exact zeros carry the integer's sign (`sinpi(±n)` → `±0`).
+    if r == 0.0 || r == 1.0 || r == -1.0 {
+        return 0.0_f64.copysign(x);
+    }
+    if r == 0.5 {
+        return 1.0;
+    }
+    if r == -0.5 {
+        return -1.0;
+    }
+    crate::math::sin(core::f64::consts::PI * r)
 }
 
 /// Single-precision `sinpif`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sinpif(x: c_float) -> c_float {
-    crate::math::sinf(core::f32::consts::PI * x)
+    sinpi(f64::from(x)) as c_float
 }
 
 /// Tangent of π·x (`tanpi`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tanpi(x: c_double) -> c_double {
-    crate::math::tan(core::f64::consts::PI * x)
+    if x.is_nan() {
+        return x + x;
+    }
+    if x.is_infinite() {
+        crate::math::math_domain_error();
+        return c_double::NAN;
+    }
+    let r = reduce_half_turns(x);
+    if r == 0.0 {
+        return 0.0_f64.copysign(x);
+    }
+    // Odd integers: Annex F wants the opposite sign of `x` (`tanpi(+1)` → `−0`).
+    if r == 1.0 || r == -1.0 {
+        return 0.0_f64.copysign(-x);
+    }
+    // Half-integers are poles: keep a live zero divisor for `FE_DIVBYZERO`.
+    if r == 0.5 {
+        return 1.0 / core::hint::black_box(0.0_f64);
+    }
+    if r == -0.5 {
+        return -1.0 / core::hint::black_box(0.0_f64);
+    }
+    crate::math::tan(core::f64::consts::PI * r)
 }
 
 /// Single-precision `tanpif`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tanpif(x: c_float) -> c_float {
-    crate::math::tanf(core::f32::consts::PI * x)
+    tanpi(f64::from(x)) as c_float
 }
 
 /// `acos(x)/π` (`acospi`).

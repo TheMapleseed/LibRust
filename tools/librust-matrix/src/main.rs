@@ -10,6 +10,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
@@ -380,11 +381,16 @@ async fn main() {
     );
 
     let sem = Arc::new(Semaphore::new(jobs));
+    // Ensure tasks enqueue on the (FIFO) semaphore in cell order. Without this
+    // gate, Tokio may poll a later spawn first and that cell can steal the only
+    // permit under `JOBS=1` (e.g. glibc-tests before check).
+    let start_gate = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::with_capacity(cells.len());
 
     for (idx, cell) in cells.into_iter().enumerate() {
         let root = root.clone();
         let sem = Arc::clone(&sem);
+        let start_gate = Arc::clone(&start_gate);
         let log_name = format!(
             "{idx:02}-{}-{}-{}.log",
             cell.platform.replace('/', "-"),
@@ -393,10 +399,15 @@ async fn main() {
         );
         let log_path = tmp.join(log_name);
         handles.push(tokio::spawn(async move {
+            while start_gate.load(Ordering::Acquire) != idx {
+                tokio::task::yield_now().await;
+            }
             let _permit = sem
                 .acquire()
                 .await
                 .expect("semaphore closed unexpectedly");
+            // Allow the next cell to enqueue (or take a free permit when JOBS>1).
+            start_gate.store(idx + 1, Ordering::Release);
             run_cell(&root, cell, log_path).await
         }));
     }

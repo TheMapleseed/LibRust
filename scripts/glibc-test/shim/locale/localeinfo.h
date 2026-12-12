@@ -11,11 +11,20 @@
 #define PURELIBC_TEST_LOCALEINFO_H 1
 
 #include <locale.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define __LC_LAST 13
 
 struct gconv_fcts;
+
+union locale_data_value
+{
+  const uint32_t *wstr;
+  const char *string;
+  unsigned int word;
+};
 
 struct __locale_data
 {
@@ -32,11 +41,16 @@ struct __locale_data
   unsigned int usage_count;
   int use_translit;
   unsigned int nstrings;
+  /* Trailing items; as-const tests take offsetof/sizeof of this member. */
+  union locale_data_value values[];
 };
 
 struct lc_ctype_data
 {
   const struct gconv_fcts *fcts;
+  bool outdigit_translation_needed;
+  unsigned char outdigit_bytes[10];
+  unsigned char outdigit_bytes_all_equal;
 };
 
 /* The leading member of the object behind `locale_t`. */

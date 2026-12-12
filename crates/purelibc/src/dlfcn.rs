@@ -2017,6 +2017,8 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         core::ptr::write_bytes(mod_mem.cast::<u8>(), 0, core::mem::size_of::<DlModule>());
     }
     let m = unsafe { &mut *mod_mem };
+    // `0` is a valid static-TLS offset; unused maps must use `NO_TLS_OFFSET` (-1).
+    m.link.l_tls_offset = -1;
     // SAFETY: `path` is NUL-terminated.
     let cpath = unsafe { CStr::from_ptr(path) };
     if !store_path(&mut m.path, cpath) {
@@ -3350,6 +3352,8 @@ fn ensure_main_module() {
         core::ptr::write_bytes(mod_mem.cast::<u8>(), 0, core::mem::size_of::<DlModule>());
     }
     let m = unsafe { &mut *mod_mem };
+    // `0` is a valid static-TLS offset; unused maps must use `NO_TLS_OFFSET` (-1).
+    m.link.l_tls_offset = -1;
     m.load_bias = load_bias;
     m.refcount = 1;
     m.global = true;
@@ -3903,7 +3907,8 @@ pub const LT_LIBRARY: c_int = 1;
 pub const LT_LOADED: c_int = 2;
 
 /// `struct link_map`: the public glibc prefix (`l_addr` .. `l_prev`) followed by
-/// the loader's entry type, which the glibc test-suite reads as `l_type`.
+/// the loader-private fields the glibc test-suite reads (must match
+/// `include/link.h` under `_PURELIBC_LINK_MAP_INTERNAL`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LinkMap {
@@ -3919,6 +3924,30 @@ pub struct LinkMap {
     pub l_prev: *mut LinkMap,
     /// Entry kind (`LT_*`).
     pub l_type: c_int,
+    /// `dlopen` / `dlclose` reference count.
+    pub l_direct_opencount: u32,
+    /// Start of the object's mapped VA range.
+    pub l_map_start: usize,
+    /// End of the object's mapped VA range.
+    pub l_map_end: usize,
+    /// TLS module identifier.
+    pub l_tls_modid: usize,
+    /// Static TLS offset (`NO_TLS_OFFSET` when unused).
+    pub l_tls_offset: isize,
+    /// Indexed `DT_*` dynamic entries (testsuite-visible subset).
+    pub l_info: [*mut c_void; 80],
+    /// Program header table in the loaded image.
+    pub l_phdr: *const c_void,
+    /// Number of program headers.
+    pub l_phnum: u16,
+    /// Non-zero when the dynamic section is mapped read-only.
+    pub l_ld_readonly: u32,
+    /// Non-zero when inter-segment holes are absent or protected.
+    pub l_contiguous: u32,
+    /// Non-zero after `_dl_find_object` has processed this map.
+    pub l_find_object_processed: u32,
+    /// Opaque profiling relocation cache.
+    pub l_reloc_result: *mut c_void,
 }
 
 impl LinkMap {
@@ -3930,6 +3959,18 @@ impl LinkMap {
             l_next: null_mut(),
             l_prev: null_mut(),
             l_type: LT_LOADED,
+            l_direct_opencount: 0,
+            l_map_start: 0,
+            l_map_end: 0,
+            l_tls_modid: 0,
+            l_tls_offset: -1,
+            l_info: [null_mut(); 80],
+            l_phdr: core::ptr::null(),
+            l_phnum: 0,
+            l_ld_readonly: 0,
+            l_contiguous: 0,
+            l_find_object_processed: 0,
+            l_reloc_result: null_mut(),
         }
     }
 }
@@ -3987,6 +4028,17 @@ unsafe fn link_map_append(m: *mut DlModule) {
         (*node).l_name = (*m).path.as_mut_ptr().cast();
         (*node).l_ld = (*m).dyn_addr.cast_mut().cast();
         (*node).l_type = LT_LOADED;
+        (*node).l_direct_opencount = (*m).refcount.min(u32::MAX as usize) as u32;
+        let map_start = (*m).map_base as usize;
+        (*node).l_map_start = map_start;
+        (*node).l_map_end = map_start.wrapping_add((*m).map_len);
+        (*node).l_tls_modid = (*m).modid;
+        // Preserve `NO_TLS_OFFSET` until a real static-TLS slot is assigned.
+        if (*node).l_tls_offset == 0 {
+            (*node).l_tls_offset = -1;
+        }
+        (*node).l_phdr = (*m).phdr.cast();
+        (*node).l_phnum = (*m).phnum.min(u16::MAX as usize) as u16;
         (*node).l_next = null_mut();
         let mut tail: *mut LinkMap = &raw mut MAIN_LINK_MAP;
         while !(*tail).l_next.is_null() {
@@ -4722,3 +4774,113 @@ pub unsafe extern "C" fn _dl_mcount_wrapper(_selfpc: *mut c_void) {}
 /// See [`_dl_mcount_wrapper`].
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn _dl_mcount_wrapper_check(_selfpc: *mut c_void) {}
+
+/// Dynamic-linker exception payload (`struct dl_exception`).
+#[repr(C)]
+pub struct DlException {
+    /// Problematical object name (points into `message_buffer` or static).
+    pub objname: *const c_char,
+    /// Error description.
+    pub errstring: *const c_char,
+    /// Heap buffer owning both strings, or null when static.
+    pub message_buffer: *mut c_char,
+}
+
+static DL_OOM: &[u8] = b"out of memory\0";
+
+fn oom_exception(exception: &mut DlException) {
+    exception.objname = c"".as_ptr();
+    exception.errstring = DL_OOM.as_ptr().cast();
+    exception.message_buffer = null_mut();
+}
+
+/// Create a dynamic-linker exception (`_dl_exception_create`).
+///
+/// # Safety
+///
+/// `exception` must be writable; `errstring` must be a valid C string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _dl_exception_create(
+    exception: *mut DlException,
+    objname: *const c_char,
+    errstring: *const c_char,
+) {
+    // SAFETY: caller owns `exception`; strings are NUL-terminated.
+    unsafe {
+        let ex = &mut *exception;
+        let obj = if objname.is_null() {
+            c"".as_ptr()
+        } else {
+            objname
+        };
+        let len_obj = strlen(obj) + 1;
+        let len_err = strlen(errstring) + 1;
+        let buf = malloc(len_obj + len_err).cast::<c_char>();
+        if buf.is_null() {
+            oom_exception(ex);
+            return;
+        }
+        core::ptr::copy_nonoverlapping(errstring, buf, len_err);
+        core::ptr::copy_nonoverlapping(obj, buf.add(len_err), len_obj);
+        ex.errstring = buf;
+        ex.objname = buf.add(len_err);
+        ex.message_buffer = buf;
+    }
+}
+
+/// Formatted dynamic-linker exception (`_dl_exception_create_format`).
+///
+/// # Safety
+///
+/// `exception` must be writable; `fmt` and varargs must match.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _dl_exception_create_format(
+    exception: *mut DlException,
+    objname: *const c_char,
+    fmt: *const c_char,
+    ap: ...
+) {
+    let mut tmp = [0 as c_char; 4096];
+    // SAFETY: stack buffer is writable; `fmt`/`ap` match printf contract.
+    let n = unsafe { crate::stdio::printf::vsnprintf(tmp.as_mut_ptr(), tmp.len(), fmt, ap) };
+    if n < 0 {
+        // SAFETY: `exception` is writable per the caller contract.
+        oom_exception(unsafe { &mut *exception });
+        return;
+    }
+    let _ = n;
+    // SAFETY: formatted NUL-terminated string in `tmp`.
+    unsafe {
+        _dl_exception_create(exception, objname, tmp.as_ptr());
+    }
+}
+
+/// Free a dynamic-linker exception (`_dl_exception_free`).
+///
+/// # Safety
+///
+/// `exception` must be a live exception previously created by the helpers above.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _dl_exception_free(exception: *mut DlException) {
+    // SAFETY: `exception` is a live `DlException`; buffer was malloc'd or null.
+    unsafe {
+        let ex = &mut *exception;
+        if !ex.message_buffer.is_null() {
+            free(ex.message_buffer.cast());
+        }
+        ex.objname = null();
+        ex.errstring = null();
+        ex.message_buffer = null_mut();
+    }
+}
+
+/// Dynamic-linker diagnostic printf (`_dl_dprintf`).
+///
+/// # Safety
+///
+/// `fmt` and varargs must form a valid printf call; `fd` must be open for write.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn _dl_dprintf(fd: c_int, fmt: *const c_char, ap: ...) -> c_int {
+    // SAFETY: forwarded under the same printf/`fd` contract.
+    unsafe { crate::stdio::printf::vdprintf(fd, fmt, ap) }
+}

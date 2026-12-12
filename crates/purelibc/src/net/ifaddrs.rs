@@ -1,6 +1,6 @@
 //! Network interface address enumeration (`<ifaddrs.h>`).
 
-use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+use core::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_ushort, c_void};
 use core::mem::size_of;
 use core::ptr::{self, null_mut};
 
@@ -11,6 +11,7 @@ use crate::malloc::{free, malloc};
 use crate::net::if_::{Ifreq, if_nametoindex};
 use crate::sys::ioctl::ioctl;
 use crate::sys::socket::{SOCK_CLOEXEC, SOCK_DGRAM, socket};
+use crate::types::size_t;
 use crate::unistd::close;
 
 const SIOCGIFFLAGS: c_ulong = 0x8913;
@@ -230,5 +231,85 @@ pub unsafe extern "C" fn freeifaddrs(mut ifa: *mut ifaddrs) {
         // SAFETY: `ifa` points at the start of an `IfAddrsNode` from `getifaddrs`.
         unsafe { free(ifa.cast()) };
         ifa = next;
+    }
+}
+
+/// RFC 3484 address-policy cache entry (`struct in6addrinfo`).
+#[repr(C)]
+pub struct In6AddrInfo {
+    /// Flag bits (`in6ai_deprecated` / `in6ai_homeaddress`).
+    pub flags: c_uchar,
+    /// Prefix length.
+    pub prefixlen: c_uchar,
+    /// Padding.
+    pub _pad: c_ushort,
+    /// Interface index.
+    pub index: c_uint,
+    /// IPv6 address words.
+    pub addr: [c_uint; 4],
+}
+
+/// Fail-closed IPv4/IPv6 presence probe (`__check_pf`).
+///
+/// # Safety
+///
+/// Output pointers must be null or writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __check_pf(
+    seen_ipv4: *mut bool,
+    seen_ipv6: *mut bool,
+    in6ai: *mut *mut In6AddrInfo,
+    in6ailen: *mut size_t,
+) {
+    // SAFETY: optional writable outputs per caller contract.
+    unsafe {
+        if !seen_ipv4.is_null() {
+            *seen_ipv4 = false;
+        }
+        if !seen_ipv6.is_null() {
+            *seen_ipv6 = false;
+        }
+        if !in6ai.is_null() {
+            *in6ai = null_mut();
+        }
+        if !in6ailen.is_null() {
+            *in6ailen = 0;
+        }
+    }
+}
+
+/// Free a list from [`__check_pf`] (`__free_in6ai`).
+///
+/// # Safety
+///
+/// `in6ai` must be null or a heap block from `__check_pf`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __free_in6ai(in6ai: *mut In6AddrInfo) {
+    if !in6ai.is_null() {
+        // SAFETY: allocated with `malloc` by a prior `__check_pf` or test stub.
+        unsafe { free(in6ai.cast()) };
+    }
+}
+
+/// Fail-closed native-address probe (`__check_native`).
+///
+/// # Safety
+///
+/// `a1_native` / `a2_native` must be null or writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __check_native(
+    _a1_index: c_uint,
+    a1_native: *mut c_int,
+    _a2_index: c_uint,
+    a2_native: *mut c_int,
+) {
+    // SAFETY: optional writable ints.
+    unsafe {
+        if !a1_native.is_null() {
+            *a1_native = 0;
+        }
+        if !a2_native.is_null() {
+            *a2_native = 0;
+        }
     }
 }

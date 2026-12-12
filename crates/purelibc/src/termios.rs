@@ -224,6 +224,13 @@ c_function_alias! {
     "cfsetibaud" => cfsetispeed,
     "cfsetobaud" => cfsetospeed,
     "cfsetbaud" => cfsetspeed,
+    // GLIBC_2.0 compat names referenced by in-tree termios tests.
+    "__old_tcgetattr" => tcgetattr,
+    "__old_tcsetattr" => tcsetattr,
+    "__old_cfgetispeed" => cfgetispeed,
+    "__old_cfgetospeed" => cfgetospeed,
+    "__old_cfsetispeed" => cfsetispeed,
+    "__old_cfsetospeed" => cfsetospeed,
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ pub mod nsfs;
 pub mod personality;
 pub mod pidfd;
 pub mod prctl;
+pub mod procutils;
 pub mod ptrace;
 pub mod quota;
 pub mod random;

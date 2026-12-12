@@ -184,22 +184,42 @@ pub extern "C" fn pownf(x: c_float, n: c_int) -> c_float {
     powf(x, n as c_float)
 }
 
-/// Power for positive bases (`powr`); domain errors become NaN.
+/// Power for positive bases (`powr`); domain errors become NaN + `FE_INVALID`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn powr(x: c_double, y: c_double) -> c_double {
-    if x < 0.0 {
-        return f64::NAN;
+    // Annex F: NaN operands quiet via `x + y` (unlike `pow`, which has 1/0 shortcuts).
+    if x.is_nan() || y.is_nan() {
+        return x + y;
     }
-    pow(x, y)
+    // Annex F: negative base, `(±0,±0)`, `(+∞,±0)`, and `(1,±∞)` are invalid.
+    // `-0` is not `< 0`, so treat signed zero via `x == 0.0` separately from negativity.
+    if x < 0.0
+        || (x == 0.0 && y == 0.0)
+        || (x.is_infinite() && x > 0.0 && y == 0.0)
+        || (x == 1.0 && y.is_infinite())
+    {
+        return sqrt(-1.0);
+    }
+    // Canonicalize `-0` so `powr(-0, odd)` is `+0` / `+∞`, not the `pow` signed-zero path.
+    let base = if x == 0.0 { 0.0 } else { x };
+    pow(base, y)
 }
 
 /// Single-precision `powrf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn powrf(x: c_float, y: c_float) -> c_float {
-    if x < 0.0 {
-        return f32::NAN;
+    if x.is_nan() || y.is_nan() {
+        return x + y;
     }
-    powf(x, y)
+    if x < 0.0
+        || (x == 0.0 && y == 0.0)
+        || (x.is_infinite() && x > 0.0 && y == 0.0)
+        || (x == 1.0 && y.is_infinite())
+    {
+        return sqrtf(-1.0);
+    }
+    let base = if x == 0.0 { 0.0 } else { x };
+    powf(base, y)
 }
 
 /// `x^(1/n)` (`rootn`).
@@ -720,6 +740,55 @@ c_function_alias! {
     "totalordermagf32x" => totalordermag,
     "totalordermagf64" => totalordermag,
     "totalordermagf64x" => totalordermag,
+    // Pre-C23 / SHLIB_COMPAT entry points used by `libm-test-compat_*`.
+    "compat_fromfp" => fromfp,
+    "compat_fromfpf" => fromfpf,
+    "compat_fromfpl" => fromfp,
+    "compat_fromfpf32" => fromfpf,
+    "compat_fromfpf32x" => fromfp,
+    "compat_fromfpf64" => fromfp,
+    "compat_fromfpf64x" => fromfp,
+    "compat_fromfpf128" => fromfp,
+    "compat_fromfpx" => fromfpx,
+    "compat_fromfpxf" => fromfpxf,
+    "compat_fromfpxl" => fromfpx,
+    "compat_fromfpxf32" => fromfpxf,
+    "compat_fromfpxf32x" => fromfpx,
+    "compat_fromfpxf64" => fromfpx,
+    "compat_fromfpxf64x" => fromfpx,
+    "compat_fromfpxf128" => fromfpx,
+    "compat_ufromfp" => ufromfp,
+    "compat_ufromfpf" => ufromfpf,
+    "compat_ufromfpl" => ufromfp,
+    "compat_ufromfpf32" => ufromfpf,
+    "compat_ufromfpf32x" => ufromfp,
+    "compat_ufromfpf64" => ufromfp,
+    "compat_ufromfpf64x" => ufromfp,
+    "compat_ufromfpf128" => ufromfp,
+    "compat_ufromfpx" => ufromfpx,
+    "compat_ufromfpxf" => ufromfpxf,
+    "compat_ufromfpxl" => ufromfpx,
+    "compat_ufromfpxf32" => ufromfpxf,
+    "compat_ufromfpxf32x" => ufromfpx,
+    "compat_ufromfpxf64" => ufromfpx,
+    "compat_ufromfpxf64x" => ufromfpx,
+    "compat_ufromfpxf128" => ufromfpx,
+    "compat_totalorder" => totalorder,
+    "compat_totalorderf" => totalorderf,
+    "compat_totalorderl" => totalorder,
+    "compat_totalorderf32" => totalorderf,
+    "compat_totalorderf32x" => totalorder,
+    "compat_totalorderf64" => totalorder,
+    "compat_totalorderf64x" => totalorder,
+    "compat_totalorderf128" => totalorder,
+    "compat_totalordermag" => totalordermag,
+    "compat_totalordermagf" => totalordermagf,
+    "compat_totalordermagl" => totalordermag,
+    "compat_totalordermagf32" => totalordermagf,
+    "compat_totalordermagf32x" => totalordermag,
+    "compat_totalordermagf64" => totalordermag,
+    "compat_totalordermagf64x" => totalordermag,
+    "compat_totalordermagf128" => totalordermag,
 }
 
 /// Narrowing multiply (`fmul`).

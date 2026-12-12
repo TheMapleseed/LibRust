@@ -8,10 +8,79 @@ use purelibc_core::net::{
     ntohs_u16, parse_ipv4, parse_ipv4_aton, parse_ipv6,
 };
 
-use crate::errno::{EAFNOSUPPORT, ENOSPC, set_errno};
+use crate::errno::{EAFNOSUPPORT, EINVAL, ENOSPC, set_errno};
 use crate::ffi::{SyncCell, cstr};
-use crate::netinet::in_::{in_addr, in_addr_t};
-use crate::types::socklen_t;
+use crate::netinet::in_::{in_addr, in_addr_t, in6_addr};
+use crate::types::{size_t, socklen_t};
+
+#[inline]
+fn in6_is_addr_linklocal(a: &in6_addr) -> bool {
+    a.s6_addr[0] == 0xfe && (a.s6_addr[1] & 0xc0) == 0x80
+}
+
+#[inline]
+fn in6_is_addr_mc_nodelocal(a: &in6_addr) -> bool {
+    a.s6_addr[0] == 0xff && (a.s6_addr[1] & 0x0f) == 0x01
+}
+
+#[inline]
+fn in6_is_addr_mc_linklocal(a: &in6_addr) -> bool {
+    a.s6_addr[0] == 0xff && (a.s6_addr[1] & 0x0f) == 0x02
+}
+
+/// Parses `scope` as an IPv6 scope id for `address` (`__inet6_scopeid_pton`).
+///
+/// For link-/node-local addresses, `scope` may be an interface name; otherwise
+/// (and as a fallback) it must be a decimal interface index.
+///
+/// # Safety
+///
+/// `address` and `result` must be valid; `scope` must be a NUL-terminated string.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __inet6_scopeid_pton(
+    address: *const in6_addr,
+    scope: *const c_char,
+    result: *mut u32,
+) -> c_int {
+    if address.is_null() || scope.is_null() || result.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: `address`/`scope`/`result` validated above.
+    unsafe {
+        let addr = &*address;
+        if in6_is_addr_linklocal(addr)
+            || in6_is_addr_mc_nodelocal(addr)
+            || in6_is_addr_mc_linklocal(addr)
+        {
+            let number = crate::net::if_::if_nametoindex(scope);
+            if number != 0 {
+                *result = number;
+                return 0;
+            }
+        }
+        let Some(bytes) = cstr(scope) else {
+            set_errno(EINVAL);
+            return -1;
+        };
+        if bytes.first().is_some_and(|b| b.is_ascii_digit()) {
+            let mut val: u64 = 0;
+            let mut i = 0;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                val = val
+                    .saturating_mul(10)
+                    .saturating_add(u64::from(bytes[i] - b'0'));
+                i += 1;
+            }
+            if i == bytes.len() && val <= u64::from(u32::MAX) {
+                *result = val as u32;
+                return 0;
+            }
+        }
+    }
+    set_errno(EINVAL);
+    -1
+}
 
 /// Converts 32-bit `hostlong` from host to network byte order (`htonl`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
@@ -143,6 +212,62 @@ pub unsafe extern "C" fn inet_aton(cp: *const c_char, inp: *mut in_addr) -> c_in
         unsafe { (*inp).s_addr = u32::from_ne_bytes(octets) };
     }
     1
+}
+
+/// `inet_aton` that requires the entire string to be consumed (`__inet_aton_exact`).
+///
+/// Same permissive syntax as [`inet_aton`] (hex/octal/shorthand); unlike a
+/// partial parse, any trailing junk fails.
+///
+/// # Safety
+///
+/// `cp` must be NUL-terminated; `inp` may be null or writable for `in_addr`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __inet_aton_exact(cp: *const c_char, inp: *mut in_addr) -> c_int {
+    // SAFETY: same contract as `inet_aton`; `parse_ipv4_aton` consumes all bytes.
+    unsafe { inet_aton(cp, inp) }
+}
+
+/// Length-bounded `inet_pton` (`__inet_pton_length`).
+///
+/// # Safety
+///
+/// `src` must be readable for `srclen` bytes; `dst` writable for the address size.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __inet_pton_length(
+    af: c_int,
+    src: *const c_char,
+    srclen: size_t,
+    dst: *mut c_void,
+) -> c_int {
+    if src.is_null() || dst.is_null() {
+        return 0;
+    }
+    if af != AF_INET && af != AF_INET6 {
+        set_errno(EAFNOSUPPORT);
+        return -1;
+    }
+    // SAFETY: `src` is readable for `srclen` bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(src.cast::<u8>(), srclen) };
+    match af {
+        AF_INET => {
+            let Some(octets) = parse_ipv4(bytes) else {
+                return 0;
+            };
+            // SAFETY: `dst` has 4 writable bytes for `in_addr`.
+            unsafe { core::ptr::copy_nonoverlapping(octets.as_ptr(), dst.cast::<u8>(), 4) };
+            1
+        }
+        AF_INET6 => {
+            let Some(octets) = parse_ipv6(bytes) else {
+                return 0;
+            };
+            // SAFETY: `dst` has 16 writable bytes for `in6_addr`.
+            unsafe { core::ptr::copy_nonoverlapping(octets.as_ptr(), dst.cast::<u8>(), 16) };
+            1
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// Parses permissive IPv4 notation returning network-order address or `INADDR_NONE` (`inet_addr(3)`).

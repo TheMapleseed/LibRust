@@ -77,6 +77,8 @@ pub unsafe extern "C" fn mmap(
                 // Tracking table full: fail closed. Ignoring this would leave
                 // charged bytes untracked forever so `munmap` could never
                 // release them and `malloc` would stay `ENOMEM`.
+                // SAFETY: `address`/`len` are the exact range just returned by
+                // `mmap`; the kernel validates alignment and range.
                 let _ = unsafe { syscall6(nr::MUNMAP, address, len, 0, 0, 0, 0) };
                 purelibc_core::mman::anon_prot_none_release(len);
                 set_errno(ENOMEM);

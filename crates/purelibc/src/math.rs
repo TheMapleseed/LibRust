@@ -17,8 +17,101 @@ pub use purelibc_arch::ldbl::{
 use purelibc_core::classify;
 use purelibc_core::math::{self as core_math, RoundMode};
 
-use crate::fenv::{FE_DOWNWARD, FE_TOWARDZERO, FE_UPWARD, fegetround};
+use crate::errno::{EDOM, ERANGE, set_errno};
+use crate::fenv::{
+    FE_DIVBYZERO, FE_DOWNWARD, FE_INVALID, FE_OVERFLOW, FE_TOWARDZERO, FE_UNDERFLOW, FE_UPWARD,
+    fegetround, feraiseexcept,
+};
 use crate::ffi::{cstr, write_out};
+
+/// Domain error for IEEE math: set `errno` and raise `FE_INVALID` (glibc).
+#[inline]
+pub(crate) fn math_domain_error() {
+    set_errno(EDOM);
+    let _ = feraiseexcept(FE_INVALID);
+}
+
+/// Range error: overflow (`FE_OVERFLOW`) or underflow (`FE_UNDERFLOW`).
+#[inline]
+fn math_range_overflow() {
+    set_errno(ERANGE);
+    let _ = feraiseexcept(FE_OVERFLOW);
+}
+
+/// Range error for pole / divide-by-zero cases (`log(0)`, `atanh(±1)`).
+#[inline]
+fn math_range_divbyzero() {
+    set_errno(ERANGE);
+    let _ = feraiseexcept(FE_DIVBYZERO);
+}
+
+/// Range error for gradual underflow to zero.
+#[inline]
+fn math_range_underflow() {
+    set_errno(ERANGE);
+    let _ = feraiseexcept(FE_UNDERFLOW);
+}
+
+/// After an exponential-family call: set `ERANGE` when the result overflowed
+/// or underflowed to zero from a non-zero finite input.
+#[inline]
+fn check_exp_range(x: c_double, r: c_double) -> c_double {
+    if r.is_infinite() && x.is_finite() {
+        math_range_overflow();
+    } else if r == 0.0 && x.is_finite() && x != 0.0 {
+        math_range_underflow();
+    }
+    r
+}
+
+/// Float variant of [`check_exp_range`].
+#[inline]
+fn check_expf_range(x: c_float, r: c_float) -> c_float {
+    if r.is_infinite() && x.is_finite() {
+        math_range_overflow();
+    } else if r == 0.0 && x.is_finite() && x != 0.0 {
+        math_range_underflow();
+    }
+    r
+}
+
+/// True when `x` is a signaling NaN (IEEE 754 binary64).
+#[inline]
+fn is_signaling_f64(x: c_double) -> bool {
+    let bits = x.to_bits();
+    let exp = (bits >> 52) & 0x7ff;
+    let sig = bits & ((1u64 << 52) - 1);
+    exp == 0x7ff && sig != 0 && (sig & (1u64 << 51)) == 0
+}
+
+/// True when `x` is a signaling NaN (IEEE 754 binary32).
+#[inline]
+fn is_signaling_f32(x: c_float) -> bool {
+    let bits = x.to_bits();
+    let exp = (bits >> 23) & 0xff;
+    let sig = bits & ((1u32 << 23) - 1);
+    exp == 0xff && sig != 0 && (sig & (1u32 << 22)) == 0
+}
+
+/// Quiet a signaling NaN operand and raise `FE_INVALID` (no `errno` change).
+#[inline]
+fn quiet_signaling_f64(x: c_double, y: c_double) -> Option<c_double> {
+    if is_signaling_f64(x) || is_signaling_f64(y) {
+        let _ = feraiseexcept(FE_INVALID);
+        return Some(c_double::NAN);
+    }
+    None
+}
+
+/// Float variant of [`quiet_signaling_f64`].
+#[inline]
+fn quiet_signaling_f32(x: c_float, y: c_float) -> Option<c_float> {
+    if is_signaling_f32(x) || is_signaling_f32(y) {
+        let _ = feraiseexcept(FE_INVALID);
+        return Some(c_float::NAN);
+    }
+    None
+}
 
 #[inline]
 fn active_round_mode() -> RoundMode {
@@ -451,12 +544,20 @@ c_function_alias! {
 /// Square root (`sqrt`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sqrt(x: c_double) -> c_double {
+    if x < 0.0 {
+        math_domain_error();
+        return c_double::NAN;
+    }
     purelibc_arch::fenv::sqrt_f64(x)
 }
 
 /// Single-precision square root (`sqrtf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sqrtf(x: c_float) -> c_float {
+    if x < 0.0 {
+        math_domain_error();
+        return c_float::NAN;
+    }
     purelibc_arch::fenv::sqrt_f32(x)
 }
 
@@ -885,24 +986,40 @@ pub unsafe extern "C" fn nanf(tagp: *const c_char) -> c_float {
 /// Sine (`sin`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sin(x: c_double) -> c_double {
+    if x.is_infinite() {
+        math_domain_error();
+        return c_double::NAN;
+    }
     core_math::sin(x)
 }
 
 /// Single-precision sine (`sinf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sinf(x: c_float) -> c_float {
+    if x.is_infinite() {
+        math_domain_error();
+        return c_float::NAN;
+    }
     narrow_f32_below(core_math::sin(f64::from(x)))
 }
 
 /// Cosine (`cos`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn cos(x: c_double) -> c_double {
+    if x.is_infinite() {
+        math_domain_error();
+        return c_double::NAN;
+    }
     core_math::cos(x)
 }
 
 /// Single-precision cosine (`cosf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn cosf(x: c_float) -> c_float {
+    if x.is_infinite() {
+        math_domain_error();
+        return c_float::NAN;
+    }
     core_math::cos(f64::from(x)) as c_float
 }
 
@@ -913,8 +1030,12 @@ pub extern "C" fn cosf(x: c_float) -> c_float {
 /// `sinp` and `cosp` must be null or writable for `c_double`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn sincos(x: c_double, sinp: *mut c_double, cosp: *mut c_double) {
-    let s = core_math::sin(x);
-    let c = core_math::cos(x);
+    let (s, c) = if x.is_infinite() {
+        math_domain_error();
+        (c_double::NAN, c_double::NAN)
+    } else {
+        (core_math::sin(x), core_math::cos(x))
+    };
     // SAFETY: `sinp` and `cosp` are null or writable per caller contract.
     unsafe {
         write_out(sinp, s);
@@ -929,9 +1050,16 @@ pub unsafe extern "C" fn sincos(x: c_double, sinp: *mut c_double, cosp: *mut c_d
 /// `sinp` and `cosp` must be null or writable for `c_float`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn sincosf(x: c_float, sinp: *mut c_float, cosp: *mut c_float) {
-    let xf = f64::from(x);
-    let s = narrow_f32_below(core_math::sin(xf));
-    let c = core_math::cos(xf) as c_float;
+    let (s, c) = if x.is_infinite() {
+        math_domain_error();
+        (c_float::NAN, c_float::NAN)
+    } else {
+        let xf = f64::from(x);
+        (
+            narrow_f32_below(core_math::sin(xf)),
+            core_math::cos(xf) as c_float,
+        )
+    };
     // SAFETY: `sinp` and `cosp` are null or writable per caller contract.
     unsafe {
         write_out(sinp, s);
@@ -942,12 +1070,20 @@ pub unsafe extern "C" fn sincosf(x: c_float, sinp: *mut c_float, cosp: *mut c_fl
 /// Tangent (`tan`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tan(x: c_double) -> c_double {
+    if x.is_infinite() {
+        math_domain_error();
+        return c_double::NAN;
+    }
     core_math::tan(x)
 }
 
 /// Single-precision tangent (`tanf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tanf(x: c_float) -> c_float {
+    if x.is_infinite() {
+        math_domain_error();
+        return c_float::NAN;
+    }
     narrow_f32_above(core_math::tan(f64::from(x)))
 }
 
@@ -978,137 +1114,225 @@ pub extern "C" fn atan2f(y: c_float, x: c_float) -> c_float {
 /// Arc sine (`asin`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn asin(x: c_double) -> c_double {
+    if x.abs() > 1.0 {
+        math_domain_error();
+        return c_double::NAN;
+    }
     core_math::asin(x)
 }
 
 /// Single-precision arc sine (`asinf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn asinf(x: c_float) -> c_float {
+    if x.abs() > 1.0 {
+        math_domain_error();
+        return c_float::NAN;
+    }
     narrow_f32_above(core_math::asin(f64::from(x)))
 }
 
 /// Arc cosine (`acos`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn acos(x: c_double) -> c_double {
+    if x.abs() > 1.0 {
+        math_domain_error();
+        return c_double::NAN;
+    }
     core_math::acos(x)
 }
 
 /// Single-precision arc cosine (`acosf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn acosf(x: c_float) -> c_float {
+    if x.abs() > 1.0 {
+        math_domain_error();
+        return c_float::NAN;
+    }
     core_math::acos(f64::from(x)) as c_float
 }
 
 /// Base-$e$ exponential (`exp`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn exp(x: c_double) -> c_double {
-    core_math::exp(x)
+    check_exp_range(x, core_math::exp(x))
 }
 
 /// Single-precision base-$e$ exponential (`expf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn expf(x: c_float) -> c_float {
-    core_math::exp(f64::from(x)) as c_float
+    check_expf_range(x, core_math::exp(f64::from(x)) as c_float)
 }
 
 /// Base-2 exponential (`exp2`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn exp2(x: c_double) -> c_double {
-    core_math::exp2(x)
+    check_exp_range(x, core_math::exp2(x))
 }
 
 /// Single-precision base-2 exponential (`exp2f`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn exp2f(x: c_float) -> c_float {
-    core_math::exp2(f64::from(x)) as c_float
+    check_expf_range(x, core_math::exp2(f64::from(x)) as c_float)
 }
 
 /// Base-10 exponential (`exp10`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn exp10(x: c_double) -> c_double {
-    core_math::exp10(x)
+    check_exp_range(x, core_math::exp10(x))
 }
 
 /// Single-precision base-10 exponential (`exp10f`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn exp10f(x: c_float) -> c_float {
-    core_math::exp10(f64::from(x)) as c_float
+    check_expf_range(x, core_math::exp10(f64::from(x)) as c_float)
 }
 
 /// Legacy GNU alias for `exp10` (`pow10`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn pow10(x: c_double) -> c_double {
-    core_math::exp10(x)
+    exp10(x)
 }
 
 /// Legacy GNU alias for `exp10f` (`pow10f`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn pow10f(x: c_float) -> c_float {
-    core_math::exp10(f64::from(x)) as c_float
+    exp10f(x)
 }
 
 /// Accurate `exp(x) - 1` (`expm1`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn expm1(x: c_double) -> c_double {
-    core_math::expm1(x)
+    check_exp_range(x, core_math::expm1(x))
 }
 
 /// Single-precision accurate `exp(x) - 1` (`expm1f`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn expm1f(x: c_float) -> c_float {
     let v = core_math::expm1(f64::from(x));
-    if x < 0.0 {
+    let r = if x < 0.0 {
         narrow_f32_below(v)
     } else {
         narrow_f32_above(v)
-    }
+    };
+    check_expf_range(x, r)
 }
 
 /// Natural logarithm (`log`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn log(x: c_double) -> c_double {
+    if x < 0.0 {
+        math_domain_error();
+        return c_double::NAN;
+    }
+    if x == 0.0 {
+        math_range_divbyzero();
+        return c_double::NEG_INFINITY;
+    }
     core_math::log(x)
 }
 
 /// Single-precision natural logarithm (`logf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn logf(x: c_float) -> c_float {
+    if x < 0.0 {
+        math_domain_error();
+        return c_float::NAN;
+    }
+    if x == 0.0 {
+        math_range_divbyzero();
+        return c_float::NEG_INFINITY;
+    }
     core_math::log(f64::from(x)) as c_float
 }
 
 /// Base-2 logarithm (`log2`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn log2(x: c_double) -> c_double {
+    if x < 0.0 {
+        math_domain_error();
+        return c_double::NAN;
+    }
+    if x == 0.0 {
+        math_range_divbyzero();
+        return c_double::NEG_INFINITY;
+    }
     core_math::log2(x)
 }
 
 /// Single-precision base-2 logarithm (`log2f`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn log2f(x: c_float) -> c_float {
+    if x < 0.0 {
+        math_domain_error();
+        return c_float::NAN;
+    }
+    if x == 0.0 {
+        math_range_divbyzero();
+        return c_float::NEG_INFINITY;
+    }
     core_math::log2(f64::from(x)) as c_float
 }
 
 /// Base-10 logarithm (`log10`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn log10(x: c_double) -> c_double {
+    if x < 0.0 {
+        math_domain_error();
+        return c_double::NAN;
+    }
+    if x == 0.0 {
+        math_range_divbyzero();
+        return c_double::NEG_INFINITY;
+    }
     core_math::log10(x)
 }
 
 /// Single-precision base-10 logarithm (`log10f`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn log10f(x: c_float) -> c_float {
+    if x < 0.0 {
+        math_domain_error();
+        return c_float::NAN;
+    }
+    if x == 0.0 {
+        math_range_divbyzero();
+        return c_float::NEG_INFINITY;
+    }
     core_math::log10(f64::from(x)) as c_float
 }
 
 /// Accurate `log(1 + x)` (`log1p`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn log1p(x: c_double) -> c_double {
+    // Propagate NaN without raising; core's `x+x` path can trip INVALID on sNaN.
+    if x.is_nan() {
+        return x;
+    }
+    if x < -1.0 {
+        math_domain_error();
+        return c_double::NAN;
+    }
+    if x == -1.0 {
+        math_range_divbyzero();
+        return c_double::NEG_INFINITY;
+    }
     core_math::log1p(x)
 }
 
 /// Single-precision accurate `log(1 + x)` (`log1pf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn log1pf(x: c_float) -> c_float {
+    if x.is_nan() {
+        return x;
+    }
+    if x < -1.0 {
+        math_domain_error();
+        return c_float::NAN;
+    }
+    if x == -1.0 {
+        math_range_divbyzero();
+        return c_float::NEG_INFINITY;
+    }
     let v = core_math::log1p(f64::from(x));
     if x < 0.0 {
         narrow_f32_above(v)
@@ -1120,37 +1344,80 @@ pub extern "C" fn log1pf(x: c_float) -> c_float {
 /// Power function `x^y` (`pow`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn pow(x: c_double, y: c_double) -> c_double {
-    core_math::pow(x, y)
+    // Signaling NaNs must raise INVALID even for the `y==0` / `x==1` shortcuts.
+    if let Some(nan) = quiet_signaling_f64(x, y) {
+        return nan;
+    }
+    // Finite negative base with a non-integer exponent is a domain error.
+    // `-inf` is not a domain error (IEEE: `pow(-inf, ±0.5)` is `±inf` / `0`).
+    if x.is_finite() && x < 0.0 && y.is_finite() && y != core_math::f64_trunc(y) {
+        math_domain_error();
+        return c_double::NAN;
+    }
+    let r = core_math::pow(x, y);
+    if x.is_finite() && y.is_finite() {
+        if x == 0.0 && r.is_infinite() {
+            // Pole: errno ERANGE; FE_DIVBYZERO comes from the core eval — no OVERFLOW.
+            set_errno(ERANGE);
+        } else if x != 0.0 {
+            if r.is_infinite() {
+                math_range_overflow();
+            } else if r == 0.0 && y != 0.0 {
+                math_range_underflow();
+            }
+        }
+    }
+    r
 }
 
 /// Single-precision power function `x^y` (`powf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn powf(x: c_float, y: c_float) -> c_float {
-    core_math::pow(f64::from(x), f64::from(y)) as c_float
+    if let Some(nan) = quiet_signaling_f32(x, y) {
+        return nan;
+    }
+    let y64 = f64::from(y);
+    if x.is_finite() && x < 0.0 && y.is_finite() && y64 != core_math::f64_trunc(y64) {
+        math_domain_error();
+        return c_float::NAN;
+    }
+    let r = core_math::pow(f64::from(x), y64) as c_float;
+    if x.is_finite() && y.is_finite() {
+        if x == 0.0 && r.is_infinite() {
+            set_errno(ERANGE);
+        } else if x != 0.0 {
+            if r.is_infinite() {
+                math_range_overflow();
+            } else if r == 0.0 && y != 0.0 {
+                math_range_underflow();
+            }
+        }
+    }
+    r
 }
 
 /// Hyperbolic sine (`sinh`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sinh(x: c_double) -> c_double {
-    core_math::sinh(x)
+    check_exp_range(x, core_math::sinh(x))
 }
 
 /// Single-precision hyperbolic sine (`sinhf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sinhf(x: c_float) -> c_float {
-    narrow_f32_above(core_math::sinh(f64::from(x)))
+    check_expf_range(x, narrow_f32_above(core_math::sinh(f64::from(x))))
 }
 
 /// Hyperbolic cosine (`cosh`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn cosh(x: c_double) -> c_double {
-    core_math::cosh(x)
+    check_exp_range(x, core_math::cosh(x))
 }
 
 /// Single-precision hyperbolic cosine (`coshf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn coshf(x: c_float) -> c_float {
-    core_math::cosh(f64::from(x)) as c_float
+    check_expf_range(x, core_math::cosh(f64::from(x)) as c_float)
 }
 
 /// Hyperbolic tangent (`tanh`).
@@ -1180,37 +1447,69 @@ pub extern "C" fn asinhf(x: c_float) -> c_float {
 /// Inverse hyperbolic cosine (`acosh`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn acosh(x: c_double) -> c_double {
+    if x < 1.0 {
+        math_domain_error();
+        return c_double::NAN;
+    }
     core_math::f64_acosh(x)
 }
 
 /// Single-precision `acoshf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn acoshf(x: c_float) -> c_float {
+    if x < 1.0 {
+        math_domain_error();
+        return c_float::NAN;
+    }
     core_math::f64_acosh(f64::from(x)) as c_float
 }
 
 /// Inverse hyperbolic tangent (`atanh`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn atanh(x: c_double) -> c_double {
+    if x.abs() > 1.0 {
+        math_domain_error();
+        return c_double::NAN;
+    }
+    if x.abs() == 1.0 {
+        math_range_divbyzero();
+        return c_double::INFINITY.copysign(x);
+    }
     core_math::f64_atanh(x)
 }
 
 /// Single-precision `atanhf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn atanhf(x: c_float) -> c_float {
+    if x.abs() > 1.0 {
+        math_domain_error();
+        return c_float::NAN;
+    }
+    if x.abs() == 1.0 {
+        math_range_divbyzero();
+        return c_float::INFINITY.copysign(x);
+    }
     narrow_f32_above(core_math::f64_atanh(f64::from(x)))
 }
 
 /// Euclidean norm `sqrt(x^2 + y^2)` without spurious overflow/underflow (`hypot`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn hypot(x: c_double, y: c_double) -> c_double {
-    core_math::hypot(x, y)
+    let r = core_math::hypot(x, y);
+    if r.is_infinite() && x.is_finite() && y.is_finite() {
+        math_range_overflow();
+    }
+    r
 }
 
 /// Single-precision Euclidean norm (`hypotf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn hypotf(x: c_float, y: c_float) -> c_float {
-    core_math::hypot(f64::from(x), f64::from(y)) as c_float
+    let r = core_math::hypot(f64::from(x), f64::from(y)) as c_float;
+    if r.is_infinite() && x.is_finite() && y.is_finite() {
+        math_range_overflow();
+    }
+    r
 }
 
 /// Error function (`erf`).

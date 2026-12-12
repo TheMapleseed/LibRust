@@ -353,6 +353,11 @@ impl FILE {
         }
     }
 
+    /// Forces the error indicator on (glibc `fseterr_unlocked`).
+    pub(crate) fn mark_error(&mut self) {
+        self.flags |= F_ERR;
+    }
+
     fn try_lock(&mut self) -> bool {
         if self.try_lock_raw() {
             self.enter();
@@ -518,6 +523,7 @@ pub static mut stdout: *mut FILE = STDOUT_FILE.as_ptr();
 pub static mut stderr: *mut FILE = STDERR_FILE.as_ptr();
 
 // glibc's `_IO_2_1_std{in,out,err}_` are the FILE objects themselves (not pointers).
+// Legacy GLIBC_2.0 also exported `_IO_std{in,out,err}_` as the same objects.
 #[cfg(feature = "export-symbols")]
 core::arch::global_asm!(
     ".globl _IO_2_1_stdin_",
@@ -526,6 +532,15 @@ core::arch::global_asm!(
     ".set _IO_2_1_stdout_, {}",
     ".globl _IO_2_1_stderr_",
     ".set _IO_2_1_stderr_, {}",
+    ".globl _IO_stdin_",
+    ".set _IO_stdin_, {}",
+    ".globl _IO_stdout_",
+    ".set _IO_stdout_, {}",
+    ".globl _IO_stderr_",
+    ".set _IO_stderr_, {}",
+    sym STDIN_FILE,
+    sym STDOUT_FILE,
+    sym STDERR_FILE,
     sym STDIN_FILE,
     sym STDOUT_FILE,
     sym STDERR_FILE,

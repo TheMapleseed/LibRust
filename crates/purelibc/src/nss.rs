@@ -5,9 +5,13 @@ use core::ffi::{c_char, c_int, c_void};
 use purelibc_alloc::sync::Mutex;
 use purelibc_core::nsswitch::{MAX_NSS_SOURCES, NssEntry, NssSource, sources_for};
 
-use crate::errno::{EINVAL, ENOENT, ENOSYS, ENOTDIR, EPERM, set_errno};
+use crate::ctype::isspace;
+use crate::errno::{EINVAL, ENOENT, ENOSYS, ENOTDIR, EPERM, ERANGE, ESPIPE, get_errno, set_errno};
 use crate::ffi::cstr;
 use crate::owned::OwnedBytes;
+use crate::stdio::{FILE, feof_unlocked, fgets_unlocked, fseeko64, ftello64};
+use crate::string::{memmove, strlen};
+use crate::types::{off_t, size_t};
 
 /// Bit flags for databases overridden by [`__nss_configure_lookup`].
 const OVR_PASSWD: u8 = 1 << 0;
@@ -438,5 +442,122 @@ pub unsafe extern "C" fn __nss_hostname_digits_dots(
         NSS_STATUS_TRYAGAIN
     } else {
         NSS_STATUS_NOTFOUND
+    }
+}
+
+/// DJB-style NSS string hash (`__nss_hash`).
+///
+/// # Safety
+///
+/// `key` must be readable for `len` bytes when `len > 0`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __nss_hash(key: *const c_void, len: size_t) -> u32 {
+    if key.is_null() || len == 0 {
+        return 0;
+    }
+    // SAFETY: caller owns `len` readable bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(key.cast::<u8>(), len) };
+    let mut h: u32 = 0;
+    for &b in bytes {
+        h = u32::from(b).wrapping_add(h.wrapping_mul(65599));
+    }
+    h
+}
+
+/// Rewinds `fp` to `offset` after a truncated NSS line read.
+///
+/// # Safety
+///
+/// `fp` must be a valid open stream.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __nss_readline_seek(fp: *mut FILE, offset: off_t) -> c_int {
+    // SAFETY: null-checked below; otherwise `fp` is a live stream per the ABI.
+    unsafe {
+        if fp.is_null() || offset < 0 {
+            if !fp.is_null() {
+                (*fp).mark_error();
+            }
+            set_errno(ESPIPE);
+            return ESPIPE;
+        }
+        if fseeko64(fp, offset, crate::unistd::SEEK_SET) < 0 {
+            (*fp).mark_error();
+            set_errno(ESPIPE);
+            return ESPIPE;
+        }
+    }
+    set_errno(ERANGE);
+    ERANGE
+}
+
+/// Reads the next non-comment NSS files database line into `buf`.
+///
+/// Returns `0` on success, `ENOENT` at EOF, `ERANGE` when `buf` is too small
+/// (with `*poffset` set so a retry can re-read the same line), or another
+/// errno value on hard failure.
+///
+/// # Safety
+///
+/// `fp` must be a valid stream; `buf` must be writable for `len` bytes;
+/// `poffset` must be writable.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __nss_readline(
+    fp: *mut FILE,
+    buf: *mut c_char,
+    len: size_t,
+    poffset: *mut off_t,
+) -> c_int {
+    if fp.is_null() || buf.is_null() || poffset.is_null() {
+        set_errno(EINVAL);
+        return EINVAL;
+    }
+    if len < 3 {
+        // SAFETY: `poffset` is writable.
+        unsafe { *poffset = -1 };
+        set_errno(ERANGE);
+        return ERANGE;
+    }
+    // SAFETY: `fp`/`buf`/`poffset` validated above; buffer has `len` bytes.
+    unsafe {
+        loop {
+            let off = ftello64(fp);
+            *poffset = off;
+
+            // Marker to detect truncation (glibc idiom).
+            *buf.add(len - 1) = 0xffu8 as c_char;
+            let got = fgets_unlocked(buf, len as c_int, fp);
+            if got.is_null() {
+                if feof_unlocked(fp) != 0 {
+                    set_errno(ENOENT);
+                    return ENOENT;
+                }
+                let mut err = get_errno();
+                if err == ERANGE {
+                    err = EINVAL;
+                    set_errno(EINVAL);
+                }
+                return err;
+            }
+            if *buf.add(len - 1) != 0xffu8 as c_char {
+                // Truncated: restore position so the caller can grow the buffer.
+                return __nss_readline_seek(fp, off);
+            }
+
+            // Strip leading whitespace; skip empty lines and comments.
+            // NSS databases are ASCII; casting `c_char` to `c_int` matches ctype.
+            let mut p = buf;
+            while isspace(*p as c_int) != 0 {
+                p = p.add(1);
+            }
+            let ch = *p;
+            if ch == 0 || ch == b'#' as c_char {
+                continue;
+            }
+            if p != buf {
+                let n = strlen(p) + 1;
+                memmove(buf.cast(), p.cast(), n);
+            }
+            return 0;
+        }
     }
 }

@@ -17,6 +17,7 @@ set -eu
 
 PROBE_MK="$ROOT/scripts/glibc-test/probe.mk"
 SHLEX_WORDS="$ROOT/scripts/glibc-test/shlex_words.py"
+RECORD_CC="$ROOT/scripts/glibc-test/record-cc.sh"
 
 # `<subdir> <file>` of a build-tree path.
 split_path() {
@@ -89,11 +90,11 @@ filter_cflag() {
     consumed=1
     case "$1" in
         # Refuse compile-time code-load / driver-hijack flags from probe text.
-        -fplugin|-specs|-wrapper|-load)
+        -fplugin|-specs|-wrapper|-load|-B)
             echo "step.sh: refused dangerous probe cflag: $1" >&2
             return 1
             ;;
-        -fplugin=*|-fplugin-arg-*|-specs=*|@*|-load=*| \
+        -fplugin=*|-fplugin-arg-*|-specs=*|@*|-load=*|-B*| \
         -fmodules-cache-path=*|-fmodule-map-file=*|-fmodule-file=*| \
         -fprebuilt-module-path=*)
             echo "step.sh: refused dangerous probe cflag: $1" >&2
@@ -136,7 +137,8 @@ filter_ldflag() {
             ;;
         -B*)
             ;;
-        *.o)
+        *.o|*.cc|*.cpp|*.cxx|*.C)
+            # Objects come from `inputs`; C++ sources must not be fed to ld.
             ;;
         *)
             printf '%s\n' "$1" >>"$out"
@@ -199,6 +201,59 @@ step_probe_objects() {
     }
 }
 
+# When probe.mk's wildcard cannot see a pattern-rule or generated source
+# (libmarkermod%.os, math/test-double-*.c, …), drive glibc's Makefile with a
+# recording compiler so generation recipes run and the real compile argv is
+# captured into the probe directory.
+resolve_generated_object() {
+    obj="$1"
+    d="$2"
+    sub="$3"
+    # make treats `NAME=value` and leading `-` as options/assignments, and
+    # expands `$(shell …)` / backticks in goals — only accept a plain path
+    # under the build tree.
+    case "$obj" in
+        *[=]*|[-]*|*\$*|*\`*|*$'\n'*|*:*)
+            echo "resolve_generated_object: refused unsafe make target: $obj" >&2
+            return 1
+            ;;
+        "")
+            echo "resolve_generated_object: refused empty make target" >&2
+            return 1
+            ;;
+    esac
+    build_real="$(cd "$BUILD" 2>/dev/null && pwd -P)" || return 1
+    obj_dir="$(cd "$(dirname "$obj")" 2>/dev/null && pwd -P)" || return 1
+    case "$obj_dir" in
+        "$build_real"|"$build_real"/*) ;;
+        *)
+            echo "resolve_generated_object: target outside BUILD: $obj" >&2
+            return 1
+            ;;
+    esac
+    mkdir -p "$d"
+    rm -f "$obj" "$d/source"
+    : >"$d/cflags"
+    : >"$d/asflags"
+    if [ ! -x "$RECORD_CC" ]; then
+        chmod +x "$RECORD_CC" 2>/dev/null || true
+    fi
+    (
+        cd "$GLIBC_DIR/$sub"
+        PURELIBC_RECORD_DIR="$d" PURELIBC_REAL_CC="${PURELIBC_REAL_CC:-gcc}" \
+            make -s objdir="$BUILD" \
+            CC="$RECORD_CC" CXX="$RECORD_CC" \
+            "$obj"
+    ) >"$d/resolve.log" 2>&1 || {
+        echo "resolve_generated_object: make failed for $obj" >>"$d/resolve.log"
+        return 1
+    }
+    # Discard the empty placeholder object; step_compile builds for real.
+    rm -f "$obj"
+    [ -s "$d/source" ] || return 1
+    return 0
+}
+
 step_compile() {
     obj="$1"
     split_path "$obj"
@@ -208,7 +263,18 @@ step_compile() {
     src=""
     [ -f "$d/source" ] && src="$(cat "$d/source")"
     if [ -z "$src" ]; then
-        echo "no source for $sub/$file" >"$log"
+        if ! resolve_generated_object "$obj" "$d" "$sub"; then
+            echo "no source for $sub/$file" >"$log"
+            if [ -f "$d/resolve.log" ]; then
+                cat "$d/resolve.log" >>"$log"
+            fi
+            record BUILD-FAIL "$sub/$file" build
+            return 0
+        fi
+        src="$(cat "$d/source")"
+    fi
+    if [ -z "$src" ] || [ ! -f "$src" ]; then
+        echo "no source for $sub/$file (missing file: ${src:-unset})" >"$log"
         record BUILD-FAIL "$sub/$file" build
         return 0
     fi
@@ -226,7 +292,25 @@ step_compile() {
         *) flags="$d/cflags" ;;
     esac
     # Expand `` `cd …; pwd` `` fragments with cwd = glibc subdir (make's cwd).
-    words_to_lines "$flags" "$d/args" filter_cflag "$GLIBC_DIR/$sub"
+    # Resolved (record-cc) flags are one argv per line already — do not shlex.
+    if [ -f "$d/resolved" ]; then
+        : >"$d/args"
+        set --
+        while IFS= read -r w || [ -n "$w" ]; do
+            [ -n "$w" ] || continue
+            set -- "$@" "$w"
+        done <"$flags"
+        while [ "$#" -gt 0 ]; do
+            if ! filter_cflag "$d/args" "$@"; then
+                echo "bad resolved cflag for $sub/$file" >"$log"
+                record BUILD-FAIL "$sub/$file" build
+                return 0
+            fi
+            shift "$consumed"
+        done
+    else
+        words_to_lines "$flags" "$d/args" filter_cflag "$GLIBC_DIR/$sub"
+    fi
     # Prefer a path relative to the subdirectory cwd so `__FILE__` is the
     # basename glibc's support macros expect (`tst-foo.c`). Generated sources
     # under $BUILD stay absolute; `-fmacro-prefix-map` still rewrites them.
@@ -238,6 +322,14 @@ step_compile() {
     set -- -c "$src_arg" -o "$obj" -I"$SHIM" \
         "-fmacro-prefix-map=$GLIBC_DIR/$sub/=" \
         "-fmacro-prefix-map=$BUILD/$sub/="
+    # C++ `#include <math.h>` resolves to libstdc++'s wrapper (which adds
+    # overloads and breaks `(void)acosh`-style addressability tests) unless
+    # purelibc's public headers win the search path.
+    case "$src" in
+        *.cc|*.cpp|*.cxx|*.C)
+            set -- "$@" -I"$ROOT/include"
+            ;;
+    esac
     require_lines_file "$d/args"
     while IFS= read -r a || [ -n "$a" ]; do
         [ -n "$a" ] || continue
@@ -245,14 +337,34 @@ step_compile() {
     done <"$d/args"
     # glibc's internal headers are forced in by glibc's own flags; this adds
     # the few glibc-internal macros purelibc's public headers do not carry.
-    set -- "$@" -include "$SHIM/purelibc-internal.h"
+    # Assembler sources must not see the C declarations in the force-include.
+    case "$src" in
+        *.S|*.s) ;;
+        *)
+            set -- "$@" -include "$SHIM/purelibc-internal.h"
+            ;;
+    esac
     # Support sources often rely on transitive <limits.h>/<unistd.h> includes
     # and a few glibc-private time64/resolv decls that purelibc's public
     # headers do not provide. Keep them off the global force-include so C23
     # tests can `#undef _GNU_SOURCE` before features.h.
     if [ "$sub" = support ]; then
-        set -- "$@" -include limits.h -include unistd.h \
-            -include "$SHIM/support-extra.h"
+        case "$src" in
+            *.S|*.s) ;;
+            *)
+                set -- "$@" -include limits.h -include unistd.h \
+                    -include "$SHIM/support-extra.h"
+                ;;
+        esac
+    fi
+    # Some nptl tests use UINT_MAX / PATH_MAX without including <limits.h>.
+    if [ "$sub" = nptl ]; then
+        case "$src" in
+            *.S|*.s) ;;
+            *.c|*.cc|*.cpp|*.cxx|*.C)
+                set -- "$@" -include limits.h
+                ;;
+        esac
     fi
     # glibc's support_paths / spawn_wrap bake in the *build-tree* ld.so path
     # (`$BUILD/elf/ld-*.so`), which this harness never builds. Point them at
@@ -302,6 +414,8 @@ step_module() {
     for f in "$@"; do
         if [ ! -e "$f" ]; then
             echo "missing input $f" >"$log"
+            # Drop any stale `$so` so a later dlopen cannot load a leftover module.
+            rm -f "$so"
             record BUILD-FAIL "$sub/$file" build
             return 0
         fi
@@ -325,6 +439,7 @@ step_module() {
                 ;;
         esac
         echo "missing ldflags for module" >"$log"
+        rm -f "$so"
         record BUILD-FAIL "$sub/$file" build
         return 0
     fi
@@ -357,7 +472,7 @@ step_link() {
     split_path "$prog"
     d="$PROBE/$sub/link/$file"
     log="$OUT/logs/$sub/$file.log"
-    mkdir -p "$(dirname "$log")"
+    mkdir -p "$(dirname "$log")" "$(dirname "$prog")"
     set --
     require_lines_file "$d/inputs"
     while IFS= read -r f || [ -n "$f" ]; do
@@ -367,6 +482,8 @@ step_link() {
     for f in "$@"; do
         if [ ! -e "$f" ]; then
             echo "missing input $f" >"$log"
+            # Drop any stale `$prog` so step_run cannot execute a leftover binary.
+            rm -f "$prog"
             record BUILD-FAIL "$sub/$file" build
             return 0
         fi
@@ -377,10 +494,52 @@ step_link() {
         [ -n "$a" ] || continue
         set -- "$@" "$a"
     done <"$d/ldlink.args"
+    need_cxx=0
+    need_gcc_s=0
     while IFS= read -r a || [ -n "$a" ]; do
         [ -n "$a" ] || continue
+        case "$a" in
+            *.cc.o|*.cpp.o|*.cxx.o|*.C.o) need_cxx=1 ;;
+            *.o)
+                # glibc names C++ objects without a `.cc` suffix (`tst-cancel24.o`).
+                base=$(basename "$a" .o)
+                for ext in cc cpp cxx C; do
+                    if [ -f "$GLIBC_DIR/$sub/$base.$ext" ] \
+                        || [ -f "$BUILD/$sub/$base.$ext" ]; then
+                        need_cxx=1
+                        break
+                    fi
+                done
+                # Fortify/C++ tests embed `cc` in the stem (`tst-fortify-cc-…`).
+                case "$base" in
+                    *-cc-*|*-cc|*.cc) need_cxx=1 ;;
+                esac
+                # Undefined C++ ABI refs are definitive.
+                if [ "$need_cxx" -eq 0 ] && command -v nm >/dev/null 2>&1; then
+                    if nm -u "$a" 2>/dev/null \
+                        | grep -qE '__gxx_personality|_Unwind_Resume|__cxa_|operator (new|delete)'; then
+                        need_cxx=1
+                    fi
+                fi
+                # Plain C tests that call the unwinder still need libgcc_s.
+                if [ "$need_gcc_s" -eq 0 ] && command -v nm >/dev/null 2>&1; then
+                    if nm -u "$a" 2>/dev/null \
+                        | grep -qE '_Unwind_Backtrace|_Unwind_GetIP|_Unwind_FindEnclosingFunction'; then
+                        need_gcc_s=1
+                    fi
+                fi
+                ;;
+        esac
         set -- "$@" "$a"
     done <"$d/inputs"
+    # C++ tests need the Itanium ABI personality / operator new/delete.
+    if [ "$need_cxx" -eq 1 ]; then
+        set -- "$@" -lstdc++ -lgcc_s
+        need_gcc_s=0
+    fi
+    if [ "$need_gcc_s" -eq 1 ]; then
+        set -- "$@" -lgcc_s
+    fi
     if ! (cd "$GLIBC_DIR/$sub" && "$CC" "$@") >"$log" 2>&1; then
         rm -f "$prog"
         record BUILD-FAIL "$sub/$file" build

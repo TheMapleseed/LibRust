@@ -1473,6 +1473,12 @@ fn clone_pidfd_supported() -> bool {
     state > 0
 }
 
+/// Exported glibc probe: whether `CLONE_PIDFD` / `P_PIDFD` work on this kernel.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn __clone_pidfd_supported() -> bool {
+    clone_pidfd_supported()
+}
+
 /// glibc's `__spawnix`: spawns `file` and returns 0 or an error number.
 ///
 /// # Safety

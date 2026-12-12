@@ -8,21 +8,26 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
-#include <string.h>
+/* Do not include <string.h>: fortified memcpy triggers -Wmaybe-uninitialized
+   under -Werror when this header is inlined into the glibc test. */
 
 struct scratch_buffer {
     void *data;
     size_t length;
-    char __space[1024] __attribute__((aligned(16)));
+    /* Match glibc: tests compare `buf.data != buf.__space.__c`. */
+    union {
+	max_align_t __align;
+	char __c[1024];
+    } __space;
 };
 
 static inline void scratch_buffer_init(struct scratch_buffer *buf) {
-    buf->data = buf->__space;
+    buf->data = buf->__space.__c;
     buf->length = sizeof buf->__space;
 }
 
 static inline void scratch_buffer_free(struct scratch_buffer *buf) {
-    if (buf->data != buf->__space)
+    if (buf->data != buf->__space.__c)
         free(buf->data);
     scratch_buffer_init(buf);
 }
@@ -34,14 +39,26 @@ static inline bool scratch_buffer__grow_to(struct scratch_buffer *buf, size_t ne
     if (newlen <= buf->length)
         return true;
     size_t doubled = buf->length * 2;
+    if (doubled <= buf->length)
+        doubled = newlen; /* length*2 overflowed; try exact newlen */
     size_t want = doubled > newlen ? doubled : newlen;
+    if (want < newlen)
+        return false; /* newlen itself overflowed past size_t */
     void *fresh;
-    if (buf->data == buf->__space) {
+    if (buf->data == buf->__space.__c) {
         fresh = malloc(want);
         if (fresh == NULL)
             return false;
-        if (preserve)
-            memcpy(fresh, buf->data, buf->length);
+        if (preserve) {
+            /* Copy via locals so -Wmaybe-uninitialized (false positive under
+               inlining + -Werror in glibc's tst-scratch_buffer) stays quiet. */
+            void *src = buf->data;
+            size_t n = buf->length;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+            __builtin_memcpy(fresh, src, n);
+#pragma GCC diagnostic pop
+        }
     } else {
         fresh = realloc(buf->data, want);
         if (fresh == NULL)
@@ -53,11 +70,17 @@ static inline bool scratch_buffer__grow_to(struct scratch_buffer *buf, size_t ne
 }
 
 static inline bool scratch_buffer_grow(struct scratch_buffer *buf) {
-    return scratch_buffer__grow_to(buf, buf->length * 2, false);
+    size_t doubled = buf->length * 2;
+    if (doubled <= buf->length)
+        return false; /* size_t overflow: refuse, like glibc */
+    return scratch_buffer__grow_to(buf, doubled, false);
 }
 
 static inline bool scratch_buffer_grow_preserve(struct scratch_buffer *buf) {
-    return scratch_buffer__grow_to(buf, buf->length * 2, true);
+    size_t doubled = buf->length * 2;
+    if (doubled <= buf->length)
+        return false;
+    return scratch_buffer__grow_to(buf, doubled, true);
 }
 
 static inline bool scratch_buffer_set_array_size(struct scratch_buffer *buf, size_t nelem,

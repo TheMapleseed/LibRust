@@ -2240,6 +2240,49 @@ pub(crate) fn futex_wait(addr: &AtomicI32, expected: i32, timeout: Option<&times
     }
 }
 
+/// glibc private low-level lock wait (`__lll_lock_wait_private`).
+///
+/// Spins exchanging `*futex` to `2` until the previous value was `0`, waiting
+/// on the futex while the lock is held (`*futex == 2`).
+///
+/// # Safety
+///
+/// `futex` must point to a live aligned `i32` used as a private process futex.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __lll_lock_wait_private(futex: *mut c_int) {
+    if futex.is_null() {
+        return;
+    }
+    // SAFETY: caller owns a process-private futex word.
+    let cell = unsafe { &*(futex as *const AtomicI32) };
+    if cell.load(Ordering::Relaxed) == 2 {
+        loop {
+            let _ = futex_wait(cell, 2, None);
+            if cell.swap(2, Ordering::Acquire) == 0 {
+                return;
+            }
+        }
+    }
+    while cell.swap(2, Ordering::Acquire) != 0 {
+        let _ = futex_wait(cell, 2, None);
+    }
+}
+
+/// glibc private low-level lock wake (`__lll_lock_wake_private`).
+///
+/// # Safety
+///
+/// `futex` must point to a live aligned `i32` used as a private process futex.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __lll_lock_wake_private(futex: *mut c_int) {
+    if futex.is_null() {
+        return;
+    }
+    // SAFETY: caller owns a process-private futex word.
+    let cell = unsafe { &*(futex as *const AtomicI32) };
+    futex_wake(cell, 1);
+}
+
 #[inline]
 fn futex_wake_mode(addr: &AtomicI32, count: i32, shared: bool) {
     if shared {
@@ -6952,6 +6995,8 @@ c_function_alias! {
     "pthread_mutexattr_setrobust_np" => pthread_mutexattr_setrobust,
     "pthread_mutexattr_getrobust_np" => pthread_mutexattr_getrobust,
     "pthread_mutex_consistent_np" => pthread_mutex_consistent,
+    // GLIBC_2.0 compat name used by `tst-pthread_kill-exited`.
+    "compat_pthread_kill" => pthread_kill,
 }
 
 #[cfg(test)]

@@ -4,8 +4,9 @@ use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use core::ptr::{null, null_mut};
 
 pub use purelibc_arch::crt::{
-    __libc_stack_end, __libc_start_main, __stack_chk_fail, __stack_chk_guard, gnu_get_libc_release,
-    gnu_get_libc_version, run_fini_array, rust_eh_personality,
+    __libc_stack_end, __libc_start_main, __pointer_chk_guard, __pointer_chk_guard_local,
+    __stack_chk_fail, __stack_chk_guard, gnu_get_libc_release, gnu_get_libc_version,
+    run_fini_array, rust_eh_personality,
 };
 
 use crate::errno::{program_invocation_name, program_invocation_short_name};
@@ -46,6 +47,22 @@ pub unsafe extern "C" fn __assert_fail(
         let _ = crate::stdio::fflush(crate::stdio::stderr);
     }
     crate::stdlib::abort()
+}
+
+/// Internal glibc assert entry used by in-tree tests (`__libc_assert_fail`).
+///
+/// # Safety
+///
+/// Same contract as [`__assert_fail`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __libc_assert_fail(
+    assertion: *const c_char,
+    file: *const c_char,
+    line: c_uint,
+    function: *const c_char,
+) -> ! {
+    // SAFETY: forwarded to `__assert_fail` under the same pointer contract.
+    unsafe { __assert_fail(assertion, file, line, function) }
 }
 
 /// Legacy assertion failure without a function name (`__assert`).
@@ -117,8 +134,10 @@ pub unsafe extern "C" fn purelibc_crt_init(
         }
 
         auxv::install(auxv_ptr);
-        // Drop attacker-controlled loader/locale/tmpdir vars before constructors
-        // or `main` run (setuid / `AT_SECURE`).
+        // Publish `AT_SECURE` / setuid latch for in-tree consumers of the
+        // `__libc_enable_secure` data object, then drop attacker-controlled
+        // loader/locale/tmpdir vars before constructors or `main` run.
+        crate::secure::sync_libc_enable_secure();
         crate::secure::scrub_environ_if_secure();
 
         let rnd = auxv::getauxval(auxv::AT_RANDOM) as *const usize;

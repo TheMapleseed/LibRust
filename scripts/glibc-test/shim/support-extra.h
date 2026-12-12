@@ -11,11 +11,7 @@
 typedef int64_t __time64_t;
 #endif
 
-struct __timespec64
-{
-  __time64_t tv_sec;
-  int64_t tv_nsec;
-};
+/* `struct __timespec64` comes from purelibc-internal.h (force-included). */
 
 /* Used by support/resolv_test.c; purelibc's resolver closes via __res_nclose. */
 struct __res_state;

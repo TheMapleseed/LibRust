@@ -51,10 +51,19 @@ pub struct GconvFcts {
     tomb_nsteps: usize,
 }
 
-/// `LC_CTYPE` private data (the leading field of glibc's `struct lc_ctype_data`).
+/// `LC_CTYPE` private data (glibc's `struct lc_ctype_data`).
+///
+/// Layout must match `scripts/glibc-test/shim/locale/localeinfo.h` and stay
+/// sized for any reader that casts `locale_data.private` to this type.
 #[repr(C)]
 pub struct CtypeData {
     fcts: *const GconvFcts,
+    /// Non-zero when outdigit maps are not plain ASCII `"0"`..`"9"`.
+    outdigit_translation_needed: bool,
+    /// Multi-byte length of each outdigit string (ASCII digits → all `1`).
+    outdigit_bytes: [u8; 10],
+    /// Shared length when every `outdigit_bytes` entry matches; else `0`.
+    outdigit_bytes_all_equal: u8,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -161,6 +170,9 @@ const fn records(
                 // SAFETY: as above.
                 unsafe { &raw const (*this).fcts }
             },
+            outdigit_translation_needed: false,
+            outdigit_bytes: [1; 10],
+            outdigit_bytes_all_equal: 1,
         },
     }
 }

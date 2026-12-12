@@ -2,14 +2,49 @@
 
 use core::ffi::{c_int, c_uint, c_void};
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicI32, Ordering};
 
 use pure_syscall::{nr, syscall0, syscall1, syscall2, syscall3, syscall4};
 pub use purelibc_core::pthread::{
     SCHED_BATCH, SCHED_FIFO, SCHED_IDLE, SCHED_OTHER, SCHED_RR, cpu_set_t, sched_param,
 };
 
-use crate::errno::EFAULT;
+use crate::errno::{EFAULT, EINVAL, ENOSYS, get_errno, set_errno};
 use crate::types::{pid_t, size_t, timespec};
+
+/// Kernel `struct clone_args` (`CLONE_ARGS_SIZE_VER2`, 88 bytes, 8-byte aligned).
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct clone_args {
+    /// Flags bit mask.
+    pub flags: u64,
+    /// Where to store PID file descriptor (`pid_t *`).
+    pub pidfd: u64,
+    /// Where to store child TID in the child's memory (`pid_t *`).
+    pub child_tid: u64,
+    /// Where to store child TID in the parent's memory (`pid_t *`).
+    pub parent_tid: u64,
+    /// Signal delivered to the parent on child termination.
+    pub exit_signal: u64,
+    /// Lowest address of the child's stack.
+    pub stack: u64,
+    /// Size of the child's stack in bytes.
+    pub stack_size: u64,
+    /// Location of new TLS.
+    pub tls: u64,
+    /// Pointer to a `pid_t` array (Linux 5.5+).
+    pub set_tid: u64,
+    /// Number of elements in `set_tid` (Linux 5.5+).
+    pub set_tid_size: u64,
+    /// File descriptor for the target cgroup (Linux 5.7+).
+    pub cgroup: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<clone_args>() == 88);
+const _: () = assert!(core::mem::align_of::<clone_args>() == 8);
+
+/// Sticky latch: `1` = try `clone3`, `0` = known-unsupported (`ENOSYS`).
+static CLONE3_SUPPORTED: AtomicI32 = AtomicI32::new(1);
 
 /// Counts the CPUs set in the `setsize`-byte mask `setp` (`CPU_COUNT`).
 ///
@@ -87,6 +122,131 @@ pub unsafe extern "C" fn clone(
             child_tid,
         )
     })
+}
+
+/// `clone3(2)` wrapper that starts `func(arg)` on the stack described by `cl_args`.
+///
+/// Returns the child's tid, or `-1` with `errno` set. Unlike [`__clone_internal`],
+/// this does not fall back to `clone(2)` and does not adjust stack alignment.
+///
+/// # Safety
+///
+/// `cl_args` must point to `size` readable bytes of a kernel [`clone_args`] whose
+/// stack stays valid for the child; `func` must be non-null.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __clone3(
+    cl_args: *mut clone_args,
+    size: size_t,
+    func: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    arg: *mut c_void,
+) -> c_int {
+    let Some(func) = func else {
+        set_errno(EINVAL);
+        return -1;
+    };
+    if cl_args.is_null() || size < core::mem::size_of::<clone_args>() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: caller owns `cl_args`/`size` and a valid child entry.
+    crate::ret_c_int(unsafe {
+        purelibc_arch::thread::purelibc_clone3_fn(cl_args.cast(), size, func, arg)
+    })
+}
+
+/// Sticky `clone3` attempt used by [`__clone_internal`].
+///
+/// # Safety
+///
+/// Same contract as [`__clone3`].
+unsafe fn clone3_internal(
+    cl_args: *mut clone_args,
+    func: unsafe extern "C" fn(*mut c_void) -> c_int,
+    arg: *mut c_void,
+) -> c_int {
+    if CLONE3_SUPPORTED.load(Ordering::Relaxed) == 0 {
+        set_errno(ENOSYS);
+        return -1;
+    }
+    // SAFETY: forwarded under `__clone3`'s contract.
+    let ret = unsafe { __clone3(cl_args, core::mem::size_of::<clone_args>(), Some(func), arg) };
+    if ret != -1 || get_errno() != ENOSYS {
+        return ret;
+    }
+    CLONE3_SUPPORTED.store(0, Ordering::Relaxed);
+    -1
+}
+
+/// Maps [`clone_args`] onto the classic [`clone`] ABI (stack grows down).
+///
+/// # Safety
+///
+/// `cl_args` must be non-null and readable; `func` must be non-null; pointer
+/// fields must satisfy `clone(2)` for the requested flags.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __clone_internal_fallback(
+    cl_args: *mut clone_args,
+    func: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    arg: *mut c_void,
+) -> c_int {
+    let Some(func) = func else {
+        set_errno(EINVAL);
+        return -1;
+    };
+    if cl_args.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: `cl_args` is a valid clone_args per the caller contract.
+    let args = unsafe { &*cl_args };
+    let flags = (args.flags | args.exit_signal) as c_int;
+    // Linux stacks grow down: classic `clone` wants the high end of the region.
+    let stack = (args.stack as usize).wrapping_add(args.stack_size as usize) as *mut c_void;
+    // SAFETY: pointers come from kernel-facing clone_args fields.
+    unsafe {
+        clone(
+            Some(func),
+            stack,
+            flags,
+            arg,
+            args.parent_tid as *mut pid_t,
+            args.tls as *mut c_void,
+            args.child_tid as *mut pid_t,
+        )
+    }
+}
+
+/// Internal `clone`/`clone3` wrapper used by glibc in-tree tests.
+///
+/// Tries `clone3` first; on `ENOSYS`, restores the prior errno and falls back
+/// to classic `clone` with a high-end stack pointer.
+///
+/// # Safety
+///
+/// Same contract as [`__clone_internal_fallback`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __clone_internal(
+    cl_args: *mut clone_args,
+    func: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    arg: *mut c_void,
+) -> c_int {
+    let Some(func) = func else {
+        set_errno(EINVAL);
+        return -1;
+    };
+    if cl_args.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    let saved = get_errno();
+    // SAFETY: null checks above; `cl_args`/`func` meet `__clone3`'s contract.
+    let ret = unsafe { clone3_internal(cl_args, func, arg) };
+    if ret != -1 || get_errno() != ENOSYS {
+        return ret;
+    }
+    set_errno(saved);
+    // SAFETY: same validated arguments as above.
+    unsafe { __clone_internal_fallback(cl_args, Some(func), arg) }
 }
 
 /// Yields the processor voluntarily to another runnable thread (`sched_yield(2)`).

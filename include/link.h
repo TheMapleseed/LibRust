@@ -21,6 +21,7 @@
 #define	_LINK_H	1
 
 #include <features.h>
+#include <stddef.h>
 #include <elf.h>
 #include <dlfcn.h>
 #include <sys/types.h>
@@ -109,9 +110,22 @@ struct link_map
     ElfW(Dyn) *l_ld;		/* Dynamic section of the shared object.  */
     struct link_map *l_next, *l_prev; /* Chain of loaded objects.  */
 #ifdef _PURELIBC_LINK_MAP_INTERNAL
-    /* Loader-private entry kind (`lt_executable` / `lt_library` / `lt_loaded`),
-       matching purelibc's `LinkMap::l_type`.  */
-    int l_type;
+    /* Loader-private fields exposed for the glibc testsuite. Layout matches
+       purelibc's `LinkMap` (not bit-identical to glibc's ld.so); unread
+       members stay zero. */
+    int l_type;				/* lt_executable / lt_library / lt_loaded */
+    unsigned int l_direct_opencount;	/* dlopen reference count */
+    ElfW(Addr) l_map_start, l_map_end;	/* mapped VA range */
+    size_t l_tls_modid;			/* TLS module id */
+    ptrdiff_t l_tls_offset;		/* static TLS offset */
+    /* Indexed DT_* pointers; sized for current ELF tag budgets. */
+    ElfW(Dyn) *l_info[80];
+    const ElfW(Phdr) *l_phdr;		/* program headers in core */
+    ElfW(Half) l_phnum;			/* program header count */
+    unsigned int l_ld_readonly;		/* dynamic section is read-only */
+    unsigned int l_contiguous;		/* no unprotected holes */
+    unsigned int l_find_object_processed;
+    void *l_reloc_result;		/* profiling reloc cache (opaque) */
 #endif
   };
 

@@ -186,7 +186,33 @@ unsafe fn auxv_get(auxv: *const c_ulong, kind: usize) -> usize {
     }
 }
 
-global_asm!(".weak _DYNAMIC", ".hidden _DYNAMIC");
+// Provide a weak fallback `_DYNAMIC` — a full empty `Elf64_Dyn` / `Elf32_Dyn`
+// `DT_NULL` terminator (tag + value) — so static links that pull in
+// self-relocation still resolve the symbol. The real linker-defined
+// `_DYNAMIC` wins in PIE/shared links (strong definition).
+#[cfg(all(feature = "export-symbols", target_arch = "x86_64"))]
+global_asm!(
+    ".weak _DYNAMIC",
+    ".hidden _DYNAMIC",
+    ".type _DYNAMIC, @object",
+    ".align 8",
+    "_DYNAMIC:",
+    ".quad 0",
+    ".quad 0",
+    ".size _DYNAMIC, 16",
+);
+
+#[cfg(all(feature = "export-symbols", target_arch = "aarch64"))]
+global_asm!(
+    ".weak _DYNAMIC",
+    ".hidden _DYNAMIC",
+    ".type _DYNAMIC, %object",
+    ".align 8",
+    "_DYNAMIC:",
+    ".quad 0",
+    ".quad 0",
+    ".size _DYNAMIC, 16",
+);
 
 /// Run-time address of the executable's dynamic section (`_DYNAMIC`, defined
 /// by the linker), computed PC-relatively so it needs no relocation; 0 when

@@ -14,6 +14,22 @@ use purelibc_core::signal::SIGABRT;
 )]
 pub static mut __stack_chk_guard: usize = 0x0000_0aff_0a0d_5a00;
 
+/// Pointer-mangling guard used by glibc's `PTR_MANGLE` (`__pointer_chk_guard`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+#[allow(
+    non_upper_case_globals,
+    reason = "C ABI symbol name for glibc pointer guard"
+)]
+pub static mut __pointer_chk_guard: usize = 0x0000_0aff_0a0d_5a00;
+
+/// Hidden local alias of the pointer guard (`__pointer_chk_guard_local`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+#[allow(
+    non_upper_case_globals,
+    reason = "C ABI symbol name for glibc local pointer guard"
+)]
+pub static mut __pointer_chk_guard_local: usize = 0x0000_0aff_0a0d_5a00;
+
 /// Called by compiler-inserted stack protector checks when stack corruption is detected.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn __stack_chk_fail() -> ! {
@@ -22,6 +38,31 @@ pub extern "C" fn __stack_chk_fail() -> ! {
     let _ = unsafe { syscall3(nr::WRITE, 2, msg.as_ptr() as usize, msg.len()) };
     abort_raw()
 }
+
+// Hidden local alias of `__stack_chk_fail` for `-fstack-protector` PIC objects
+// that reference `__stack_chk_fail_local` with hidden visibility. Include the
+// CET / BTI landing pad so the failure path is never an indirect-branch gadget.
+#[cfg(all(feature = "export-symbols", target_arch = "x86_64"))]
+global_asm!(
+    ".globl __stack_chk_fail_local",
+    ".hidden __stack_chk_fail_local",
+    ".type __stack_chk_fail_local, @function",
+    "__stack_chk_fail_local:",
+    "endbr64",
+    "jmp __stack_chk_fail",
+    ".size __stack_chk_fail_local, .-__stack_chk_fail_local",
+);
+
+#[cfg(all(feature = "export-symbols", target_arch = "aarch64"))]
+global_asm!(
+    ".globl __stack_chk_fail_local",
+    ".hidden __stack_chk_fail_local",
+    ".type __stack_chk_fail_local, %function",
+    "__stack_chk_fail_local:",
+    "bti c",
+    "b __stack_chk_fail",
+    ".size __stack_chk_fail_local, .-__stack_chk_fail_local",
+);
 
 /// Kernel `struct sigaction` as taken by `rt_sigaction` on x86_64 and aarch64.
 #[repr(C)]
@@ -346,6 +387,10 @@ unsafe fn start_program(
         }
         __stack_chk_guard = canary;
         crate::tls::init_main_tls(aux_ptr, __stack_chk_guard);
+        // Pointer mangling must not share the stack canary (independent AT_RANDOM word).
+        let pointer_guard = crate::tls::pointer_guard_value();
+        __pointer_chk_guard = pointer_guard;
+        __pointer_chk_guard_local = pointer_guard;
         crate::selfreloc::relocate_late(aux_ptr);
 
         purelibc_crt_prepare(rtld_fini, call_fini);

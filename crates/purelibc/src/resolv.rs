@@ -1,7 +1,7 @@
 //! DNS resolver and domain-name wire compression (`<resolv.h>`).
 
 use core::ffi::{CStr, c_char, c_int, c_uchar, c_uint, c_ulong, c_ushort, c_void};
-use core::ptr::null_mut;
+use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 use purelibc_core::pthread::pthread_key_t;
@@ -3331,4 +3331,382 @@ pub unsafe extern "C" fn ns_sprintrrf(
 ) -> *mut c_char {
     set_errno(ENOSYS);
     null_mut()
+}
+
+/// Temporary resolver context (`struct resolv_context`).
+#[repr(C)]
+pub struct ResolvContext {
+    /// Backing `__res_state`.
+    pub resp: *mut __res_state,
+    /// Extended conf (optional).
+    pub conf: *mut c_void,
+    /// Nested get refcount.
+    pub refcount: size_t,
+    /// True when created from `_res`.
+    pub from_res: bool,
+    /// Thread list link (unused).
+    pub next: *mut ResolvContext,
+}
+
+fn ctx_new(resp: *mut __res_state, from_res: bool) -> *mut ResolvContext {
+    let p = crate::malloc::malloc(core::mem::size_of::<ResolvContext>()).cast::<ResolvContext>();
+    if p.is_null() {
+        return null_mut();
+    }
+    // SAFETY: freshly allocated context.
+    unsafe {
+        *p = ResolvContext {
+            resp,
+            conf: null_mut(),
+            refcount: 1,
+            from_res,
+            next: null_mut(),
+        };
+    }
+    p
+}
+
+/// Current temporary resolver context (`__resolv_context_get`).
+///
+/// Each call allocates a fresh context bound to the calling thread's
+/// `__res_state()`. Nested gets intentionally do not share storage so
+/// concurrent threads never race on a process-wide context pointer.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn __resolv_context_get() -> *mut ResolvContext {
+    ctx_new(__res_state(), true)
+}
+
+/// Pre-init temporary context (`__resolv_context_get_preinit`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn __resolv_context_get_preinit() -> *mut ResolvContext {
+    ctx_new(__res_state(), true)
+}
+
+/// Context wrapping an explicit `res_state` (`__resolv_context_get_override`).
+///
+/// # Safety
+///
+/// `resp` must be a live resolver state for the duration of the context.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __resolv_context_get_override(
+    resp: *mut __res_state,
+) -> *mut ResolvContext {
+    if resp.is_null() {
+        return null_mut();
+    }
+    ctx_new(resp, false)
+}
+
+/// Release a temporary resolver context (`__resolv_context_put`).
+///
+/// # Safety
+///
+/// `ctx` must be null or a context from the get helpers above.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __resolv_context_put(ctx: *mut ResolvContext) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: context owned by caller from get helpers.
+    unsafe {
+        (*ctx).refcount = (*ctx).refcount.saturating_sub(1);
+        if (*ctx).refcount == 0 {
+            crate::malloc::free(ctx.cast());
+        }
+    }
+}
+
+/// Context-aware DNS send used by glibc internals (`__res_context_send`).
+///
+/// Sends `buf` (and optionally `buf2`) through the context's `res_state`.
+/// Dual-query/`ansp` reallocation paths used by some glibc callers are
+/// approximated: the primary answer lands in `ans`, and a second query is
+/// attempted into a heap buffer when `ansp2`/`nansp2` are provided.
+///
+/// # Safety
+///
+/// `ctx` must be a live context; query/answer pointers must satisfy
+/// [`res_nsend`]. Optional out-params may be null.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __res_context_send(
+    ctx: *mut ResolvContext,
+    buf: *const c_uchar,
+    buflen: c_int,
+    buf2: *const c_uchar,
+    buflen2: c_int,
+    ans: *mut c_uchar,
+    anssiz: c_int,
+    ansp: *mut *mut c_uchar,
+    ansp2: *mut *mut c_uchar,
+    nansp2: *mut c_int,
+    resplen2: *mut c_int,
+    ansp2_malloced: *mut c_int,
+) -> c_int {
+    if ctx.is_null() || buf.is_null() || ans.is_null() || anssiz < 12 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: `ctx` is live; query/answer buffers and optional outs follow the ABI.
+    unsafe {
+        let state = (*ctx).resp;
+        if state.is_null() {
+            set_errno(EINVAL);
+            return -1;
+        }
+        let n = res_nsend(state, buf, buflen, ans, anssiz);
+        if !ansp.is_null() {
+            *ansp = ans;
+        }
+        if n < 0 {
+            return n;
+        }
+        if !buf2.is_null() && buflen2 > 0 && !ansp2.is_null() && !nansp2.is_null() {
+            let cap = anssiz.max(512) as usize;
+            let second = crate::malloc::malloc(cap).cast::<c_uchar>();
+            if second.is_null() {
+                return n;
+            }
+            let n2 = res_nsend(state, buf2, buflen2, second, cap as c_int);
+            if n2 < 0 {
+                crate::malloc::free(second.cast());
+                if !resplen2.is_null() {
+                    *resplen2 = -1;
+                }
+            } else {
+                *ansp2 = second;
+                *nansp2 = cap as c_int;
+                if !resplen2.is_null() {
+                    *resplen2 = n2;
+                }
+                if !ansp2_malloced.is_null() {
+                    *ansp2_malloced = 1;
+                }
+            }
+        }
+        n
+    }
+}
+
+/// DNS packet RR iterator (`struct ns_rr_cursor`).
+#[repr(C)]
+pub struct NsRrCursor {
+    /// First byte of the packet.
+    pub begin: *const c_uchar,
+    /// One past the last byte of the packet.
+    pub end: *const c_uchar,
+    /// First resource record (or packet end).
+    pub first_rr: *const c_uchar,
+    /// Current parse position.
+    pub current: *const c_uchar,
+}
+
+/// Wire-format resource record (`struct ns_rr_wire`).
+#[repr(C)]
+pub struct NsRrWire {
+    /// Owner name of the record (uncompressed wire form).
+    pub rname: [c_uchar; 255],
+    /// Resource record type (`T_*`).
+    pub rtype: c_ushort,
+    /// Resource record class (`C_*`).
+    pub rclass: c_ushort,
+    /// Time-to-live field.
+    pub ttl: c_uint,
+    /// Start of resource record data.
+    pub rdata: *const c_uchar,
+    /// Length of the data at `rdata`, in bytes.
+    pub rdlength: c_ushort,
+}
+
+/// Length of an uncompressed wire domain name, or `-1` on error.
+///
+/// # Safety
+///
+/// `p`/`eom` must bound a readable packet slice (`p <= eom`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __ns_name_length_uncompressed(
+    p: *const c_uchar,
+    eom: *const c_uchar,
+) -> c_int {
+    if p.is_null() || eom.is_null() || p > eom {
+        set_errno(EMSGSIZE);
+        return -1;
+    }
+    let mut cur = p;
+    // SAFETY: walk labels until NUL within `[p, eom)`, measuring the
+    // remainder before any `add` so a truncated label cannot overflow.
+    unsafe {
+        while cur < eom {
+            let remain = eom.offset_from(cur) as usize;
+            let lab = *cur as usize;
+            if lab == 0 {
+                return cur.offset_from(p) as c_int + 1;
+            }
+            // Compression pointers are rejected for uncompressed names.
+            if lab >= 0x40 {
+                set_errno(EMSGSIZE);
+                return -1;
+            }
+            if remain < 1 + lab {
+                set_errno(EMSGSIZE);
+                return -1;
+            }
+            cur = cur.add(1 + lab);
+        }
+    }
+    set_errno(EMSGSIZE);
+    -1
+}
+
+/// Initialize a DNS RR cursor (`__ns_rr_cursor_init`).
+///
+/// # Safety
+///
+/// `c` must be writable; `buf` must be readable for `len` bytes.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __ns_rr_cursor_init(
+    c: *mut NsRrCursor,
+    buf: *const c_uchar,
+    len: size_t,
+) -> bool {
+    if c.is_null() || buf.is_null() {
+        return false;
+    }
+    // SAFETY: write cursor fields for the caller-owned packet.
+    unsafe {
+        (*c).begin = buf;
+        (*c).end = buf.add(len);
+        if len < 12 || *buf.add(4) != 0 || *buf.add(5) != 1 {
+            set_errno(EMSGSIZE);
+            (*c).current = (*c).end;
+            (*c).first_rr = null();
+            return false;
+        }
+        (*c).current = buf.add(12);
+        let consumed = __ns_name_length_uncompressed((*c).current, (*c).end);
+        if consumed < 0 {
+            set_errno(EMSGSIZE);
+            (*c).current = (*c).end;
+            (*c).first_rr = null();
+            return false;
+        }
+        (*c).current = (*c).current.add(consumed as usize);
+        if (*c).end.offset_from((*c).current) < 4 {
+            set_errno(EMSGSIZE);
+            (*c).current = (*c).end;
+            (*c).first_rr = null();
+            return false;
+        }
+        (*c).current = (*c).current.add(4);
+        (*c).first_rr = (*c).current;
+        true
+    }
+}
+
+/// Parse the next wire RR (`__ns_rr_cursor_next`).
+///
+/// # Safety
+///
+/// `c`/`rr` must be writable; `c` must come from [`__ns_rr_cursor_init`].
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __ns_rr_cursor_next(c: *mut NsRrCursor, rr: *mut NsRrWire) -> bool {
+    if c.is_null() {
+        return false;
+    }
+    if rr.is_null() {
+        // SAFETY: exhaust a live cursor when the output slot is missing.
+        unsafe { (*c).current = (*c).end };
+        return false;
+    }
+    // SAFETY: parse one RR from the cursor into `rr`.
+    unsafe {
+        (*rr).rdata = null();
+        let consumed = ns_name_unpack(
+            (*c).begin,
+            (*c).end,
+            (*c).current,
+            (*rr).rname.as_mut_ptr(),
+            (*rr).rname.len(),
+        );
+        if consumed < 0 {
+            core::ptr::write_bytes(rr.cast::<u8>(), 0, core::mem::size_of::<NsRrWire>());
+            (*c).current = (*c).end;
+            set_errno(EMSGSIZE);
+            return false;
+        }
+        (*c).current = (*c).current.add(consumed as usize);
+        if (*c).end.offset_from((*c).current) < 10 {
+            core::ptr::write_bytes(rr.cast::<u8>(), 0, core::mem::size_of::<NsRrWire>());
+            (*c).current = (*c).end;
+            set_errno(EMSGSIZE);
+            return false;
+        }
+        let b = core::slice::from_raw_parts((*c).current, 10);
+        (*rr).rtype = u16::from_be_bytes([b[0], b[1]]);
+        (*rr).rclass = u16::from_be_bytes([b[2], b[3]]);
+        (*rr).ttl = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
+        (*rr).rdlength = u16::from_be_bytes([b[8], b[9]]);
+        (*c).current = (*c).current.add(10);
+        if (*c).end.offset_from((*c).current) < (*rr).rdlength as isize {
+            core::ptr::write_bytes(rr.cast::<u8>(), 0, core::mem::size_of::<NsRrWire>());
+            // Exhaust the cursor so a short rdata cannot be re-parsed as a
+            // subsequent record on the next call.
+            (*c).current = (*c).end;
+            set_errno(EMSGSIZE);
+            return false;
+        }
+        (*rr).rdata = (*c).current;
+        (*c).current = (*c).current.add((*rr).rdlength as usize);
+        true
+    }
+}
+
+/// Compare two uncompressed wire names (`__ns_samebinaryname`).
+///
+/// # Safety
+///
+/// `a`/`b` must point at readable uncompressed DNS names.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub unsafe extern "C" fn __ns_samebinaryname(a: *const c_uchar, b: *const c_uchar) -> c_int {
+    if a.is_null() || b.is_null() {
+        return 0;
+    }
+    let mut pa = a;
+    let mut pb = b;
+    let mut seen = 0usize;
+    // SAFETY: walk both names label-by-label case-insensitively, capped at
+    // `NS_MAXCDNAME` (255) so a missing root label cannot walk forever.
+    unsafe {
+        loop {
+            if seen >= 255 {
+                return 0;
+            }
+            let la = *pa as usize;
+            let lb = *pb as usize;
+            if la != lb {
+                return 0;
+            }
+            if la == 0 {
+                return 1;
+            }
+            if la >= 0x40 {
+                return 0;
+            }
+            // Label length byte plus payload must fit in the remaining budget.
+            if seen.saturating_add(1 + la) > 255 {
+                return 0;
+            }
+            pa = pa.add(1);
+            pb = pb.add(1);
+            for i in 0..la {
+                let ca = (*pa.add(i)).to_ascii_lowercase();
+                let cb = (*pb.add(i)).to_ascii_lowercase();
+                if ca != cb {
+                    return 0;
+                }
+            }
+            pa = pa.add(la);
+            pb = pb.add(la);
+            seen = seen.saturating_add(1 + la);
+        }
+    }
 }

@@ -51,7 +51,25 @@ if [ ! -d "$GLIBC_DIR/.git" ]; then
     git clone --depth=1 https://sourceware.org/git/glibc.git "$GLIBC_DIR"
 fi
 
-rm -rf "$OUT"
+# Clear prior results. Retry: a killed prior run can leave busy dentries on
+# Docker/OrbStack volumes where a single `rm -rf` fails mid-tree.
+i=0
+while [ "$i" -lt 5 ]; do
+    if rm -rf "$OUT" 2>/dev/null; then
+        break
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+if [ -e "$OUT" ]; then
+    # Last resort: move aside so mkdir can proceed.
+    mv "$OUT" "${OUT}.stale.$$" 2>/dev/null || true
+    rm -rf "${OUT}.stale.$$" 2>/dev/null || true
+fi
+if [ -e "$OUT" ]; then
+    echo "error: cannot clear $OUT (volume busy?)" >&2
+    exit 1
+fi
 mkdir -p "$OUT/logs" "$OUT/results" "$OUT/lists" "$PROBE"
 : >"$OUT/results/build"
 : >"$OUT/results/run"
@@ -204,6 +222,42 @@ while read -r kind path rest; do
     esac
 done <"$OUT/lists/plan"
 
+# iconvdata charset tables (`iso8859-6.h`, …) are generated into the build
+# tree; without them every iconvdata module fails to compile.
+echo "==> generating iconvdata charset headers"
+mkdir -p "$BUILD/iconvdata"
+(cd "$GLIBC_DIR/iconvdata" && make -s objdir="$BUILD" objpfx="$BUILD/iconvdata/" \
+    subdir=iconvdata headers) >>"$OUT/logs/iconvdata-headers.log" 2>&1 || true
+
+# as-const headers (`sem_t-align.h`, `rtld-sizes.h`, …) land in common-objpfx.
+echo "==> generating as-const headers"
+mkdir -p "$BUILD"
+(cd "$GLIBC_DIR/csu" && make -s objdir="$BUILD" objpfx="$BUILD/" \
+    subdir=csu \
+    "$BUILD/sem_t-align.h" "$BUILD/rtld-sizes.h") \
+    >>"$OUT/logs/as-const-headers.log" 2>&1 || true
+
+# math libm-test support needs generated ULPs tables.
+echo "==> generating math libm-test headers"
+mkdir -p "$BUILD/math"
+(cd "$GLIBC_DIR/math" && make -s objdir="$BUILD" \
+    "$BUILD/math/libm-test-ulps.h") \
+    >>"$OUT/logs/math-headers.log" 2>&1 || true
+
+# intl gettext test string table.
+echo "==> generating intl msgs.h"
+mkdir -p "$BUILD/intl"
+(cd "$GLIBC_DIR/intl" && make -s objdir="$BUILD" \
+    "$BUILD/intl/msgs.h") \
+    >>"$OUT/logs/intl-headers.log" 2>&1 || true
+
+# posix runtests / runptests generated case tables.
+echo "==> generating posix testcases headers"
+mkdir -p "$BUILD/posix"
+(cd "$GLIBC_DIR/posix" && make -s objdir="$BUILD" \
+    "$BUILD/posix/testcases.h" "$BUILD/posix/ptestcases.h") \
+    >>"$OUT/logs/posix-headers.log" 2>&1 || true
+
 # Generated as-const tests live under the build tree (`$(objpfx)test-as-const-*.c`).
 # Emit them before object probes so `purelibc-source` can see the `.c` files.
 echo "==> generating as-const test sources"
@@ -252,26 +306,34 @@ done <"$OUT/lists/archives"
 # module inputs are built, until no round makes progress.
 echo "==> linking $(wc -l <"$OUT/lists/modules") modules"
 cp "$OUT/lists/modules" "$OUT/lists/modules.pending"
+# One awk pass per round (not per-input `grep` over the pending file): a
+# module is ready when none of its `*.so` inputs are still pending.
 while [ -s "$OUT/lists/modules.pending" ]; do
     : >"$OUT/lists/modules.ready"
     : >"$OUT/lists/modules.next"
-    while read -r path inputs; do
-        ready=1
-        for i in $inputs; do
-            case "$i" in
-                *.so|*.so.*)
-                    if grep -q "^$i " "$OUT/lists/modules.pending"; then
-                        ready=0
-                    fi
-                    ;;
-            esac
-        done
-        if [ "$ready" -eq 1 ]; then
-            printf '%s\n' "$path" >>"$OUT/lists/modules.ready"
-        else
-            printf '%s %s\n' "$path" "$inputs" >>"$OUT/lists/modules.next"
-        fi
-    done <"$OUT/lists/modules.pending"
+    awk -v readyf="$OUT/lists/modules.ready" -v nextf="$OUT/lists/modules.next" '
+    {
+        lines[NR] = $0
+        path[NR] = $1
+        pending[$1] = 1
+        n = NR
+    }
+    END {
+        for (i = 1; i <= n; i++) {
+            ready = 1
+            nf = split(lines[i], f, /[ \t]+/)
+            for (j = 2; j <= nf; j++) {
+                if (f[j] ~ /\.so([.]|$)/ && (f[j] in pending)) {
+                    ready = 0
+                    break
+                }
+            }
+            if (ready)
+                print path[i] >> readyf
+            else
+                print lines[i] >> nextf
+        }
+    }' "$OUT/lists/modules.pending"
     if [ ! -s "$OUT/lists/modules.ready" ]; then
         while read -r path inputs; do
             printf 'BUILD-FAIL %s\n' "${path#"$BUILD"/}" >>"$OUT/results/build"

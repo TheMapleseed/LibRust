@@ -261,6 +261,41 @@ arch_include_dir() {
     printf '%s\n' "$INCLUDE_DIR/arch/$arch"
 }
 
+# True when this invocation is compiling C++ (driver or source extension).
+is_cplusplus() {
+    prev=""
+    for a in "$@"; do
+        case "$prev" in
+            -x)
+                case "$a" in
+                    c++|c++-header|c++-cpp-output) return 0 ;;
+                esac
+                prev=""
+                continue
+                ;;
+        esac
+        case "$a" in
+            -x) prev=-x; continue ;;
+            *.cc|*.C|*.cpp|*.cxx|*.c++) return 0 ;;
+        esac
+        prev=""
+    done
+    case "$(basename "$CC_BIN")" in
+        *++*|g++*|clang++*) return 0 ;;
+    esac
+    return 1
+}
+
+# libstdc++ / libc++ include dirs (needed under -nostdinc for .cc tests).
+# Only C++ trees — never host `/usr/include`, which would shadow purelibc.
+cxx_include_flags() {
+    # `g++ -E -Wp,-v` prints the search list on stderr.
+    "$CC_BIN" -E -Wp,-v -xc++ /dev/null 2>&1 \
+        | awk '/^#include <...> search starts here:/{p=1;next}
+               /^End of search list/{p=0}
+               p && /^ / && $1 ~ /(^|\/)c\+\+(\/|$)/ { print "-isystem\n" $1 }'
+}
+
 # Header search order of a glibc system: the compiler's headers (whose
 # <limits.h> and <stdint.h> #include_next the C library's), then the C
 # library's, then the kernel's (after every -I and -idirafter of the caller).
@@ -270,7 +305,16 @@ system_include_flags() {
     if [ -n "$dir" ]; then
         printf '%s\n' -isystem "$dir"
     fi
+    # Purelibc's public headers must be visible before libstdc++'s `<math.h>`
+    # wrapper (which injects C++ overloads and breaks `(void)acosh` tests).
+    # Put them ahead of `cxx_include_flags`. Never list the same directory as
+    # both `-I` and `-isystem`: GCC then ignores the `-I` and searches only at
+    # the (later) system position.
     printf '%s\n' -isystem "$(arch_include_dir)" -isystem "$INCLUDE_DIR"
+    if is_cplusplus "$@"; then
+        # shellcheck disable=SC2046
+        printf '%s\n' $(cxx_include_flags)
+    fi
 }
 kernel_include_flags() {
     dir="$(kernel_include_dir)"
@@ -292,7 +336,7 @@ compiler_rt() {
 
 if [ "$mode" = "compile" ]; then
     # shellcheck disable=SC2046
-    exec "$CC_BIN" $(system_include_flags) $(clang_cflags) $(tls_dialect_flags) "$@" \
+    exec "$CC_BIN" $(system_include_flags "$@") $(clang_cflags) $(tls_dialect_flags) "$@" \
         $(kernel_include_flags)
 fi
 
