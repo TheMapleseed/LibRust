@@ -8,7 +8,7 @@ use core::ffi::{c_char, c_int};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use purelibc_core::efgcvt::{self, CvtFloat, CvtOutput};
-use purelibc_core::errno::{EINVAL, set_errno};
+use purelibc_core::errno::EINVAL;
 use purelibc_core::ldbl::LongDouble;
 
 use crate::fenv::current_round_mode;
@@ -117,7 +117,7 @@ unsafe fn conv_r<T: CvtFloat>(
     len: usize,
 ) -> c_int {
     if buf.is_null() {
-        set_errno(EINVAL);
+        crate::ldbl::set_calling_errno(EINVAL);
         return -1;
     }
     // SAFETY: `buf` is non-null and writable for `len` bytes per the contract.

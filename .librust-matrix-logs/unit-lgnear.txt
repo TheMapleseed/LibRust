@@ -1,0 +1,8 @@
+    Finished `release` profile [optimized] target(s) in 0.00s
+     Running unittests src/lib.rs (/var/folders/s3/53n9cl0d523380k_t1fbvk6w0000gn/T/cursor-sandbox-cache/ffdbf793e874845098d2b755758be868/cargo-target/release/build/purelibc-core/bfbdfaba320cdae6/out/purelibc_core-bfbdfaba320cdae6)
+
+running 1 test
+test mathl::tests::lgamma_near_minus_one_matches_log_scale ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 129 filtered out; finished in 0.00s
+

@@ -1286,13 +1286,15 @@ mod tests {
     use purelibc_core::errno::get_errno;
     use std::sync::{Mutex, MutexGuard};
 
-    fn errno_test_guard() -> MutexGuard<'static, ()> {
+    /// Serializes heap tests that share the process-wide allocator freelist.
+    fn heap_test_guard() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[test]
     fn malloc_returns_aligned_usable_memory() {
+        let _serial = heap_test_guard();
         let p = malloc(100).cast::<u8>();
         assert!(!p.is_null());
         assert_eq!(p.addr() % 16, 0);
@@ -1306,6 +1308,7 @@ mod tests {
 
     #[test]
     fn free_null_is_a_no_op() {
+        let _serial = heap_test_guard();
         // SAFETY: freeing null is explicitly allowed.
         unsafe { free(null_mut()) };
     }
@@ -1313,7 +1316,7 @@ mod tests {
     #[test]
     fn freed_small_blocks_are_reused_and_calloc_zeroes_them() {
         // Serialize against other heap tests so nothing steals the free-list head.
-        let _serial = errno_test_guard();
+        let _serial = heap_test_guard();
         // SAFETY: each pointer is used only while live, and freed exactly once.
         unsafe {
             let first = malloc(48).cast::<u8>();
@@ -1333,7 +1336,7 @@ mod tests {
 
     #[test]
     fn calloc_rejects_overflowing_products() {
-        let _serial = errno_test_guard();
+        let _serial = heap_test_guard();
         set_errno(0);
         let p = calloc(usize::MAX, 2);
         assert!(p.is_null());
@@ -1342,7 +1345,7 @@ mod tests {
 
     #[test]
     fn malloc_rejects_absurd_sizes_without_crashing() {
-        let _serial = errno_test_guard();
+        let _serial = heap_test_guard();
         set_errno(0);
         assert!(malloc(usize::MAX).is_null());
         assert_eq!(get_errno(), ENOMEM);
@@ -1350,6 +1353,7 @@ mod tests {
 
     #[test]
     fn realloc_preserves_contents_when_it_moves() {
+        let _serial = heap_test_guard();
         // SAFETY: each pointer is live when used and replaced by realloc's result.
         unsafe {
             let mut p = malloc(16).cast::<u8>();
@@ -1371,6 +1375,7 @@ mod tests {
 
     #[test]
     fn realloc_zero_frees_and_returns_null() {
+        let _serial = heap_test_guard();
         // SAFETY: `p` is live, and realloc(p, 0) releases it.
         unsafe {
             let p = malloc(64);
@@ -1380,6 +1385,7 @@ mod tests {
 
     #[test]
     fn large_allocations_round_trip() {
+        let _serial = heap_test_guard();
         const LEN: usize = 4 << 20;
         // SAFETY: `p` is live for LEN bytes until it is freed.
         unsafe {
@@ -1393,6 +1399,7 @@ mod tests {
 
     #[test]
     fn posix_memalign_honours_large_alignments() {
+        let _serial = heap_test_guard();
         let mut out: *mut c_void = null_mut();
         // SAFETY: `out` is writable; the result is freed below.
         unsafe {
@@ -1405,6 +1412,7 @@ mod tests {
 
     #[test]
     fn posix_memalign_rejects_bad_alignment() {
+        let _serial = heap_test_guard();
         let mut out: *mut c_void = null_mut();
         // SAFETY: `out` is writable. Bad alignments return before any allocation.
         unsafe {
@@ -1416,7 +1424,7 @@ mod tests {
 
     #[test]
     fn aligned_alloc_rejects_non_power_of_two() {
-        let _serial = errno_test_guard();
+        let _serial = heap_test_guard();
         set_errno(0);
         assert!(aligned_alloc(24, 64).is_null());
         assert_eq!(get_errno(), EINVAL);
@@ -1424,6 +1432,7 @@ mod tests {
 
     #[test]
     fn global_allocator_handles_over_aligned_layouts() {
+        let _serial = heap_test_guard();
         let layout = Layout::from_size_align(200, 256).expect("valid layout");
         let allocator = Malloc;
         // SAFETY: a non-zero, valid layout. The block is freed with the same layout.
@@ -1444,6 +1453,7 @@ mod tests {
 
     #[test]
     fn randomized_workload_preserves_contents() {
+        let _serial = heap_test_guard();
         struct Slot {
             ptr: *mut u8,
             len: usize,

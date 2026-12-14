@@ -19,6 +19,35 @@ PROBE_MK="$ROOT/scripts/glibc-test/probe.mk"
 SHLEX_WORDS="$ROOT/scripts/glibc-test/shlex_words.py"
 RECORD_CC="$ROOT/scripts/glibc-test/record-cc.sh"
 
+# Host driver for `-print-file-name` (`$CC` is purelibc-cc, not a GCC driver).
+libgcc_host_cc() {
+    if [ -n "${PURELIBC_CC_HOST:-}" ]; then
+        printf '%s\n' "$PURELIBC_CC_HOST"
+        return 0
+    fi
+    if command -v gcc >/dev/null 2>&1; then
+        printf 'gcc\n'
+        return 0
+    fi
+    if command -v clang >/dev/null 2>&1; then
+        printf 'clang\n'
+        return 0
+    fi
+    return 1
+}
+
+# Static unwind archive for purelibc-cc's `-static` / `-static-pie` links.
+# Shared `libgcc_s.so` cannot be pulled into a static link.
+libgcc_eh_path() {
+    host=$(libgcc_host_cc) || return 1
+    f=$("$host" -print-file-name=libgcc_eh.a 2>/dev/null || true)
+    if [ -n "$f" ] && [ -f "$f" ]; then
+        printf '%s\n' "$f"
+        return 0
+    fi
+    return 1
+}
+
 # `<subdir> <file>` of a build-tree path.
 split_path() {
     rel="${1#"$BUILD"/}"
@@ -534,11 +563,16 @@ step_link() {
     done <"$d/inputs"
     # C++ tests need the Itanium ABI personality / operator new/delete.
     if [ "$need_cxx" -eq 1 ]; then
-        set -- "$@" -lstdc++ -lgcc_s
-        need_gcc_s=0
+        set -- "$@" -lstdc++
+        need_gcc_s=1
     fi
     if [ "$need_gcc_s" -eq 1 ]; then
-        set -- "$@" -lgcc_s
+        if gcc_eh=$(libgcc_eh_path); then
+            set -- "$@" "$gcc_eh"
+        else
+            # Last resort: may still fail under `-static` / `-static-pie`.
+            set -- "$@" -lgcc_eh
+        fi
     fi
     if ! (cd "$GLIBC_DIR/$sub" && "$CC" "$@") >"$log" 2>&1; then
         rm -f "$prog"

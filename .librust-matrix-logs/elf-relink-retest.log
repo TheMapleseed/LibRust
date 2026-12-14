@@ -1,0 +1,59 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:b26a7a7b92401187a30e4e31c507e151ebe2bc890f21308b7bd67749e76ea535 done
+#7 exporting config sha256:3282058e17bcec11fc8d3cc151c51bc24b67b4f4d5ed7c3bba3da2c7102bfb98 done
+#7 exporting attestation manifest sha256:ad07f5ac31e1235c685a3c1d9277cd682fa39445da7e9487b3f9b5d6189752d5 0.0s done
+#7 exporting manifest list sha256:8637834bfeb9190ceaca51b0a0dbdcbabaccd76dd3d189f7e2b33fc43fb01bc3 done
+#7 naming to docker.io/library/purelibc-dev:linux-arm64 done
+#7 unpacking to docker.io/library/purelibc-dev:linux-arm64 done
+#7 DONE 0.0s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/d1xuefao9dchpyrytg2fmc0e4
+    Finished `release` profile [optimized] target(s) in 0.02s
+step.sh: missing lines file /cargo-target/glibc-test-run/probe/elf/link/neededtest2/inputs
+elf/neededtest2: FAIL(2)
+sh: 16: cannot create /tmp/out_elf/neededtest2.txt: Directory nonexistent
+tail: cannot open '/tmp/out_elf/neededtest2.txt' for reading: No such file or directory
+sh: 16: cannot create /tmp/out_elf/neededtest3.txt: Directory nonexistent
+tail: cannot open '/tmp/out_elf/neededtest3.txt' for reading: No such file or directory
+step.sh: missing lines file /cargo-target/glibc-test-run/probe/elf/link/neededtest3/inputs
+elf/neededtest3: FAIL(2)
+step.sh: missing lines file /cargo-target/glibc-test-run/probe/elf/link/neededtest4/inputs
+sh: 16: cannot create /tmp/out_elf/neededtest4.txt: Directory nonexistent
+elf/neededtest4: FAIL(2)
+tail: cannot open '/tmp/out_elf/neededtest4.txt' for reading: No such file or directory
+step.sh: missing lines file /cargo-target/glibc-test-run/probe/elf/link/loadtest/inputs
+elf/loadtest: FAIL(2)
+sh: 16: cannot create /tmp/out_elf/loadtest.txt: Directory nonexistent
+tail: cannot open '/tmp/out_elf/loadtest.txt' for reading: No such file or directory
+step.sh: missing lines file /cargo-target/glibc-test-run/probe/dlfcn/link/bug-dlsym1/inputs
+dlfcn/bug-dlsym1: FAIL(2)
+sh: 16: cannot create /tmp/out_dlfcn/bug-dlsym1.txt: Directory nonexistent
+tail: cannot open '/tmp/out_dlfcn/bug-dlsym1.txt' for reading: No such file or directory
+step.sh: missing lines file /cargo-target/glibc-test-run/probe/dlfcn/link/errmsg1/inputs
+dlfcn/errmsg1: sh: 16: cannot create /tmp/out_dlfcn/errmsg1.txt: Directory nonexistent
+FAIL(2)
+tail: cannot open '/tmp/out_dlfcn/errmsg1.txt' for reading: No such file or directory

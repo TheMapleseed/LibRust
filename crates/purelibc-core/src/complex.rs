@@ -4,12 +4,33 @@
 //! C99 Annex G branch cuts, signed zeros, infinities, and overflow-safe scaling.
 
 use crate::math::{
-    self, RoundMode, f64_abs, f64_copysign, f64_rint_mode, fp_divbyzero_f64, fp_invalid_f64, scalbn,
+    self, RoundMode, f64_abs, f64_copysign, f64_rint_mode, fp_divbyzero_f64, fp_invalid_f64,
+    fp_underflow_f64, scalbn,
 };
 use crate::mathl::{self, Fp128, Kind};
 
 const P2_500: f64 = f64::from_bits((1023u64 + 500) << 52);
 const P2_M500: f64 = f64::from_bits((1023u64 - 500) << 52);
+
+/// Binary128 min-normal unbiased MSB exponent (`2^-16382`).
+const F128_MIN_NORMAL_EXP: i32 = -16_382;
+
+/// Raise `FE_UNDERFLOW`/`ERANGE` when a computed complex part is a binary128
+/// subnormal (glibc libm-test expects this even for some exact tinies).
+#[inline]
+fn signal_f128_underflow_if_subnormal(x: Fp128) {
+    if x.kind == Kind::Normal && x.exp < F128_MIN_NORMAL_EXP {
+        crate::errno::set_errno(crate::errno::ERANGE);
+        let _ = fp_underflow_f64(x.neg);
+    }
+}
+
+#[inline]
+fn c128_signal_underflow(z: C128) -> C128 {
+    signal_f128_underflow_if_subnormal(z.re);
+    signal_f128_underflow_if_subnormal(z.im);
+    z
+}
 
 /// Portable `double _Complex` pair `(re, im)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,8 +168,12 @@ pub fn c64_exp(z: C64) -> C64 {
     }
     if x.is_infinite() {
         if !f64_is_neg(x) {
-            if !y.is_finite() {
+            // `+∞ + ∞·i` is invalid; `+∞ + qNaN·i` is quiet.
+            if y.is_infinite() {
                 let _ = fp_invalid_f64(y);
+                return C64::new(f64::INFINITY, f64::NAN);
+            }
+            if y.is_nan() {
                 return C64::new(f64::INFINITY, f64::NAN);
             }
             let (s, c) = (math::sin(y), math::cos(y));
@@ -174,8 +199,11 @@ pub fn c64_exp(z: C64) -> C64 {
     if x.is_nan() {
         return C64::new(f64::NAN, f64::NAN);
     }
-    if !y.is_finite() {
+    if y.is_infinite() {
         let _ = fp_invalid_f64(y);
+        return C64::new(f64::NAN, f64::NAN);
+    }
+    if y.is_nan() {
         return C64::new(f64::NAN, f64::NAN);
     }
     let s = math::sin(y);
@@ -206,7 +234,11 @@ pub fn c64_log(z: C64) -> C64 {
     let ax = f64_abs(x);
     let ay = f64_abs(y);
     let m = if ax >= ay { ax } else { ay };
-    let re = if m > P2_500 {
+    // Near `|z|≈1`, prefer `½·log1p(x²+y²−1)` to keep digits (matches `c128_log`).
+    let re = if (0.5..=1.5).contains(&ax) && ay <= 0.5 {
+        let r2m1 = (x - 1.0) * (x + 1.0) + y * y;
+        0.5 * math::log1p(r2m1)
+    } else if m > P2_500 {
         math::log(math::hypot(scalbn(x, -512), scalbn(y, -512))) + 512.0 * core::f64::consts::LN_2
     } else if m < P2_M500 {
         math::log(math::hypot(scalbn(x, 512), scalbn(y, 512))) - 512.0 * core::f64::consts::LN_2
@@ -283,8 +315,11 @@ pub fn c64_sinh(z: C64) -> C64 {
         if y == 0.0 {
             return z;
         }
-        if !y.is_finite() {
+        if y.is_infinite() {
             let _ = fp_invalid_f64(y);
+            return C64::new(x, f64::NAN);
+        }
+        if y.is_nan() {
             return C64::new(x, f64::NAN);
         }
         let s = math::sin(y);
@@ -300,8 +335,11 @@ pub fn c64_sinh(z: C64) -> C64 {
         }
         return C64::new(f64::NAN, f64::NAN);
     }
-    if !y.is_finite() {
+    if y.is_infinite() {
         let _ = fp_invalid_f64(y);
+        return C64::new(if x == 0.0 { x } else { f64::NAN }, f64::NAN);
+    }
+    if y.is_nan() {
         return C64::new(if x == 0.0 { x } else { f64::NAN }, f64::NAN);
     }
     let ax = f64_abs(x);
@@ -324,8 +362,11 @@ pub fn c64_cosh(z: C64) -> C64 {
         if y == 0.0 {
             return C64::new(f64::INFINITY, f64_copysign(0.0, x * y));
         }
-        if !y.is_finite() {
+        if y.is_infinite() {
             let _ = fp_invalid_f64(y);
+            return C64::new(f64::INFINITY, f64::NAN);
+        }
+        if y.is_nan() {
             return C64::new(f64::INFINITY, f64::NAN);
         }
         let s = math::sin(y);
@@ -341,8 +382,18 @@ pub fn c64_cosh(z: C64) -> C64 {
         }
         return C64::new(f64::NAN, f64::NAN);
     }
-    if !y.is_finite() {
+    if y.is_infinite() {
         let _ = fp_invalid_f64(y);
+        return C64::new(
+            f64::NAN,
+            if x == 0.0 {
+                f64_copysign(0.0, x)
+            } else {
+                f64::NAN
+            },
+        );
+    }
+    if y.is_nan() {
         return C64::new(
             f64::NAN,
             if x == 0.0 {
@@ -382,8 +433,11 @@ pub fn c64_tanh(z: C64) -> C64 {
         }
         return C64::new(f64::NAN, f64::NAN);
     }
-    if !y.is_finite() {
+    if y.is_infinite() {
         let _ = fp_invalid_f64(y);
+        return C64::new(f64::NAN, f64::NAN);
+    }
+    if y.is_nan() {
         return C64::new(f64::NAN, f64::NAN);
     }
     let ax = f64_abs(x);
@@ -795,8 +849,12 @@ pub fn c128_exp(z: C128) -> C128 {
     }
     if f128_is_inf(x) {
         if !x.neg {
-            if !y.is_finite() {
+            // `+∞ + ∞·i` is invalid; `+∞ + qNaN·i` is quiet (sNaN already raised on decode).
+            if y.kind == Kind::Inf {
                 let _ = fp_invalid_f64(1.0);
+                return C128::new(Fp128::inf(false), Fp128::nan(false));
+            }
+            if y.kind == Kind::Nan {
                 return C128::new(Fp128::inf(false), Fp128::nan(false));
             }
             let (s, c) = mathl::sincos(y);
@@ -822,12 +880,16 @@ pub fn c128_exp(z: C128) -> C128 {
     if f128_is_nan(x) {
         return C128::new(Fp128::nan(false), Fp128::nan(false));
     }
-    if !y.is_finite() {
+    // Finite real + non-finite imag: ∞·i is invalid; qNaN·i is quiet.
+    if y.kind == Kind::Inf {
         let _ = fp_invalid_f64(1.0);
         return C128::new(Fp128::nan(false), Fp128::nan(false));
     }
+    if y.kind == Kind::Nan {
+        return C128::new(Fp128::nan(false), Fp128::nan(false));
+    }
     let (s, c) = mathl::sincos(y);
-    if !x.neg && x.exp >= 13 {
+    let out = if !x.neg && x.exp >= 13 {
         let h = mathl::exp(mathl::scalbn(x, -1));
         C128::new(
             mathl::mul(mathl::mul(h, c), h),
@@ -836,7 +898,8 @@ pub fn c128_exp(z: C128) -> C128 {
     } else {
         let r = mathl::exp(x);
         C128::new(mathl::mul(r, c), mathl::mul(r, s))
-    }
+    };
+    c128_signal_underflow(out)
 }
 
 /// Complex natural logarithm (`clogl`).
@@ -853,7 +916,20 @@ pub fn c128_log(z: C128) -> C128 {
         let _ = fp_divbyzero_f64(true);
         return C128::new(Fp128::inf(true), mathl::atan2(y, x));
     }
-    let re = mathl::log(mathl::hypot(x, y));
+    // `log(hypot)` loses digits when `|z| ≈ 1` (e.g. `x ≈ -1` with tiny `y`).
+    // Prefer `½·log1p(x²+y²−1)` with an exact `(x−1)(x+1)+y²` residual.
+    let ax = x.abs();
+    let ay = y.abs();
+    let one = Fp128::from_i64(1);
+    let re = if mathl::cmp(ax, Fp128::from_f64(0.5)) == Some(core::cmp::Ordering::Greater)
+        && mathl::cmp(ax, Fp128::from_f64(1.5)) != Some(core::cmp::Ordering::Greater)
+        && mathl::cmp(ay, Fp128::from_f64(0.5)) != Some(core::cmp::Ordering::Greater)
+    {
+        let r2m1 = mathl::add(mathl::mul(mathl::sub(x, one), mathl::add(x, one)), mathl::mul(y, y));
+        mathl::scalbn(mathl::log1p(r2m1), -1)
+    } else {
+        mathl::log(mathl::hypot(x, y))
+    };
     C128::new(re, mathl::atan2(y, x))
 }
 
@@ -893,11 +969,12 @@ pub fn c128_sqrt(z: C128) -> C128 {
     let ax = x.abs();
     let t = mathl::sqrt(mathl::scalbn(mathl::add(ax, mathl::hypot(x, y)), -1));
     let two_t = mathl::scalbn(t, 1);
-    if !x.neg {
+    let out = if !x.neg {
         C128::new(t, mathl::div(y, two_t))
     } else {
         C128::new(mathl::div(y.abs(), two_t), f128_copysign(t, y))
-    }
+    };
+    c128_signal_underflow(out)
 }
 
 /// Complex power `x^y` (`cpowl`).
@@ -914,8 +991,11 @@ pub fn c128_sinh(z: C128) -> C128 {
         if f128_is_zero(y) {
             return z;
         }
-        if !y.is_finite() {
+        if y.kind == Kind::Inf {
             let _ = fp_invalid_f64(1.0);
+            return C128::new(x, Fp128::nan(false));
+        }
+        if y.kind == Kind::Nan {
             return C128::new(x, Fp128::nan(false));
         }
         let (s, c) = mathl::sincos(y);
@@ -927,7 +1007,7 @@ pub fn c128_sinh(z: C128) -> C128 {
         }
         return C128::new(Fp128::nan(false), Fp128::nan(false));
     }
-    if !y.is_finite() {
+    if y.kind == Kind::Inf {
         let _ = fp_invalid_f64(1.0);
         return C128::new(
             if f128_is_zero(x) {
@@ -938,8 +1018,21 @@ pub fn c128_sinh(z: C128) -> C128 {
             Fp128::nan(false),
         );
     }
+    if y.kind == Kind::Nan {
+        return C128::new(
+            if f128_is_zero(x) {
+                x
+            } else {
+                Fp128::nan(false)
+            },
+            Fp128::nan(false),
+        );
+    }
     let (s, c) = mathl::sincos(y);
-    C128::new(mathl::mul(mathl::sinh(x), c), mathl::mul(mathl::cosh(x), s))
+    c128_signal_underflow(C128::new(
+        mathl::mul(mathl::sinh(x), c),
+        mathl::mul(mathl::cosh(x), s),
+    ))
 }
 
 /// Complex hyperbolic cosine (`ccoshl`).
@@ -950,8 +1043,11 @@ pub fn c128_cosh(z: C128) -> C128 {
         if f128_is_zero(y) {
             return C128::new(Fp128::inf(false), Fp128::zero(x.neg ^ y.neg));
         }
-        if !y.is_finite() {
+        if y.kind == Kind::Inf {
             let _ = fp_invalid_f64(1.0);
+            return C128::new(Fp128::inf(false), Fp128::nan(false));
+        }
+        if y.kind == Kind::Nan {
             return C128::new(Fp128::inf(false), Fp128::nan(false));
         }
         let (s, c) = mathl::sincos(y);
@@ -963,7 +1059,7 @@ pub fn c128_cosh(z: C128) -> C128 {
         }
         return C128::new(Fp128::nan(false), Fp128::nan(false));
     }
-    if !y.is_finite() {
+    if y.kind == Kind::Inf {
         let _ = fp_invalid_f64(1.0);
         return C128::new(
             Fp128::nan(false),
@@ -974,8 +1070,21 @@ pub fn c128_cosh(z: C128) -> C128 {
             },
         );
     }
+    if y.kind == Kind::Nan {
+        return C128::new(
+            Fp128::nan(false),
+            if f128_is_zero(x) {
+                Fp128::zero(x.neg)
+            } else {
+                Fp128::nan(false)
+            },
+        );
+    }
     let (s, c) = mathl::sincos(y);
-    C128::new(mathl::mul(mathl::cosh(x), c), mathl::mul(mathl::sinh(x), s))
+    c128_signal_underflow(C128::new(
+        mathl::mul(mathl::cosh(x), c),
+        mathl::mul(mathl::sinh(x), s),
+    ))
 }
 
 /// Complex hyperbolic tangent (`ctanhl`).
@@ -997,8 +1106,11 @@ pub fn c128_tanh(z: C128) -> C128 {
         }
         return C128::new(Fp128::nan(false), Fp128::nan(false));
     }
-    if !y.is_finite() {
+    if y.kind == Kind::Inf {
         let _ = fp_invalid_f64(1.0);
+        return C128::new(Fp128::nan(false), Fp128::nan(false));
+    }
+    if y.kind == Kind::Nan {
         return C128::new(Fp128::nan(false), Fp128::nan(false));
     }
     let ax = x.abs();
@@ -1022,20 +1134,20 @@ pub fn c128_tanh(z: C128) -> C128 {
 #[inline]
 pub fn c128_sin(z: C128) -> C128 {
     let w = c128_sinh(C128::new(z.im.neg(), z.re));
-    C128::new(w.im, w.re.neg())
+    c128_signal_underflow(C128::new(w.im, w.re.neg()))
 }
 
 /// Complex cosine (`ccosl`).
 #[inline]
 pub fn c128_cos(z: C128) -> C128 {
-    c128_cosh(C128::new(z.im.neg(), z.re))
+    c128_signal_underflow(c128_cosh(C128::new(z.im.neg(), z.re)))
 }
 
 /// Complex tangent (`ctanl`).
 #[inline]
 pub fn c128_tan(z: C128) -> C128 {
     let w = c128_tanh(C128::new(z.im.neg(), z.re));
-    C128::new(w.im, w.re.neg())
+    c128_signal_underflow(C128::new(w.im, w.re.neg()))
 }
 
 fn hull128_acosh_mag(ax: Fp128, ay: Fp128, r: Fp128, s: Fp128, a: Fp128) -> Fp128 {
@@ -1358,5 +1470,32 @@ mod tests {
         );
         let ash = c64_asinh(C64::new(0.0, 1.0));
         assert!(ash.re.abs() < 1e-15 && (ash.im - core::f64::consts::FRAC_PI_2).abs() < 1e-15);
+    }
+
+    #[test]
+    fn c128_qnan_specials_stay_nan_without_domain_error() {
+        let qnan = Fp128::nan(false);
+        let z = C128::new(qnan, Fp128::zero(false));
+        let s = c128_sin(z);
+        assert_eq!(s.re.kind, Kind::Nan);
+        let e = c128_exp(C128::new(Fp128::inf(false), qnan));
+        assert_eq!(e.re.kind, Kind::Inf);
+        assert!(!e.re.neg);
+        assert_eq!(e.im.kind, Kind::Nan);
+        let sh = c128_sinh(C128::new(Fp128::zero(false), qnan));
+        assert_eq!(sh.re.kind, Kind::Zero);
+        assert_eq!(sh.im.kind, Kind::Nan);
+    }
+
+    #[test]
+    fn c128_log_near_minus_one_is_accurate() {
+        // x = -1 - 2^-40, y = 2^-40 → |z|²-1 computed without catastrophic cancel.
+        let eps = Fp128::from_parts(false, -40, 1u128 << 126);
+        let x = mathl::sub(Fp128::from_i64(-1), eps);
+        let z = C128::new(x, eps);
+        let lg = c128_log(z);
+        assert_eq!(lg.re.kind, Kind::Normal);
+        // log|z| should be small (near 0), not O(1).
+        assert!(lg.re.exp < 0, "clog real part exp={}", lg.re.exp);
     }
 }

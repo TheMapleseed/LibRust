@@ -1433,40 +1433,45 @@ iszero (__T __val)
 #endif
 
 #ifdef __USE_ISOC99
-# if __GNUC_PREREQ (3, 1) && !defined __clang__
-/* ISO C99 defines some macros to compare number while taking care for
-   unordered numbers.  Many FPUs provide special instructions to support
-   these operations.  Generic support in GCC for these as builtins went
-   in 2.97, but not all cpus added their patterns until 3.1.  Therefore
-   we enable the builtins from 3.1 onwards and use a generic implementation
-   otherwise.  */
-#  define isgreater(x, y)	__builtin_isgreater(x, y)
-#  define isgreaterequal(x, y)	__builtin_isgreaterequal(x, y)
-#  define isless(x, y)		__builtin_isless(x, y)
-#  define islessequal(x, y)	__builtin_islessequal(x, y)
-#  define islessgreater(x, y)	__builtin_islessgreater(x, y)
-#  define isunordered(x, y)	__builtin_isunordered(x, y)
-# else
+/* Prefer the generic forms over `__builtin_isgreater` and friends.  Those
+   builtins (and aarch64 hardware compares) are quiet for sNaNs; glibc's
+   libm-test suite requires `FE_INVALID` when an sNaN operand is present, so
+   raise explicitly after an `issignaling` check (via a signaling 0/0).  */
+#  define __MATH_SNAN_RAISE(x, y)					\
+  do									\
+    {									\
+      if (issignaling (x) || issignaling (y))				\
+	{								\
+	  volatile float __purelibc_invalid = 0.0f / 0.0f;		\
+	  (void) __purelibc_invalid;					\
+	}								\
+    }									\
+  while (0)
 #  define isgreater(x, y) \
   (__extension__ ({ __typeof__ (x) __x = (x); __typeof__ (y) __y = (y); \
+		    __MATH_SNAN_RAISE (__x, __y);			\
 		    !isunordered (__x, __y) && __x > __y; }))
 #  define isgreaterequal(x, y) \
   (__extension__ ({ __typeof__ (x) __x = (x); __typeof__ (y) __y = (y); \
+		    __MATH_SNAN_RAISE (__x, __y);			\
 		    !isunordered (__x, __y) && __x >= __y; }))
 #  define isless(x, y) \
   (__extension__ ({ __typeof__ (x) __x = (x); __typeof__ (y) __y = (y); \
+		    __MATH_SNAN_RAISE (__x, __y);			\
 		    !isunordered (__x, __y) && __x < __y; }))
 #  define islessequal(x, y) \
   (__extension__ ({ __typeof__ (x) __x = (x); __typeof__ (y) __y = (y); \
+		    __MATH_SNAN_RAISE (__x, __y);			\
 		    !isunordered (__x, __y) && __x <= __y; }))
 #  define islessgreater(x, y) \
   (__extension__ ({ __typeof__ (x) __x = (x); __typeof__ (y) __y = (y); \
+		    __MATH_SNAN_RAISE (__x, __y);			\
 		    !isunordered (__x, __y) && __x != __y; }))
 /* isunordered must always check both operands first for signaling NaNs.  */
 #  define isunordered(x, y) \
   (__extension__ ({ __typeof__ (x) __u = (x); __typeof__ (y) __v = (y); \
-		    __u != __v && (__u != __u || __v != __v); }))
-# endif
+		    __MATH_SNAN_RAISE (__u, __v);			\
+		    isnan (__u) || isnan (__v); }))
 #endif
 
 #if __GLIBC_USE (IEC_60559_BFP_EXT_C23)

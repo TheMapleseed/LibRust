@@ -392,6 +392,8 @@
 #  endif
 #  define __TGMATH_TERNARY_FIRST_REAL_ONLY(Val1, Val2, Val3, Fct)	\
   __TGMATH_3 (Fct, (Val1), (Val2), (Val3))
+#  define __TGMATH_TERNARY_FIRST_REAL_RET_ONLY(Val1, Val2, Val3, Fct)	\
+  __TGMATH_3 (Fct, (Val1), (Val2), (Val3))
 #  define __TGMATH_UNARY_REAL_IMAG(Val, Fct, Cfct)	\
   __TGMATH_1C (Fct, Cfct, (Val))
 #  define __TGMATH_UNARY_IMAG(Val, Cfct) __TGMATH_1 (Cfct, (Val))
@@ -535,6 +537,16 @@
 				      (Val1, Val2, Val3))		      \
 		     (__tgmath_real_type (Val1)) __tgml(Fct) (Val1, Val2,     \
 							      Val3)))
+
+/* Like the above, but the return type is not a floating type (`fromfp`).  */
+#  define __TGMATH_TERNARY_FIRST_REAL_RET_ONLY(Val1, Val2, Val3, Fct) \
+     (__extension__ ((sizeof (+(Val1)) == sizeof (double)		\
+		      || __builtin_classify_type (Val1) != 8)		\
+		     ? Fct (Val1, Val2, Val3)				\
+		     : (sizeof (+(Val1)) == sizeof (float))		\
+		     ? Fct##f (Val1, Val2, Val3)			\
+		     : __TGMATH_F128 ((Val1), Fct, (Val1, Val2, Val3))	\
+		     __tgml(Fct) (Val1, Val2, Val3)))
 
 /* XXX This definition has to be changed as soon as the compiler understands
    the imaginary keyword.  */

@@ -1,0 +1,91 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:b26a7a7b92401187a30e4e31c507e151ebe2bc890f21308b7bd67749e76ea535 done
+#7 exporting config sha256:3282058e17bcec11fc8d3cc151c51bc24b67b4f4d5ed7c3bba3da2c7102bfb98 done
+#7 exporting attestation manifest sha256:a97c776c67158d612c326f8464339adbaac0958181d61e55c1a17f0ea8304cb0 0.0s done
+#7 exporting manifest list sha256:4710aab7e5e8c982819aa72aa4575b88f01d1b70aa54236a2e57a98fd4412191
+#7 exporting manifest list sha256:4710aab7e5e8c982819aa72aa4575b88f01d1b70aa54236a2e57a98fd4412191 done
+#7 naming to docker.io/library/purelibc-dev:linux-arm64 done
+#7 unpacking to docker.io/library/purelibc-dev:linux-arm64 done
+#7 DONE 0.1s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/ipzmnw6x1fol3ga7netpwst9l
+
+==> verify pure-Rust repo (no C or Python implementation files)
+ok: zero product .c/.py files (glibc-test harness excluded)
+
+==> PURELIBC_* runtime hooks must not use plain getenv
+ok: no plain getenv(PURELIBC_*) in product crates
+
+==> rustfmt
+
+==> clippy: all workspace library crates (all targets)
+    Checking purelibc-core v0.1.0 (/work/crates/purelibc-core)
+    Checking purelibc-alloc v0.1.0 (/work/crates/purelibc-alloc)
+    Checking purelibc-arch v0.1.0 (/work/crates/purelibc-arch)
+    Checking purelibc v0.1.0 (/work/crates/purelibc)
+error: the loop variable `i` is only used to index `m.needed`
+    --> crates/purelibc/src/dlfcn.rs:1366:22
+     |
+1366 |             for i in 0..m.needed_count.min(MAX_NEEDED) {
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: for this index operation
+    --> crates/purelibc/src/dlfcn.rs:1367:27
+     |
+1367 |                 let dep = m.needed[i];
+     |                           ^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#needless_range_loop
+     = note: `-D clippy::needless-range-loop` implied by `-D warnings`
+     = help: to override `-D warnings` add `#[allow(clippy::needless_range_loop)]`
+help: consider using an iterator
+     |
+1366 -             for i in 0..m.needed_count.min(MAX_NEEDED) {
+1366 +             for <item> in m.needed.iter().take(m.needed_count.min(MAX_NEEDED)) {
+     |
+
+error: the loop variable `i` is only used to index `dep.needed`
+    --> crates/purelibc/src/dlfcn.rs:1386:26
+     |
+1386 |                 for i in 0..dep.needed_count.min(MAX_NEEDED) {
+     |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: for this index operation
+    --> crates/purelibc/src/dlfcn.rs:1387:30
+     |
+1387 |                     let d2 = dep.needed[i];
+     |                              ^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#needless_range_loop
+help: consider using an iterator
+     |
+1386 -                 for i in 0..dep.needed_count.min(MAX_NEEDED) {
+1386 +                 for <item> in dep.needed.iter().take(dep.needed_count.min(MAX_NEEDED)) {
+     |
+
+error: could not compile `purelibc` (lib) due to 2 previous errors
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `purelibc` (lib) due to 2 previous errors
+error: could not compile `purelibc` (lib test) due to 2 previous errors

@@ -1,0 +1,82 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:b26a7a7b92401187a30e4e31c507e151ebe2bc890f21308b7bd67749e76ea535 done
+#7 exporting config sha256:3282058e17bcec11fc8d3cc151c51bc24b67b4f4d5ed7c3bba3da2c7102bfb98 done
+#7 exporting attestation manifest sha256:d0a23759fcbee66b07d67aca214e2e34b8bd41f371ee54c8c9c1adff37bdade7 done
+#7 exporting manifest list sha256:2d1f8e7d3e9fb8dc79b239915c506294fa6f4ab732264b6788214bc50ee22025 done
+#7 naming to docker.io/library/purelibc-dev:linux-arm64 done
+#7 unpacking to docker.io/library/purelibc-dev:linux-arm64 done
+#7 DONE 0.0s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/bnwa268q5zn7dv9ep5gq6rk97
+=== probe ===
+obj2=0xffff81328810 err=(null)
+obj3=0xffff8136a810 err=(null)
+=== neededtest2 ===
+
+This is what is in memory now:
+   Name
+ --------------------------------------------------------
+
+Loading shared object neededobj2.so
+   Name
+ --------------------------------------------------------
+ /cargo-target/glibc-build/elf/neededobj1.so, count = 1
+ /cargo-target/glibc-build/elf/neededobj2.so, count = 1
+
+Loading shared object neededobj3.so
+dlopen: shared object not found
+exit:1
+=== neededtest3 ===
+
+This is what is in memory now:
+   Name
+ --------------------------------------------------------
+Now loading shared object neededobj2.so
+   Name
+ --------------------------------------------------------
+ /cargo-target/glibc-build/elf/neededobj1.so, count = 1
+ /cargo-target/glibc-build/elf/neededobj2.so, count = 1
+Loading shared object neededobj3.so
+dlopen: shared object not found
+exit:1
+=== loadtest ===
+ 921:   18: successfully loaded `testobj5.so', handle 0xffff8f19b810
+ 920:   12: successfully loaded `testobj4.so', handle 0xffff8f198810
+ 919:   23: successfully loaded `testobj6.so', handle 0xffff8f19a810
+ 918:   11: successfully loaded `testobj3.so', handle 0xffff8f19d810
+ 917:    5: successfully unloaded `testobj2.so', handle 0xffff8f19c810
+ 916:   22: successfully unloaded `testobj6.so', handle 0xffff8f19a810
+ 915:   15: successfully unloaded `testobj4.so', handle 0xffff8f198810
+ 914:   10: successfully unloaded `testobj3.so', handle 0xffff8f19d810
+ 913:   19: successfully unloaded `testobj5.so', handle 0xffff8f19b810
+ 912:   18: successfully loaded `testobj5.so', handle 0xffff8f19b810
+ 911:   15: successfully loaded `testobj4.so', handle 0xffff8f19d810
+ 910:   14: successfully unloaded `testobj4.so', handle 0xffff8f19d810
+ 909:    2: successfully loaded `testobj1.so', handle 0xffff8f19d810
+ 908:   21: successfully loaded `testobj6.so', handle 0xffff8f198810
+ 907:    5: /cargo-target/glibc-build/elf/loadtest: cannot load `testobj2.so': dlopen: shared object not found
+exit:0

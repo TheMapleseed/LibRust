@@ -64,7 +64,7 @@ use crate::sync::SpinLock;
 use crate::sys::mman::{MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE};
 use crate::time::{CLOCK_MONOTONIC, CLOCK_REALTIME};
 use crate::types::{clockid_t, pid_t, siginfo_t, size_t, timespec};
-use purelibc_core::signal::{SI_TKILL, SIGCANCEL, SIGSETXID};
+use purelibc_core::signal::{INTERNAL_SIG_MASK, SI_TKILL, SIGCANCEL, SIGSETXID};
 
 const JOINABLE: i32 = 0;
 const DETACHED: i32 = 1;
@@ -2101,6 +2101,14 @@ fn run_key_destructors(rec: &ThreadRecord) {
 unsafe extern "C" fn thread_trampoline(arg: *mut c_void) -> ! {
     let rec_ptr = arg.cast::<ThreadRecord>();
     bind_self_record(rec_ptr);
+    // Unblock libc-internal signals before any lock the setxid broadcaster may
+    // hold. `setxid` waits for `SIGSETXID` handlers while holding `REGISTRY`;
+    // if this trampoline kept a full block until after `register_tid`, the
+    // broadcaster and the new thread deadlock (pending never drains → abort).
+    // Application signals stay blocked so a user handler cannot `fork` while
+    // we still hold `REGISTRY` below.
+    // All application signals blocked; `SIGCANCEL`/`SIGSETXID` clear in the mask.
+    crate::signal::set_signal_mask_raw(!INTERNAL_SIG_MASK);
     let tid = crate::unistd::gettid();
     {
         let mut reg = REGISTRY.lock();
@@ -2129,18 +2137,15 @@ unsafe extern "C" fn thread_trampoline(arg: *mut c_void) -> ! {
         }
         let _ = futex_wait(&rec.start_gate, 1, None);
     }
-    // Restore the application mask only after registry/TLS setup. The child
-    // inherited a fully blocked mask from `pthread_create` so a concurrent
-    // `pthread_kill` cannot run a handler that `fork`s while we hold `REGISTRY`.
+    // Restore the application mask only after registry/TLS setup. Always keep
+    // `SIGCANCEL`/`SIGSETXID` unblocked — a verbatim inherited mask must not
+    // re-arm the create-time full block for internals.
     if rec.start_sigmask_set {
         // Linux `rt_sigprocmask` uses `sizeof(kernel_sigset_t)` (== 8), so only
         // the first word of the userspace `[u64; 16]` attr mask is applied.
-        // Attr masks strip internals, which also unblocks `SIGSETXID` after
-        // `bind_self_record` above. Fail-closed: a silent install miss would
-        // leave the create-time full block (including `SIGCANCEL`/`SIGSETXID`).
-        crate::signal::set_signal_mask_raw(rec.start_sigmask[0]);
+        crate::signal::set_signal_mask_raw(rec.start_sigmask[0] & !INTERNAL_SIG_MASK);
     } else {
-        crate::signal::set_signal_mask_raw(rec.start_inherited_mask);
+        crate::signal::set_signal_mask_raw(rec.start_inherited_mask & !INTERNAL_SIG_MASK);
     }
     let (func, user_arg) = (rec.start_routine, rec.arg);
     let ret = match func {

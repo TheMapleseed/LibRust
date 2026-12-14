@@ -439,31 +439,8 @@ c_function_alias! {
     "ctanhf32" => crate::complex::ctanhf,
     "ctanhf32x" => crate::complex::ctanh,
     "ctanhf64" => crate::complex::ctanh,
-}
-
-c_function_alias! {
-    "cabsf64x" => cabs,
-    "cacosf64x" => cacos,
-    "cacoshf64x" => cacosh,
-    "cargf64x" => carg,
-    "casinf64x" => casin,
-    "casinhf64x" => casinh,
-    "catanf64x" => catan,
-    "catanhf64x" => catanh,
-    "ccosf64x" => ccos,
-    "ccoshf64x" => ccosh,
-    "cexpf64x" => cexp,
-    "cimagf64x" => cimag,
-    "clogf64x" => clog,
-    "conjf64x" => conj,
-    "cpowf64x" => cpow,
-    "cprojf64x" => cproj,
-    "crealf64x" => creal,
-    "csinf64x" => csin,
-    "csinhf64x" => csinh,
-    "csqrtf64x" => csqrt,
-    "ctanf64x" => ctan,
-    "ctanhf64x" => ctanh,
+    // `c*f64x`: `_Float64x` complex ≡ `long double` complex; `.set` to `*l`
+    // in `purelibc-arch::ldbl`.
 }
 
 #[cfg(test)]

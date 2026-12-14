@@ -1,0 +1,58 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:b26a7a7b92401187a30e4e31c507e151ebe2bc890f21308b7bd67749e76ea535 done
+#7 exporting config sha256:3282058e17bcec11fc8d3cc151c51bc24b67b4f4d5ed7c3bba3da2c7102bfb98 done
+#7 exporting attestation manifest sha256:411e2ee49a9d6c2d48e3b73c90212d39ebf17e2a645f61ceb99cf2021dd3df12 0.0s done
+#7 exporting manifest list sha256:c4963f4c280eec4f8d60e12d6eaada8b8af67923d9d2ea0693e3b76ce75e0654 done
+#7 naming to docker.io/library/purelibc-dev:linux-arm64
+#7 naming to docker.io/library/purelibc-dev:linux-arm64 done
+#7 unpacking to docker.io/library/purelibc-dev:linux-arm64 done
+#7 DONE 0.0s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/1b2bwupj4vg4etcanaw9gmk3b
+   Compiling purelibc-arch v0.1.0 (/work/crates/purelibc-arch)
+   Compiling purelibc v0.1.0 (/work/crates/purelibc)
+error: unexpected end of macro invocation
+   --> crates/purelibc/src/complex.rs:444:1
+    |
+444 | / c_function_alias! {
+...   |
+447 | | }
+    | |_^ missing tokens in macro arguments
+    |
+   ::: crates/purelibc/src/c_object.rs:21:1
+    |
+ 21 |   macro_rules! c_function_alias {
+    |   ----------------------------- when calling this macro
+    |
+note: while trying to match meta-variable `$alias:literal`
+   --> crates/purelibc/src/c_object.rs:22:8
+    |
+ 22 |     ($($alias:literal => $target:path),+ $(,)?) => {
+    |        ^^^^^^^^^^^^^^
+
+error: could not compile `purelibc` (lib) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...

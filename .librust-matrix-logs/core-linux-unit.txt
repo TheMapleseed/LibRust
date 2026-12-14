@@ -1,0 +1,11 @@
+   Compiling purelibc-core v0.1.0 (/Users/thempaleseed/Documents/LibRust/crates/purelibc-core)
+error: linking with `cc` failed: exit status: 1
+  |
+  = note:  "cc" "-Wl,--fix-cortex-a53-843419" "/var/folders/s3/53n9cl0d523380k_t1fbvk6w0000gn/T/cursor-sandbox-cache/ffdbf793e874845098d2b755758be868/cargo-target/aarch64-unknown-linux-gnu/release/build/purelibc-core/001f1a3742f4e190/out/rustc6uJy3Q/symbols.o" "<17 object files omitted>" "-Wl,--as-needed" "-Wl,-Bstatic" "<sysroot>/lib/rustlib/aarch64-unknown-linux-gnu/lib/{libtest-*,libgetopts-*,librustc_std_workspace_std-*,libstd-*,libpanic_unwind-*,libobject-*,libmemchr-*,libaddr2line-*,libgimli-*,libcfg_if-*,librustc_demangle-*,libstd_detect-*,libhashbrown-*,librustc_std_workspace_alloc-*,libminiz_oxide-*,libadler2-*,libunwind-*,liblibc-*,librustc_std_workspace_core-*,liballoc-*,libcore-*,libcompiler_builtins-*}.rlib" "-Wl,-Bdynamic" "-lgcc_s" "-lutil" "-lrt" "-lpthread" "-lm" "-ldl" "-lc" "-L" "/var/folders/s3/53n9cl0d523380k_t1fbvk6w0000gn/T/cursor-sandbox-cache/ffdbf793e874845098d2b755758be868/cargo-target/aarch64-unknown-linux-gnu/release/build/purelibc-core/001f1a3742f4e190/out/rustc6uJy3Q/raw-dylibs" "-Wl,--eh-frame-hdr" "-Wl,-z,noexecstack" "-L" "<sysroot>/lib/rustlib/aarch64-unknown-linux-gnu/lib" "-o" "/var/folders/s3/53n9cl0d523380k_t1fbvk6w0000gn/T/cursor-sandbox-cache/ffdbf793e874845098d2b755758be868/cargo-target/aarch64-unknown-linux-gnu/release/build/purelibc-core/001f1a3742f4e190/out/purelibc_core-001f1a3742f4e190" "-Wl,--gc-sections" "-pie" "-Wl,-z,relro,-z,now" "-Wl,-O1" "-Wl,--strip-debug" "-nodefaultlibs"
+  = note: some arguments are omitted. use `--verbose` to show all linker arguments
+  = note: clang: warning: argument unused during compilation: '-pie' [-Wunused-command-line-argument]
+          ld: unknown options: --fix-cortex-a53-843419 --as-needed -Bstatic -Bdynamic --eh-frame-hdr -z --gc-sections -z -z --strip-debug 
+          clang: error: linker command failed with exit code 1 (use -v to see invocation)
+          
+
+error: could not compile `purelibc-core` (lib test) due to 1 previous error

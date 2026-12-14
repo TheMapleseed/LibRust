@@ -400,7 +400,8 @@ __MATHCALL (fma,, (_Mdouble_ __x, _Mdouble_ __y, _Mdouble_ __z));
 __MATHCALLX (roundeven,, (_Mdouble_ __x), (__const__));
 
 /* Round X to nearest signed integer value, not raising inexact, with
-   control of rounding direction and width of result.  */
+   control of rounding direction and width of result.  Returns the
+   integer as a floating value (glibc / IEC 60559 binding).  */
 __MATHCALL (fromfp,, (_Mdouble_ __x, int __round, unsigned int __width));
 
 /* Round X to nearest unsigned integer value, not raising inexact,

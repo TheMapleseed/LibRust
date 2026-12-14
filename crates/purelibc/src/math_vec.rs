@@ -1,4 +1,8 @@
 //! glibc libmvec ABI symbols (x86_64): scalar jmp aliases for vector entry points.
+//!
+//! On x86_64, `sincos` and `sincosf` `vvv` symbols are real entry points in
+//! `math_vec::sincos`. Each receives a vector of inputs and vectors of output
+//! pointers.
 
 c_function_alias! {
     "_ZGVbN2v_acos" => crate::math::acos,
@@ -27,7 +31,6 @@ c_function_alias! {
     "_ZGVbN2vv_atan2" => crate::math::atan2,
     "_ZGVbN2vv_hypot" => crate::math::hypot,
     "_ZGVbN2vv_pow" => crate::math::pow,
-    "_ZGVbN2vvv_sincos" => crate::math::sincos,
     "_ZGVbN4v_acosf" => crate::math::acosf,
     "_ZGVbN4v_acoshf" => crate::math::acoshf,
     "_ZGVbN4v_asinf" => crate::math::asinf,
@@ -54,7 +57,6 @@ c_function_alias! {
     "_ZGVbN4vv_atan2f" => crate::math::atan2f,
     "_ZGVbN4vv_hypotf" => crate::math::hypotf,
     "_ZGVbN4vv_powf" => crate::math::powf,
-    "_ZGVbN4vvv_sincosf" => crate::math::sincosf,
     "_ZGVcN4v_acos" => crate::math::acos,
     "_ZGVcN4v_acosh" => crate::math::acosh,
     "_ZGVcN4v_asin" => crate::math::asin,
@@ -81,7 +83,6 @@ c_function_alias! {
     "_ZGVcN4vv_atan2" => crate::math::atan2,
     "_ZGVcN4vv_hypot" => crate::math::hypot,
     "_ZGVcN4vv_pow" => crate::math::pow,
-    "_ZGVcN4vvv_sincos" => crate::math::sincos,
     "_ZGVcN8v_acosf" => crate::math::acosf,
     "_ZGVcN8v_acoshf" => crate::math::acoshf,
     "_ZGVcN8v_asinf" => crate::math::asinf,
@@ -108,7 +109,6 @@ c_function_alias! {
     "_ZGVcN8vv_atan2f" => crate::math::atan2f,
     "_ZGVcN8vv_hypotf" => crate::math::hypotf,
     "_ZGVcN8vv_powf" => crate::math::powf,
-    "_ZGVcN8vvv_sincosf" => crate::math::sincosf,
     "_ZGVdN4v_acos" => crate::math::acos,
     "_ZGVdN4v_acosh" => crate::math::acosh,
     "_ZGVdN4v_asin" => crate::math::asin,
@@ -135,7 +135,6 @@ c_function_alias! {
     "_ZGVdN4vv_atan2" => crate::math::atan2,
     "_ZGVdN4vv_hypot" => crate::math::hypot,
     "_ZGVdN4vv_pow" => crate::math::pow,
-    "_ZGVdN4vvv_sincos" => crate::math::sincos,
     "_ZGVdN8v_acosf" => crate::math::acosf,
     "_ZGVdN8v_acoshf" => crate::math::acoshf,
     "_ZGVdN8v_asinf" => crate::math::asinf,
@@ -162,7 +161,6 @@ c_function_alias! {
     "_ZGVdN8vv_atan2f" => crate::math::atan2f,
     "_ZGVdN8vv_hypotf" => crate::math::hypotf,
     "_ZGVdN8vv_powf" => crate::math::powf,
-    "_ZGVdN8vvv_sincosf" => crate::math::sincosf,
     "_ZGVeN16v_acosf" => crate::math::acosf,
     "_ZGVeN16v_acoshf" => crate::math::acoshf,
     "_ZGVeN16v_asinf" => crate::math::asinf,
@@ -189,7 +187,6 @@ c_function_alias! {
     "_ZGVeN16vv_atan2f" => crate::math::atan2f,
     "_ZGVeN16vv_hypotf" => crate::math::hypotf,
     "_ZGVeN16vv_powf" => crate::math::powf,
-    "_ZGVeN16vvv_sincosf" => crate::math::sincosf,
     "_ZGVeN8v_acos" => crate::math::acos,
     "_ZGVeN8v_acosh" => crate::math::acosh,
     "_ZGVeN8v_asin" => crate::math::asin,
@@ -216,5 +213,11 @@ c_function_alias! {
     "_ZGVeN8vv_atan2" => crate::math::atan2,
     "_ZGVeN8vv_hypot" => crate::math::hypot,
     "_ZGVeN8vv_pow" => crate::math::pow,
-    "_ZGVeN8vvv_sincos" => crate::math::sincos,
 }
+
+#[cfg(target_arch = "x86_64")]
+#[allow(
+    dead_code,
+    reason = "C ABI entry points; linked by name when export-symbols is enabled"
+)]
+pub(crate) mod sincos;

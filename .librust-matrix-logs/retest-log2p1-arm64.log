@@ -1,0 +1,55 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:b26a7a7b92401187a30e4e31c507e151ebe2bc890f21308b7bd67749e76ea535 done
+#7 exporting config sha256:3282058e17bcec11fc8d3cc151c51bc24b67b4f4d5ed7c3bba3da2c7102bfb98 done
+#7 exporting attestation manifest sha256:4f2d22ac99ffac4ff45e6d51008c045009dc6faadd3f04144a1d9ab4e6118eb1 0.0s done
+#7 exporting manifest list sha256:720a4ef8f411183c308b0a3981145f683b9733c8c42833508a184324559caf50 done
+#7 naming to docker.io/library/purelibc-dev:linux-arm64 done
+#7 unpacking to docker.io/library/purelibc-dev:linux-arm64
+#7 unpacking to docker.io/library/purelibc-dev:linux-arm64 done
+#7 DONE 0.0s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/8t0uetar9krq3jng8mv6nseji
+test wchar::tests::unicode_wctype_and_case_folding_work ... ok
+test wchar::tests::utf8_incremental_decode_and_encode_round_trip ... ok
+test two_way::tests::matches_naive_on_periodic_needles ... ok
+test two_way::tests::empty_and_oversized ... ok
+test wordexp::tests::arith_eval_ops ... ok
+test zoneinfo::tests::parses_posix_footer_cst6cdt ... ok
+test zoneinfo::tests::rejects_non_tzif ... ok
+test efgcvt::tests::glibc_vectors_long_double ... ok
+test fpconv::tests::long_inputs_do_not_panic ... ok
+test two_way::tests::worst_case_is_linear ... ok
+test crypt::tests::crypt_vectors_match_standard ... ok
+test two_way::tests::matches_naive_on_small_alphabets ... ok
+
+test result: ok. 122 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Compiling purelibc-alloc v0.1.0 (/work/crates/purelibc-alloc)
+   Compiling purelibc-arch v0.1.0 (/work/crates/purelibc-arch)
+   Compiling purelibc v0.1.0 (/work/crates/purelibc)
+   Compiling purelibc-archive v0.1.0 (/work/crates/purelibc-archive)
+    Finished `release` profile [optimized] target(s) in 6.41s

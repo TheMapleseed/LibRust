@@ -63,6 +63,8 @@ c_data_object! {
 /// The C macro `errno` expands to `(*__errno_location())`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn __errno_location() -> *mut c_int {
+    // Never take `MATH_ERRNO_LOCK` here: `domain_error` may raise `FE_INVALID`
+    // while that lock is held, and a trap/`errno` read must not deadlock.
     purelibc_core::errno::errno_ptr_for(crate::unistd::gettid())
 }
 

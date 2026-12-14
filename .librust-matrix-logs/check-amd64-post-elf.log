@@ -1,0 +1,45 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:602dd60c03e73330c009de26c47a8235c9cb0337303ed35e3923d6152b5859cd done
+#7 exporting config sha256:2fda12e1f90e0fea246332327d67a47b909e50015880d8ff73e95434ab43ee80 done
+#7 exporting attestation manifest sha256:a05fcde7f980f03a0907324dbf7a68b95001abb75f31603c57864d1b3285ff6b 0.0s done
+#7 exporting manifest list sha256:0451e366c0c405288d9fbd77699d88911f5f13c651a9eddc6a5252ef0ef9c7d1
+#7 exporting manifest list sha256:0451e366c0c405288d9fbd77699d88911f5f13c651a9eddc6a5252ef0ef9c7d1 done
+#7 naming to docker.io/library/purelibc-dev:linux-amd64 done
+#7 DONE 0.0s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/pnoia9jb84xok1vnpxyz4gfzd
+
+==> verify pure-Rust repo (no C or Python implementation files)
+ok: zero product .c/.py files (glibc-test harness excluded)
+
+==> PURELIBC_* runtime hooks must not use plain getenv
+ok: no plain getenv(PURELIBC_*) in product crates
+
+==> rustfmt
+
+==> clippy: all workspace library crates (all targets)
+    Blocking waiting for file lock on build directory

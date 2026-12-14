@@ -1,7 +1,7 @@
 //! Linux error number constants (`<errno.h>`), atomic `errno` storage, and message lookup.
 
 use core::ffi::{CStr, c_int};
-use core::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 
 const ERRNO_SLOTS: usize = 4096;
 const ERRNO_MASK: usize = ERRNO_SLOTS - 1;
@@ -42,6 +42,18 @@ static MAIN_TID: AtomicI32 = AtomicI32::new(0);
 static MAIN_CELL: ThreadCell = ThreadCell::new();
 static FALLBACK_CELL: ThreadCell = ThreadCell::new();
 static ERRNO_TABLE: [ErrnoSlot; ERRNO_SLOTS] = [const { ErrnoSlot::new() }; ERRNO_SLOTS];
+/// Last tid bound by the C ABI / arch layer for safe-core helpers that cannot
+/// call `gettid` themselves (`mathl` domain/pole/overflow). Zero selects the
+/// main cell via [`slot_for_tid`].
+///
+/// Writers take [`lock_math_errno`] for the whole `long double` / `_Float128`
+/// call, then [`bind_errno_tid`], so a second thread cannot replace this tid
+/// before [`set_errno`] runs.
+static BOUND_TID: AtomicI32 = AtomicI32::new(0);
+/// Process-global spinlock for [`BOUND_TID`]. `purelibc-core` is
+/// `forbid(unsafe_code)`, so this is an [`AtomicBool`] plus [`core::hint::spin_loop`]
+/// rather than `std::sync::Mutex`.
+static MATH_ERRNO_LOCK: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn slot_for_tid(tid: c_int) -> &'static ThreadCell {
@@ -178,16 +190,86 @@ pub fn errno_ptr_for(tid: c_int) -> *mut c_int {
     slot_for_tid(tid).err.as_ptr()
 }
 
-/// Stores `value` as the current error number (main/fallback slot).
+/// Records the calling thread's tid so [`set_errno`] / [`get_errno`] hit that
+/// thread's slot (used around `long double` / `_Float128` math entry).
+///
+/// Hold [`MathErrnoGuard`] from before this store until the math entry returns.
+/// [`set_errno`] reads the same cell, and another thread's bind would otherwise
+/// point a domain, pole, or overflow error at the wrong slot.
 #[inline]
-pub fn set_errno(value: c_int) {
-    MAIN_CELL.err.store(value, Ordering::Relaxed);
+pub fn bind_errno_tid(tid: c_int) {
+    BOUND_TID.store(tid, Ordering::Release);
 }
 
-/// Reads the current error number (main/fallback slot).
+/// Releases [`lock_math_errno`].
+///
+/// [`MathErrnoGuard`] calls this on drop. A second unlock while another thread
+/// has acquired the lock would clear that thread's hold, so drop the guard
+/// instead of calling this beside a live guard.
+#[inline]
+pub fn unlock_math_errno() {
+    MATH_ERRNO_LOCK.store(false, Ordering::Release);
+}
+
+/// Acquires the process-global math-errno spinlock.
+///
+/// The guard releases the lock when it goes out of scope and restores
+/// [`BOUND_TID`] to the value observed at acquire time, so a finished math
+/// entry does not leave another thread's tid bound for unbound
+/// [`get_errno`] / [`set_errno`] callers.
+/// `long double` and `_Float128` entries bind their tid only while this guard
+/// is alive, and they keep it alive through the return that may call
+/// [`crate::mathl::domain_error`], [`crate::mathl::pole_error`], or
+/// [`crate::mathl::overflow_error`].
+#[inline]
+#[must_use = "the math-errno spinlock unlocks when this guard drops"]
+pub fn lock_math_errno() -> MathErrnoGuard {
+    while MATH_ERRNO_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        while MATH_ERRNO_LOCK.load(Ordering::Relaxed) {
+            core::hint::spin_loop();
+        }
+    }
+    MathErrnoGuard {
+        armed: true,
+        prev_tid: BOUND_TID.load(Ordering::Acquire),
+    }
+}
+
+/// RAII owner of the process-global math-errno spinlock.
+pub struct MathErrnoGuard {
+    armed: bool,
+    prev_tid: c_int,
+}
+
+impl MathErrnoGuard {
+    fn release(&mut self) {
+        if self.armed {
+            self.armed = false;
+            BOUND_TID.store(self.prev_tid, Ordering::Release);
+            unlock_math_errno();
+        }
+    }
+}
+
+impl Drop for MathErrnoGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Stores `value` as the current error number for the bound tid (or main).
+#[inline]
+pub fn set_errno(value: c_int) {
+    set_errno_for(BOUND_TID.load(Ordering::Acquire), value);
+}
+
+/// Reads the current error number for the bound tid (or main).
 #[inline]
 pub fn get_errno() -> c_int {
-    MAIN_CELL.err.load(Ordering::Relaxed)
+    get_errno_for(BOUND_TID.load(Ordering::Acquire))
 }
 
 /// Returns the mutable pointer to the main `errno` storage.
@@ -753,4 +835,50 @@ pub fn error_message(errnum: c_int) -> Option<&'static CStr> {
         _ => return None,
     };
     Some(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EDOM, ERANGE, bind_errno_tid, get_errno, lock_math_errno, set_errno};
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn math_errno_lock_is_exclusive_and_drop_releases() {
+        let _serial = crate::mathl::lock_errno();
+        {
+            let guard = lock_math_errno();
+            bind_errno_tid(0);
+            set_errno(EDOM);
+            assert_eq!(get_errno(), EDOM);
+            drop(guard);
+        }
+        {
+            let _guard = lock_math_errno();
+            set_errno(ERANGE);
+            assert_eq!(get_errno(), ERANGE);
+        }
+
+        let inside = AtomicU32::new(0);
+        let overlaps = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..64 {
+                        let _guard = lock_math_errno();
+                        let prev = inside.fetch_add(1, Ordering::AcqRel);
+                        if prev != 0 {
+                            overlaps.fetch_add(1, Ordering::Relaxed);
+                        }
+                        bind_errno_tid(0);
+                        set_errno(EDOM);
+                        assert_eq!(get_errno(), EDOM);
+                        core::hint::spin_loop();
+                        inside.fetch_sub(1, Ordering::AcqRel);
+                    }
+                });
+            }
+        });
+        assert_eq!(overlaps.load(Ordering::Relaxed), 0);
+        set_errno(0);
+    }
 }

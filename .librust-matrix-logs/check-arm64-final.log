@@ -1,0 +1,779 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:b26a7a7b92401187a30e4e31c507e151ebe2bc890f21308b7bd67749e76ea535 done
+#7 exporting config sha256:3282058e17bcec11fc8d3cc151c51bc24b67b4f4d5ed7c3bba3da2c7102bfb98 done
+#7 exporting attestation manifest sha256:b64410906f862569f6cce25ceab1de50981553a0330cc2cc4ca1d6dcac2bf92e
+#7 exporting attestation manifest sha256:b64410906f862569f6cce25ceab1de50981553a0330cc2cc4ca1d6dcac2bf92e 0.0s done
+#7 exporting manifest list sha256:322c38a8a19bc2755859a6e7245a0e50bfd4adbdc73b7df5383aad6bc3ce7fb6 0.0s done
+#7 naming to docker.io/library/purelibc-dev:linux-arm64 done
+#7 unpacking to docker.io/library/purelibc-dev:linux-arm64 done
+#7 DONE 0.1s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/jdq6g0j8gi4dg1grr62v4f21p
+
+==> verify pure-Rust repo (no C or Python implementation files)
+ok: zero product .c/.py files (glibc-test harness excluded)
+
+==> PURELIBC_* runtime hooks must not use plain getenv
+ok: no plain getenv(PURELIBC_*) in product crates
+
+==> rustfmt
+
+==> clippy: all workspace library crates (all targets)
+    Checking purelibc v0.1.0 (/work/crates/purelibc)
+    Checking libc v0.2.180 (/work/crates/libc-pure)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.91s
+
+==> clippy: static C archive crate
+    Checking purelibc-alloc v0.1.0 (/work/crates/purelibc-alloc)
+    Checking purelibc-arch v0.1.0 (/work/crates/purelibc-arch)
+    Checking purelibc v0.1.0 (/work/crates/purelibc)
+    Checking purelibc-archive v0.1.0 (/work/crates/purelibc-archive)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.14s
+
+==> clippy: freestanding example
+    Checking purelibc v0.1.0 (/work/crates/purelibc)
+    Checking freestanding-hello v0.1.0 (/work/examples/freestanding-hello)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.90s
+
+==> clippy: whole workspace, all targets and features
+    Checking purelibc-alloc v0.1.0 (/work/crates/purelibc-alloc)
+    Checking purelibc v0.1.0 (/work/crates/purelibc)
+    Checking purelibc-arch v0.1.0 (/work/crates/purelibc-arch)
+    Checking freestanding-hello v0.1.0 (/work/examples/freestanding-hello)
+    Checking purelibc-archive v0.1.0 (/work/crates/purelibc-archive)
+    Checking libc v0.2.180 (/work/crates/libc-pure)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.61s
+
+==> unit tests across all workspace library crates
+   Compiling purelibc-core v0.1.0 (/work/crates/purelibc-core)
+   Compiling purelibc-alloc v0.1.0 (/work/crates/purelibc-alloc)
+   Compiling purelibc-arch v0.1.0 (/work/crates/purelibc-arch)
+   Compiling purelibc v0.1.0 (/work/crates/purelibc)
+   Compiling libc v0.2.180 (/work/crates/libc-pure)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.72s
+  Executable unittests src/lib.rs (/cargo-target/debug/build/libc/efa6aa6a4539554d/out/libc-efa6aa6a4539554d)
+  Executable unittests src/lib.rs (/cargo-target/debug/build/pure-syscall/057f040df87d84ec/out/pure_syscall-057f040df87d84ec)
+  Executable unittests src/lib.rs (/cargo-target/debug/build/purelibc/b3001a03a9992be7/out/purelibc-b3001a03a9992be7)
+  Executable unittests src/lib.rs (/cargo-target/debug/build/purelibc-alloc/bd53638c72021376/out/purelibc_alloc-bd53638c72021376)
+  Executable unittests src/lib.rs (/cargo-target/debug/build/purelibc-arch/2112ff57c9f32c39/out/purelibc_arch-2112ff57c9f32c39)
+  Executable unittests src/lib.rs (/cargo-target/debug/build/purelibc-core/318a36f7a229d224/out/purelibc_core-318a36f7a229d224)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+     Running unittests src/lib.rs (/cargo-target/debug/build/libc/efa6aa6a4539554d/out/libc-efa6aa6a4539554d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/cargo-target/debug/build/pure-syscall/057f040df87d84ec/out/pure_syscall-057f040df87d84ec)
+
+running 4 tests
+test tests::decode_maps_kernel_error_range_to_errno ... ok
+test tests::getpid_matches_the_host_process_id ... ok
+test tests::decode_passes_success_and_out_of_range_values_through ... ok
+test tests::invalid_syscall_number_reports_enosys ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/cargo-target/debug/build/purelibc/b3001a03a9992be7/out/purelibc-b3001a03a9992be7)
+
+running 115 tests
+test ctype_table::tests::glibc_bit_values ... ok
+test arpa::inet::tests::pton_ntop_and_byte_order_round_trip ... ok
+test complex::tests::complex_c_wrappers_work ... ok
+test ctype_table::tests::c_tables_match_the_scalar_classifiers ... ok
+test abi_layout::emit ... ok
+test ctype::tests::classification_and_case_conversion_handle_eof_and_ascii ... ok
+test ctype::tests::glibc_masked_results_and_table_slots ... ok
+test errno::tests::errno_location_reads_and_writes_per_thread_cell ... ok
+test errno::tests::errno_is_isolated_across_threads ... ok
+test dirent::tests::opendir_readdir_closedir_iterates_directory_entries ... ok
+test fortify::io::tests::fdelt_indexes_words ... ok
+test fortify::io::tests::longjmp_to_caller_frame_is_live ... ok
+test fcntl::tests::open_missing_file_reports_enoent ... ok
+test fcntl::tests::open_creates_a_file_that_the_standard_library_can_read ... ok
+test fortify::tests::maps_line_parsing ... ok
+test fortify::tests::literals_are_readonly_and_stack_is_writable ... ok
+test fortify::wide::tests::checked_copies_within_bounds_succeed ... ok
+test fstab::tests::classify_recognizes_swap_and_ro ... ok
+test gconv::tests::records_link_up ... ok
+test intl::tests::c_locale_names ... ok
+test intl::tests::c_locale_returns_message_ids ... ok
+test intl::tests::domains_and_bindings_follow_glibc ... ok
+test link::tests::dl_iterate_phdr_visits_executable_program_headers ... ok
+test grp::tests::getgrgid_r_finds_root_group ... ok
+test ctype_table::tests::latin1_and_turkish_tables ... ok
+test math::tests::trig_exp_log_pow_match_ieee_values ... ok
+test math::tests::rounding_fma_erf_gamma_and_remquo_work ... ok
+test fts::tests::open_rejects_bad_arguments_and_defaults_to_physical ... ok
+test net::if_::tests::if_nameindex_includes_loopback ... ok
+test net::if_::tests::loopback_interface_index_and_name_round_trip ... ok
+test glob::tests::glob_matches_temp_files_and_frees_cleanly ... ok
+test obstack::tests::grows_objects_across_chunks_and_frees ... ok
+test pthread::tests::recursive_mutex_and_rwlock_work ... ok
+test fts::tests::honors_skip_again_follow_children_and_sort ... ok
+test poll::tests::poll_detects_readable_pipe_data ... ok
+test sched::tests::sched_yield_and_getaffinity_succeed ... ok
+test pwd::tests::getpwuid_and_getpwnam_r_find_root ... ok
+test netdb::tests::getaddrinfo_and_getnameinfo_work_for_numeric_and_localhost ... ok
+test fts::tests::walks_files_directories_and_instructions ... ok
+test search::tests::hsearch_and_tsearch_work ... ok
+test locale::tests::composite_names_round_trip ... ok
+test signal::tests::sigaction_and_raise_deliver_signal_and_return_cleanly ... ok
+test signal::tests::sigset_operations_manipulate_bits ... ok
+test signal::tests::sigvec_round_trips_flags_and_mask ... ok
+test spawn::tests::cgroup_attribute_round_trips ... ok
+test stdio::printf::tests::snprintf_matches_c11_integers_and_g_midpoint_rounding ... ok
+test pthread::tests::create_join_mutex_cond_and_tls_work ... ok
+test spawn::tests::file_actions_validate_like_glibc ... ok
+test spawn::tests::failing_open_action_reports_its_error ... ok
+test stdio::printf::tests::sprintf_percent_n_writes_exact_byte_count ... ok
+test stdio::scanf::tests::sscanf_handles_scansets_width_and_eof_rules ... ok
+test stdlib::qsort::tests::qsort_and_bsearch_work_on_unsorted_array ... ok
+test stdlib::rand::tests::lrand48_sequence_matches_posix_initial_zero_seed ... ok
+test regex::tests::regcomp_regexec_and_regfree_work_on_bre_and_ere ... ok
+test locale::tests::locale_and_langinfo_round_trip ... ok
+test stdlib::strtod::tests::strtod_l_uses_the_given_locale_radix ... ok
+test stdlib::strtod::tests::strtod_handles_decimal_hex_and_extremes ... ok
+test spawn::tests::pidfd_spawn_returns_a_waitable_descriptor ... ok
+test stdio::tests::popen_reads_shell_output_and_reaps_child ... ok
+test spawn::tests::posix_spawnp_runs_true_and_reports_missing_binary ... ok
+test stdlib::strtol::tests::strtol_and_strtoul_match_posix_overflow_and_endptr_rules ... ok
+test spawn::tests::dup2_onto_itself_clears_close_on_exec ... ok
+test stdlib::tests::getenv_reads_an_environment_variable_set_by_std ... ok
+test spawn::tests::report_pipe_survives_file_actions_on_its_descriptor ... ok
+test stdlib::strtod::tests::strtod_handles_forty_thousand_digits ... ok
+test stdlib::tests::mkstemp_creates_unique_file ... ok
+test string::tests::basename_and_dirname_follow_posix ... ok
+test string::tests::memcpy_copies_exactly_n_bytes ... ok
+test string::tests::memmem_does_not_read_past_haystack_end ... ok
+test string::tests::memmove_handles_overlap_in_both_directions ... ok
+test string::tests::strverscmp_matches_gnu_leading_zero_semantics ... ok
+test stropts::tests::isastream_validates_descriptors ... ok
+test stubs::tests::stubs_report_einval_then_enosys_like_glibc ... ok
+test sys::auxv::tests::getauxval_reports_absence_when_no_vector_is_installed ... ok
+test sys::epoll::tests::epoll_observes_eventfd_readiness ... ok
+test sys::eventfd::tests::eventfd_write_and_semaphore_read_work ... ok
+test sys::fsuid::tests::querying_with_invalid_id_reports_current ... ok
+test sys::file::tests::flock_locks_and_unlocks_temp_file ... ok
+test sys::ioprio::tests::own_priority_round_trips ... ok
+test sys::mman::tests::anonymous_mapping_is_zeroed_writable_and_unmappable ... ok
+test sys::inotify::tests::inotify_watches_and_unwatches_temp_dir ... ok
+test sys::mman::tests::mapping_with_zero_length_fails_with_einval ... ok
+test sys::mman::tests::memfd_create_creates_readable_writable_fd ... ok
+test sys::personality::tests::query_does_not_change_persona ... ok
+test sys::pidfd::tests::pidfd_getpid_resolves_self ... ok
+test sys::prctl::tests::prctl_sets_and_gets_thread_name ... ok
+test sys::random::tests::getrandom_fills_the_buffer_with_non_zero_bytes ... ok
+test sys::select::tests::select_reports_ready_pipe_reader ... ok
+test sys::stat::tests::fstat_rejects_a_null_buffer_with_efault ... ok
+test sys::socket::tests::socketpair_transfers_unix_stream_bytes ... ok
+test sys::statvfs::tests::statvfs_succeeds_on_root ... ok
+test sys::stat::tests::fstat_and_stat_agree_with_the_standard_library_on_the_same_file ... ok
+test sys::sendfile::tests::sendfile_copies_between_descriptors ... ok
+test sys::statfs::tests::statfs_succeeds_on_root ... ok
+test sys::sysmacros::tests::round_trips_every_field_width ... ok
+test sys::timex::tests::ntp_gettimex_reports_realtime ... ok
+test sys::socket::tests::loopback_tcp_round_trip_works ... ok
+test sys::utsname::tests::uname_reports_linux ... ok
+test sys::uio::tests::pwritev_and_preadv_round_trip_at_offset ... ok
+test termios::tests::tcgetattr_rejects_pipe_with_enotty ... ok
+test time::tests::clock_gettime_rejects_a_null_pointer ... ok
+test time::tests::gmtime_and_timegm_round_trip ... ok
+test time::tests::realtime_clock_agrees_with_the_standard_library ... ok
+test time::tests::strftime_handles_edge_years_and_iso_weeks ... ok
+test ttyent::tests::keyword_needs_trailing_space_and_assignment_needs_equals ... ok
+test ttyent::tests::skip_splits_fields_and_strips_quotes ... ok
+test unistd::tests::getpid_matches_the_standard_library ... ok
+test unistd::tests::pipe_and_dup2_transfer_bytes ... ok
+test unistd::tests::read_rejects_counts_above_isize_max_with_einval ... ok
+test usershell::tests::keeps_only_shell_paths ... ok
+test unistd::tests::write_read_seek_and_close_round_trip_through_a_file ... ok
+test wchar::tests::mb_wide_conversion_and_swprintf_work ... ok
+test time::tests::nanosleep_sleeps_for_the_requested_time ... ok
+test sys::timerfd::tests::timerfd_fires_expiration_count ... ok
+test time::tests::civil_conversions_are_closed_form_and_exact ... ok
+
+test result: ok. 115 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running unittests src/lib.rs (/cargo-target/debug/build/purelibc-alloc/bd53638c72021376/out/purelibc_alloc-bd53638c72021376)
+
+running 14 tests
+test heap::tests::aligned_alloc_rejects_non_power_of_two ... ok
+test heap::tests::calloc_rejects_overflowing_products ... ok
+test heap::tests::free_null_is_a_no_op ... ok
+test heap::tests::class_for_picks_the_smallest_fitting_power_of_two ... ok
+test heap::tests::freed_small_blocks_are_reused_and_calloc_zeroes_them ... ok
+test heap::tests::large_allocations_round_trip ... ok
+test heap::tests::global_allocator_handles_over_aligned_layouts ... ok
+test heap::tests::malloc_returns_aligned_usable_memory ... ok
+test heap::tests::malloc_rejects_absurd_sizes_without_crashing ... ok
+test heap::tests::posix_memalign_honours_large_alignments ... ok
+test heap::tests::posix_memalign_rejects_bad_alignment ... ok
+test heap::tests::randomized_workload_preserves_contents ... ok
+test heap::tests::realloc_preserves_contents_when_it_moves ... ok
+test heap::tests::realloc_zero_frees_and_returns_null ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+     Running unittests src/lib.rs (/cargo-target/debug/build/purelibc-arch/2112ff57c9f32c39/out/purelibc_arch-2112ff57c9f32c39)
+
+running 13 tests
+test fenv::tests::hold_update_and_modes_follow_glibc ... ok
+test fenv::tests::exception_flag_objects_save_restore_and_test ... ok
+test fenv::tests::rounding_mode_and_exception_flags_round_trip ... ok
+test fenv::tests::raise_produces_each_flag_and_setexcept_sets_without_arithmetic ... ok
+test ldbl::arch::snan_entry::csinl_snan_raises_invalid_and_leaves_errno ... ok
+test efgcvt::tests::static_and_reentrant_forms_agree ... ok
+test ldbl::arch::snan_entry::fabs_and_conj_do_not_raise_invalid ... ok
+test ldbl::arch::snan_entry::nearbyintl_snan_raises_invalid_not_inexact ... ok
+test ldbl::arch::snan_entry::powl_snan_to_zero_raises_and_returns_qnan ... ok
+test ldbl::arch::snan_entry::sinl_snan_raises_invalid_and_leaves_errno ... ok
+test setjmp::tests::setjmp_and_longjmp_round_trip_and_map_zero_to_one ... ok
+test setjmp::tests::sigsetjmp_saves_and_restores_signal_mask ... ok
+test ldbl::tests::strtold_parses_boundary_cases ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/cargo-target/debug/build/purelibc-core/318a36f7a229d224/out/purelibc_core-318a36f7a229d224)
+
+running 122 tests
+test charset::big5hkscs::tests::decodes_plane2_characters ... ok
+test charset::big5hkscs::tests::encodes_with_deferred_bases ... ok
+test charset::big5hkscs::tests::decodes_ascii_pairs_and_composed_codes ... ok
+test charset::big5hkscs::tests::incomplete_and_invalid_input ... ok
+test classify::tests::binary128_classify_matches_glibc_fp_classes ... ok
+test classify::tests::binary128_matches_glibc_values ... ok
+test classify::tests::binary64_iseqsig_treats_nan_as_unordered ... ok
+test classify::tests::double_and_float_match_glibc_values ... ok
+test classify::tests::x87_classify_matches_glibc_nan_rules ... ok
+test classify::tests::x87_handles_pseudo_encodings_like_glibc ... ok
+test complex::tests::complex_branch_cuts_and_infinities ... ok
+test complex::tests::complex_identities_hold ... ok
+test crypt::tests::des_crypt_and_encrypt_round_trip ... ok
+test ctype::tests::classification_and_case_conversion_handle_eof_and_ascii ... ok
+test charset::big5hkscs::tests::every_reversible_entry_round_trips ... ok
+test efgcvt::tests::gcvt_formats_like_sprintf_g ... ok
+test efgcvt::tests::glibc_special_cases ... ok
+test efgcvt::tests::glibc_vectors_double ... ok
+test exec::tests::eacces_wins_and_other_errors_stop_the_search ... ok
+test exec::tests::empty_entries_name_the_working_directory ... ok
+test errno::tests::math_errno_lock_is_exclusive_and_drop_releases ... ok
+test exec::tests::tries_each_entry_and_reports_the_last_failure ... ok
+test exec::tests::overlong_names_and_entries_follow_glibc ... ok
+test fcntl::tests::fd_filename_formats_every_width ... ok
+test fpconv::tests::directed_modes_bracket_the_exact_value ... ok
+test fpconv::tests::exact_subnormals_do_not_underflow ... ok
+test fpconv::tests::simple_decimals_are_exact ... ok
+test fpconv::tests::ties_round_to_even ... ok
+test getopt::tests::matches_exact_and_ambiguous_prefixes ... ok
+test iconv::tests::iso_8859_tables_roundtrip_all_256_bytes ... ok
+test intl::tests::header_defaults_and_plural_edge_cases ... ok
+test intl::tests::rejects_malformed_catalogs ... ok
+test io_events::tests::fd_set_bit_operations_work ... ok
+test intl::tests::sysdep_segment_values_match_inttypes ... ok
+test intl::tests::alias_lookup_and_message_format ... ok
+test intl::tests::finds_by_binary_search_and_hash ... ok
+test intl::tests::explodes_names_in_glibc_order ... ok
+test fpconv::tests::overflow_and_underflow_flags ... ok
+test io_events::tests::statfs_to_statvfs_maps_fields ... ok
+test io_events::tests::termios_helpers_round_trip ... ok
+test locfile::tests::rejects_wrong_category_and_truncation ... ok
+test locfile::tests::normalizes_codesets ... ok
+test locfile::tests::parses_strings_and_words ... ok
+test locfile::tests::splits_names ... ok
+test locfile::tests::three_level_map_lookup ... ok
+test mathl::f128_elem::tests::binary128_tie_rounds_to_even ... ok
+test math::tests::pure_sqrt_fmod_roundeven_and_trig_are_exact ... ok
+test mathl::f128_elem::tests::sqrt_negative_sets_edom ... ok
+test mathl::f128_elem::tests::binary128_encodings_roundtrip ... ok
+test mathl::f128_elem::tests::powr_negative_base_is_domain_error_before_nan ... ok
+test mathl::f128_elem::tests::binary128_nan_packing_is_quiet ... ok
+test mathl::f128_elem::tests::elementary_specials_and_small_integers ... ok
+test mathl::tests::domain_errors_set_edom_and_signaling_nan_does_not ... ok
+test mathl::tests::fmod_large_argument_stays_below_modulus ... ok
+test mathl::tests::ldbl_edge_cases_preserve_invariants ... ok
+test mathl::tests::mul_dd_matches_mul_to_working_precision ... ok
+test mathl::tests::load_ldbl_f128_signals_snan_without_touching_errno ... ok
+test mathl::tests::rem_pio2_agrees_with_f64_path_on_large_doubles ... ok
+test net::tests::hosts_services_and_dns_wire_codec_work ... ok
+test mathl::tests::sin_of_pi_is_tiny ... ok
+test net::tests::ipv4_and_ipv6_codecs_round_trip ... ok
+test pattern::tests::fnmatch_handles_wildcards_classes_and_pathname_flags ... ok
+test nsswitch::tests::parses_passwd_and_hosts_with_actions ... ok
+test pidfd::tests::parses_like_glibc ... ok
+test pkey::tests::aarch64_set_matches_glibc_table ... ok
+test pkey::tests::invalid_arguments_never_touch_the_register ... ok
+test pkey::tests::x86_round_trip ... ok
+test pleval::tests::is_valid_plural_checks_syntax_only ... ok
+test mathl::tests::sin_large_and_medium_args_stay_bounded ... ok
+test pkey::tests::aarch64_get_maps_every_permission ... ok
+test math::tests::fma_cbrt_erf_gamma_and_hyperbolic_inverses_are_accurate ... ok
+test pleval::tests::pleval_handles_precedence_and_errors ... ok
+test procutils::tests::splits_lines_across_reads ... ok
+test procutils::tests::stops_and_reports_errors ... ok
+test procutils::tests::truncates_overlong_lines_once ... ok
+test pthread::tests::attr_pack_round_trips ... ok
+test pthread::tests::key_alloc_and_free_advance_generation ... ok
+test pwd_grp::tests::parses_passwd_and_group_lines ... ok
+test qsort::tests::sort_and_bsearch_slices_match ... ok
+test rand::tests::lrand48_sequence_matches_posix_initial_zero_seed ... ok
+test pattern::tests::pikevm_regex_compiles_and_matches_captures ... ok
+test rand::tests::random_type3_matches_glibc_default_and_seed_1009 ... ok
+test mathl::tests::fp128_constants_and_basic_ops_match_high_precision ... ok
+test scanf::tests::float_target_is_rounded_once ... ok
+test resolv::tests::dn_expand_empty_and_ptr_to_zero ... ok
+test scanf::tests::i_flag_locks_the_first_digit_level ... ok
+test scanf::tests::i_flag_reads_locale_digits ... ok
+test scanf::tests::i_flag_respects_width ... ok
+test scanf::tests::group_flag_accepts_correct_grouping ... ok
+test scanf::tests::positional_selector_keeps_width ... ok
+test scanf::tests::without_i_flag_locale_digits_do_not_match ... ok
+test signal::tests::fill_covers_every_word_except_internal_signals ... ok
+test signal::tests::raw_bits_span_the_whole_set ... ok
+test signal::tests::set_algebra_and_old_masks ... ok
+test stdbit::tests::counts_on_edges ... ok
+test stdbit::tests::first_positions ... ok
+test stdbit::tests::powers_of_two ... ok
+test string::tests::strverscmp_matches_gnu_leading_zero_semantics ... ok
+test strtod::tests::rounding_modes_apply ... ok
+test strtod::tests::locale_radix_and_grouping ... ok
+test strtod::tests::strtod_subnormal_round_trip_does_not_panic ... ok
+test strtol::tests::parse_int_handles_bases_signs_and_overflow ... ok
+test strtol::tests::grouped_parse_follows_the_locale_grouping ... ok
+test time::tests::strftime_gnu_no_pad_and_zone ... ok
+test time::tests::strftime_handles_edge_years_and_iso_weeks ... ok
+test strtol::tests::parse_c23_binary_prefix ... ok
+test time::tests::strptime_skips_whitespace_and_fills_wday_yday ... ok
+test two_way::tests::empty_and_oversized ... ok
+test strtod::tests::strtod_handles_forty_thousand_digits_and_hex ... ok
+test strtod::tests::status_flags_follow_glibc ... ok
+test wchar::tests::unicode_wctype_and_case_folding_work ... ok
+test wchar::tests::utf8_incremental_decode_and_encode_round_trip ... ok
+test strtod::tests::decimal_matches_hardware_rounding ... ok
+test two_way::tests::matches_naive_on_periodic_needles ... ok
+test wordexp::tests::arith_eval_ops ... ok
+test zoneinfo::tests::parses_posix_footer_cst6cdt ... ok
+test zoneinfo::tests::rejects_non_tzif ... ok
+test fpconv::tests::long_inputs_do_not_panic ... ok
+test efgcvt::tests::glibc_vectors_long_double ... ok
+test two_way::tests::worst_case_is_linear ... ok
+test two_way::tests::matches_naive_on_small_alphabets ... ok
+test crypt::tests::crypt_vectors_match_standard ... ok
+
+test result: ok. 122 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+   Doc-tests libc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests pure_syscall
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests purelibc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests purelibc_alloc
+
+running 1 test
+test crates/purelibc-alloc/src/heap.rs - heap::Malloc (line 1222) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+   Doc-tests purelibc_arch
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests purelibc_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+==> build freestanding example (release)
+   Compiling purelibc-core v0.1.0 (/work/crates/purelibc-core)
+   Compiling purelibc-alloc v0.1.0 (/work/crates/purelibc-alloc)
+   Compiling purelibc-arch v0.1.0 (/work/crates/purelibc-arch)
+   Compiling purelibc v0.1.0 (/work/crates/purelibc)
+   Compiling freestanding-hello v0.1.0 (/work/examples/freestanding-hello)
+    Finished `release` profile [optimized] target(s) in 7.24s
+
+==> no libc crate anywhere in freestanding-hello dependency graph
+ok: libc crate absent
+
+==> audit freestanding-hello ELF
+ok: static ELF clean (/cargo-target/release/freestanding-hello)
+
+==> run freestanding-hello
+hello from purelibc: no glibc, no musl, no libc crate
+argc=3
+  arg: /cargo-target/release/freestanding-hello
+  arg: alpha
+  arg: beta gamma
+PATH length=147
+all checks passed
+ok: freestanding-hello exit status 0
+
+==> build and audit static C archive (libpurelibc_c.a)
+   Compiling purelibc v0.1.0 (/work/crates/purelibc)
+   Compiling purelibc-archive v0.1.0 (/work/crates/purelibc-archive)
+    Finished `release` profile [optimized] target(s) in 4.49s
+ok: production archive has no harness-hooks
+ok: /cargo-target/release/libpurelibc_c.a built and free of glibc/musl references
+
+==> Linux libc drop-in ABI audit
+nm: core-71d19e597a0b3202.core.18579d91e5ac0dfb-cgu.0.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.000.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.001.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.002.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.003.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.004.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.005.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.006.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.007.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.008.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.009.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.010.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.011.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.012.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.013.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.014.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.015.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.016.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.017.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.018.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.019.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.020.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.021.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.022.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.023.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.024.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.025.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.026.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.027.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.028.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.029.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.030.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.031.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.032.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.033.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.034.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.035.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.036.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.037.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.038.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.039.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.040.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.041.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.042.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.043.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.044.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.045.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.046.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.047.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.048.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.049.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.050.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.051.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.052.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.053.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.054.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.055.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.056.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.057.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.058.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.059.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.060.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.061.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.062.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.063.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.064.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.065.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.066.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.067.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.068.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.069.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.070.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.071.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.072.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.073.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.074.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.075.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.076.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.077.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.078.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.079.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.080.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.081.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.082.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.083.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.084.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.085.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.086.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.087.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.088.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.089.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.090.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.091.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.092.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.093.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.094.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.095.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.096.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.097.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.098.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.099.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.100.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.101.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.102.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.103.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.104.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.105.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.106.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.107.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.108.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.109.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.110.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.111.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.112.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.113.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.114.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.115.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.116.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.117.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.118.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.119.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.120.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.121.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.122.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.123.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.124.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.125.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.126.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.127.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.128.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.129.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.130.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.131.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.132.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.133.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.134.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.135.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.136.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.137.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.138.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.139.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.140.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.141.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.142.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.143.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.144.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.145.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.146.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.147.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.148.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.149.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.150.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.151.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.152.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.153.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.154.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.155.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.156.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.157.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.158.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.159.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.160.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.161.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.162.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.163.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.164.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.165.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.166.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.167.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.168.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.169.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.170.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.171.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.172.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.173.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.174.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.175.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.176.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.177.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.178.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.179.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.180.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.181.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.182.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.183.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.184.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.185.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.186.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.187.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.188.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.189.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.190.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.191.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.192.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.193.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.194.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.195.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.196.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.197.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.198.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.199.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.200.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.201.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.202.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.203.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.204.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.205.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.206.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.207.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.208.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.209.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.210.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.211.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.212.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.213.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.214.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.215.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.216.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.217.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.218.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.219.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.220.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.221.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.222.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.223.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.224.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.225.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.226.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.227.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.228.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.229.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.230.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.231.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.232.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.233.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.234.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.235.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.236.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.237.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.238.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.239.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.240.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.241.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.242.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.243.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.244.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.245.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.246.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.247.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.248.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.249.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.250.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.251.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.252.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.253.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.254.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.255.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.256.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.257.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.258.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.259.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.260.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.261.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.262.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.263.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.264.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.265.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.266.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.267.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.268.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.269.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.270.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.271.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.272.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.273.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.274.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.275.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.276.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.277.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.278.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.279.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.280.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.281.rcgu.o: no symbols
+nm: compiler_builtins-ac290128ca42ff1e.compiler_builtins.440fa9bdd1de47c4-cgu.282.rcgu.o: no symbols
+drop-in symbols: 295/295 required present (archive exports 4859 C-visible names)
+layout: stat=128 timespec=16 epoll_event=16 (expect stat=128 timespec=16 epoll_event=16)
+ok: Linux libc drop-in ABI audit passed
+
+==> compile, link, audit, and run multi-file C11 project via scripts/purelibc-cc
+ok: static ELF clean (/tmp/purelibc-c-check.vfmtVv/c_probe)
+C11 integration ok (pid=2419, arch=aarch64)
+exit order ok
+
+==> glibc's startup objects (crt1.o / rcrt1.o, crti.o, crtn.o) start a purelibc program
+ok: static ELF clean (/tmp/purelibc-c-check.vfmtVv/glibc_crt_no-pie)
+ok: glibc startup objects (no-pie)
+ok: static ELF clean (/tmp/purelibc-c-check.vfmtVv/glibc_crt_static-pie)
+ok: glibc startup objects (static-pie)
+
+==> fortified overflows abort with glibc's diagnostics
+
+==> Rust C ABI layouts match the glibc headers in include/
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 114 filtered out; finished in 0.00s
+
+ok: Rust C ABI layouts match the glibc headers
+
+==> build, audit, and run Cargo [patch.crates-io] libc consumer
+     Locking 6 packages to highest Rust 1.100.1 compatible versions
+   Compiling pure-syscall v0.1.0 (/work/crates/pure-syscall)
+   Compiling purelibc-core v0.1.0 (/work/crates/purelibc-core)
+   Compiling cargo-patch-probe v0.1.0 (/tmp/purelibc-cargo-check.7usEkz)
+   Compiling purelibc-alloc v0.1.0 (/work/crates/purelibc-alloc)
+   Compiling purelibc-arch v0.1.0 (/work/crates/purelibc-arch)
+   Compiling purelibc v0.1.0 (/work/crates/purelibc)
+   Compiling libc v0.2.180 (/work/crates/libc-pure)
+    Finished `release` profile [optimized] target(s) in 7.24s
+ok: static ELF clean (/tmp/purelibc-cargo-check.7usEkz/target/release/cargo-patch-probe)
+Cargo [patch.crates-io] libc integration ok

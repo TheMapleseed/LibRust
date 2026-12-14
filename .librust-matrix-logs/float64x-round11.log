@@ -1,0 +1,22 @@
+    Finished `release` profile [optimized] target(s) in 0.01s
+==> probing glibc's test parameters (subdirs: 2)
+==> generating iconvdata charset headers
+==> generating as-const headers
+==> generating math libm-test headers
+==> generating intl msgs.h
+==> generating posix testcases headers
+==> generating as-const test sources
+==> probing compile parameters
+==> compiling 1927 objects
+==> archiving
+==> linking 0 modules
+==> linking 1685 programs
+==> linking support/shell-container
+==> compiling libc message catalogs
+==> compiling locales
+==> running 157 tests
+==> running 9 tests-special
+===== GLIBC TESTSUITE REPORT =====
+PASS=139 FAIL=27 BUILD-FAIL=0 UNSUPPORTED=0 NOT-RUN=0
+full report: /cargo-target/glibc-test-run/REPORT
+FAIL: every official test must build, run and pass

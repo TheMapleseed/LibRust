@@ -2,7 +2,12 @@
 
 use core::ffi::{c_double, c_float, c_int};
 
+use purelibc_core::classify::{self, SigEq};
+use purelibc_core::math as core_math;
+
 use crate::complex::{Complex32, Complex64, cimagf, clog, clogf, crealf};
+use crate::errno::{EDOM, set_errno};
+use crate::fenv::{FE_INVALID, FE_UNDERFLOW, feraiseexcept};
 
 /// `FP_NAN`.
 const FP_NAN: c_int = 0;
@@ -91,16 +96,36 @@ pub extern "C" fn __issignalingf(x: c_float) -> c_int {
     i32::from(exp == 0xff && (bits & 0x3f_ffff) != 0 && quiet == 0)
 }
 
-/// Quiet equality with NaN signaling (`__iseqsig`).
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub extern "C" fn __iseqsig(x: c_double, y: c_double) -> c_int {
-    i32::from(x == y)
+/// Maps a [`SigEq`] to glibc's `__iseqsig` result.
+///
+/// Unordered operands (any NaN) return 0, set `EDOM`, then raise `FE_INVALID`.
+///
+/// `errno` is stored first so an unmasked invalid-operation trap observes `EDOM`.
+fn iseqsig_result(kind: SigEq) -> c_int {
+    match kind {
+        SigEq::Equal => 1,
+        SigEq::Unequal => 0,
+        SigEq::Unordered => {
+            set_errno(EDOM);
+            let _ = feraiseexcept(FE_INVALID);
+            0
+        }
+    }
 }
 
-/// Single-precision quiet equality (`__iseqsigf`).
+/// Equality that signals on NaN (`__iseqsig`).
+///
+/// glibc compares with ordered `<=` and `>=`, so a quiet or signaling NaN
+/// sets `errno` to `EDOM` and then raises `FE_INVALID`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn __iseqsig(x: c_double, y: c_double) -> c_int {
+    iseqsig_result(classify::iseqsig_f64(x.to_bits(), y.to_bits()))
+}
+
+/// Single-precision equality that signals on NaN (`__iseqsigf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn __iseqsigf(x: c_float, y: c_float) -> c_int {
-    i32::from(x == y)
+    iseqsig_result(classify::iseqsig_f32(x.to_bits(), y.to_bits()))
 }
 
 /// Complex log base 10 (`clog10`).
@@ -145,7 +170,7 @@ c_function_alias! {
     "iscanonical" => __iscanonical,
     "iscanonicalf" => __iscanonicalf,
     "__iscanonicall" => __iscanonical,
-    "roundevenl" => crate::math::roundeven,
+    // `roundevenl`: real binary128 / x87 body in `purelibc-arch`.
     "dreml" => crate::math::drem,
 }
 
@@ -216,6 +241,9 @@ fn min_num(a: c_double, b: c_double) -> c_double {
 /// IEEE maximum (`fmaximum`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fmaximum(x: c_double, y: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) || core_math::is_signaling_f64(y) {
+        return core_math::fp_invalid_f64(if x.is_nan() { x } else { y });
+    }
     if x.is_nan() || y.is_nan() {
         return x + y;
     }
@@ -225,6 +253,9 @@ pub extern "C" fn fmaximum(x: c_double, y: c_double) -> c_double {
 /// Single-precision IEEE maximum (`fmaximumf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fmaximumf(x: c_float, y: c_float) -> c_float {
+    if core_math::is_signaling_f32(x) || core_math::is_signaling_f32(y) {
+        return core_math::fp_invalid_f32(if x.is_nan() { x } else { y });
+    }
     if x.is_nan() || y.is_nan() {
         return x + y;
     }
@@ -234,6 +265,9 @@ pub extern "C" fn fmaximumf(x: c_float, y: c_float) -> c_float {
 /// Number-aware maximum (`fmaximum_num`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fmaximum_num(x: c_double, y: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) || core_math::is_signaling_f64(y) {
+        let _ = core_math::fp_invalid_f64(1.0);
+    }
     max_num(x, y)
 }
 
@@ -285,6 +319,9 @@ pub extern "C" fn fmaximum_mag_numf(x: c_float, y: c_float) -> c_float {
 /// IEEE minimum (`fminimum`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fminimum(x: c_double, y: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) || core_math::is_signaling_f64(y) {
+        return core_math::fp_invalid_f64(if x.is_nan() { x } else { y });
+    }
     if x.is_nan() || y.is_nan() {
         return x + y;
     }
@@ -294,6 +331,9 @@ pub extern "C" fn fminimum(x: c_double, y: c_double) -> c_double {
 /// Single-precision IEEE minimum (`fminimumf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fminimumf(x: c_float, y: c_float) -> c_float {
+    if core_math::is_signaling_f32(x) || core_math::is_signaling_f32(y) {
+        return core_math::fp_invalid_f32(if x.is_nan() { x } else { y });
+    }
     if x.is_nan() || y.is_nan() {
         return x + y;
     }
@@ -303,6 +343,9 @@ pub extern "C" fn fminimumf(x: c_float, y: c_float) -> c_float {
 /// Number-aware minimum (`fminimum_num`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fminimum_num(x: c_double, y: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) || core_math::is_signaling_f64(y) {
+        let _ = core_math::fp_invalid_f64(1.0);
+    }
     min_num(x, y)
 }
 
@@ -359,6 +402,24 @@ fn reduce_half_turns(x: c_double) -> c_double {
     x - 2.0 * n
 }
 
+/// `π·r` with a Dekker-style split so `sin`/`cos` of the product stay inside
+/// glibc's max-ULP budgets near awkward half-turn residues.
+#[inline]
+fn pi_times(r: c_double) -> c_double {
+    // `π ≈ PI_HI + PI_LO` with `PI_HI` the rounded double and `PI_LO` the
+    // residual of true π (Dekker-style product).
+    const PI_HI: c_double = core::f64::consts::PI;
+    const PI_LO: f64 = f64::from_bits(0x3ca1_a626_3314_5c07);
+    // Skip `r * PI_LO` when that product would underflow: a denormal/zero
+    // residual raises a spurious `FE_UNDERFLOW` that glibc rejects for
+    // `sinpi(0x2p-972)` and friends, while `r * PI_HI` alone is exact enough.
+    const SKIP_LO: f64 = f64::MIN_POSITIVE / PI_LO;
+    if r.abs() < SKIP_LO {
+        return r * PI_HI;
+    }
+    crate::math::fma(r, PI_HI, r * PI_LO)
+}
+
 /// Cosine of π·x (`cospi`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn cospi(x: c_double) -> c_double {
@@ -379,7 +440,7 @@ pub extern "C" fn cospi(x: c_double) -> c_double {
     if r == 0.5 || r == -0.5 {
         return 0.0;
     }
-    crate::math::cos(core::f64::consts::PI * r)
+    crate::math::cos(pi_times(r))
 }
 
 /// Single-precision `cospif`.
@@ -409,7 +470,19 @@ pub extern "C" fn sinpi(x: c_double) -> c_double {
     if r == -0.5 {
         return -1.0;
     }
-    crate::math::sin(core::f64::consts::PI * r)
+    // Tiny half-turns: `sin(π·r) ≈ π·r`. Going through `sin` raises a spurious
+    // `FE_UNDERFLOW` for some normals that glibc rejects; multiply instead.
+    // `2^-53` as bits (hex floats need a radix point in Rust).
+    if r.abs() < f64::from_bits(0x3ca0_0000_0000_0000) {
+        let y = pi_times(r);
+        // Subnormal/inexact tinies must still raise `FE_UNDERFLOW` (glibc
+        // `sinpi(min_subnorm)` / `0x1p-1024`); do not set `ERANGE`.
+        if y != 0.0 && y.abs() < f64::MIN_POSITIVE {
+            let _ = feraiseexcept(FE_UNDERFLOW);
+        }
+        return y;
+    }
+    crate::math::sin(pi_times(r))
 }
 
 /// Single-precision `sinpif`.
@@ -443,7 +516,7 @@ pub extern "C" fn tanpi(x: c_double) -> c_double {
     if r == -0.5 {
         return -1.0 / core::hint::black_box(0.0_f64);
     }
-    crate::math::tan(core::f64::consts::PI * r)
+    crate::math::tan(pi_times(r))
 }
 
 /// Single-precision `tanpif`.
@@ -580,81 +653,64 @@ c_function_alias! {
     "cospif32" => cospif,
     "cospif32x" => cospi,
     "cospif64" => cospi,
-    "cospif64x" => cospi,
     "sinpif32" => sinpif,
     "sinpif32x" => sinpi,
     "sinpif64" => sinpi,
-    "sinpif64x" => sinpi,
     "tanpif32" => tanpif,
     "tanpif32x" => tanpi,
     "tanpif64" => tanpi,
-    "tanpif64x" => tanpi,
     "acospif32" => acospif,
     "acospif32x" => acospi,
     "acospif64" => acospi,
-    "acospif64x" => acospi,
     "asinpif32" => asinpif,
     "asinpif32x" => asinpi,
     "asinpif64" => asinpi,
-    "asinpif64x" => asinpi,
     "atanpif32" => atanpif,
     "atanpif32x" => atanpi,
     "atanpif64" => atanpi,
-    "atanpif64x" => atanpi,
     "atan2pif32" => atan2pif,
     "atan2pif32x" => atan2pi,
     "atan2pif64" => atan2pi,
-    "atan2pif64x" => atan2pi,
     "nextupf32" => nextupf,
     "nextupf32x" => nextup,
     "nextupf64" => nextup,
-    "nextupf64x" => nextup,
     "nextdownf32" => nextdownf,
     "nextdownf32x" => nextdown,
     "nextdownf64" => nextdown,
-    "nextdownf64x" => nextdown,
+    // `*pif64x` / `nextupf64x` / `nextdownf64x`: `long double` ABI in `purelibc-arch`.
 }
 
 c_function_alias! {
     "fmaximumf32" => fmaximumf,
     "fmaximumf32x" => fmaximum,
     "fmaximumf64" => fmaximum,
-    "fmaximumf64x" => fmaximum,
+    // `fmaximum*f64x` / `fminimum*f64x`: binary128/`long double` in `purelibc-arch`.
     "fmaximum_numf32" => fmaximum_numf,
     "fmaximum_numf32x" => fmaximum_num,
     "fmaximum_numf64" => fmaximum_num,
-    "fmaximum_numf64x" => fmaximum_num,
     "fmaximum_magf32" => fmaximum_magf,
     "fmaximum_magf32x" => fmaximum_mag,
     "fmaximum_magf64" => fmaximum_mag,
-    "fmaximum_magf64x" => fmaximum_mag,
     "fmaximum_mag_numf32" => fmaximum_mag_numf,
     "fmaximum_mag_numf32x" => fmaximum_mag_num,
     "fmaximum_mag_numf64" => fmaximum_mag_num,
-    "fmaximum_mag_numf64x" => fmaximum_mag_num,
     "fminimumf32" => fminimumf,
     "fminimumf32x" => fminimum,
     "fminimumf64" => fminimum,
-    "fminimumf64x" => fminimum,
     "fminimum_numf32" => fminimum_numf,
     "fminimum_numf32x" => fminimum_num,
     "fminimum_numf64" => fminimum_num,
-    "fminimum_numf64x" => fminimum_num,
     "fminimum_magf32" => fminimum_magf,
     "fminimum_magf32x" => fminimum_mag,
     "fminimum_magf64" => fminimum_mag,
-    "fminimum_magf64x" => fminimum_mag,
     "fminimum_mag_numf32" => fminimum_mag_numf,
     "fminimum_mag_numf32x" => fminimum_mag_num,
     "fminimum_mag_numf64" => fminimum_mag_num,
-    "fminimum_mag_numf64x" => fminimum_mag_num,
     "canonicalizef32" => canonicalizef,
     "canonicalizef32x" => canonicalize,
     "canonicalizef64" => canonicalize,
-    "canonicalizef64x" => canonicalize,
-    "canonicalizel" => canonicalize,
+    // `canonicalizef64x` / `canonicalizel`: binary128 on aarch64 via
+    // `purelibc-arch::canonicalizel`; must not alias the binary64 body.
 }
 
-c_function_alias! {
-    "clog10f64x" => clog10,
-}
+// `clog10f64x`: complex `_Float64x` → `clog10l` in `purelibc-arch` (not binary64).

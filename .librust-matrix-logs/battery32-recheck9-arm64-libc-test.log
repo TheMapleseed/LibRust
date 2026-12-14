@@ -1,0 +1,44 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile:
+#1 transferring dockerfile: 553B done
+#1 DONE 1.2s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 1.1s
+
+#3 [internal] load .dockerignore
+#3 transferring context:
+#3 transferring context: 2B 0.0s done
+#3 DONE 1.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 0.7s done
+#4 DONE 0.8s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers
+#7 exporting layers done
+#7 exporting manifest sha256:b26a7a7b92401187a30e4e31c507e151ebe2bc890f21308b7bd67749e76ea535
+#7 exporting manifest sha256:b26a7a7b92401187a30e4e31c507e151ebe2bc890f21308b7bd67749e76ea535 0.3s done
+#7 exporting config sha256:3282058e17bcec11fc8d3cc151c51bc24b67b4f4d5ed7c3bba3da2c7102bfb98
+#7 exporting config sha256:3282058e17bcec11fc8d3cc151c51bc24b67b4f4d5ed7c3bba3da2c7102bfb98 0.2s done
+#7 exporting attestation manifest sha256:5e6685e83343c8b069964b00cdb014b8e1ccd15dcc509bfc9fe7a7af62127391
+#7 exporting attestation manifest sha256:5e6685e83343c8b069964b00cdb014b8e1ccd15dcc509bfc9fe7a7af62127391 1.0s done
+#7 exporting manifest list sha256:1ff80a6d760e891e0fd82e45c557cd72fe9182919f6eb496fbf6ffb94237631c
+#7 exporting manifest list sha256:1ff80a6d760e891e0fd82e45c557cd72fe9182919f6eb496fbf6ffb94237631c 0.1s done
+#7 naming to docker.io/library/purelibc-dev:linux-arm64
+#7 naming to docker.io/library/purelibc-dev:linux-arm64 0.1s done
+#7 unpacking to docker.io/library/purelibc-dev:linux-arm64 0.1s done
+#7 DONE 2.8s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/2cmhnl8bkrlw4p2x6zqxsfw4i
+   Compiling purelibc v0.1.0 (/work/crates/purelibc)

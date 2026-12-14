@@ -192,6 +192,10 @@ const MAX_NEEDED: usize = 32;
 
 static DL_LOCK: SpinLock<()> = SpinLock::new(());
 static DL_LAST_ERR: SyncCell<*const c_char> = SyncCell::new(null());
+/// Scratch buffer for `dlerror` strings that include a path or symbol name.
+/// Written only under [`DL_LOCK`]; [`dlerror`] readers see a stable C string
+/// until the next failing call overwrites it (glibc's single-buffer contract).
+static DL_ERR_BUF: SyncCell<[u8; 512]> = SyncCell::new([0; 512]);
 static MODULES: [AtomicPtr<DlModule>; MAX_MODULES] =
     [const { AtomicPtr::new(null_mut()) }; MAX_MODULES];
 static MODULE_COUNT: AtomicUsize = AtomicUsize::new(2); // 0 unused, 1 = main, 2+ = dlopen
@@ -400,9 +404,34 @@ fn set_dlerror_locked(msg: Option<&'static CStr>) {
     unsafe { *DL_LAST_ERR.as_ptr() = msg.map_or(null(), CStr::as_ptr) };
 }
 
+/// Formats `bytes` into [`DL_ERR_BUF`] (NUL-terminated) and publishes it as the
+/// current `dlerror` string. Caller holds [`DL_LOCK`].
+fn set_dlerror_buf_locked(bytes: &[u8]) {
+    // SAFETY: caller holds `DL_LOCK`; exclusive write of the error buffer.
+    let buf = unsafe { &mut *DL_ERR_BUF.as_ptr() };
+    let n = bytes.len().min(buf.len() - 1);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    buf[n] = 0;
+    unsafe { *DL_LAST_ERR.as_ptr() = buf.as_ptr().cast() };
+}
+
 fn set_dlerror(msg: Option<&'static CStr>) {
     let _g = DL_LOCK.lock();
     set_dlerror_locked(msg);
+}
+
+/// Copies the basename of a NUL-terminated `path` into `out`, returning the
+/// number of bytes written (no trailing NUL).
+fn path_basename_copy(path: *const c_char, out: &mut [u8]) -> usize {
+    // SAFETY: `path` is a loader-owned NUL-terminated C string.
+    let bytes = unsafe { cstr(path) }.unwrap_or(b"");
+    let base = match bytes.rsplit(|&b| b == b'/').next() {
+        Some(b) if !b.is_empty() => b,
+        _ => bytes,
+    };
+    let n = base.len().min(out.len());
+    out[..n].copy_from_slice(&base[..n]);
+    n
 }
 
 fn align_up(v: usize, a: usize) -> usize {
@@ -1356,7 +1385,47 @@ unsafe fn resolve_sym_value(m: &DlModule, sym_idx: u32) -> Option<usize> {
                 return Some(addr as usize);
             }
         }
-        // Search globals (including the main executable dynsym).
+        // Direct `DT_NEEDED` tree first (BFS). Dependencies loaded without
+        // `RTLD_GLOBAL` are still in this object's reloc scope — glibc does
+        // the same; skipping them made `neededobj3.so` fail under `RTLD_LAZY`.
+        {
+            let mut queue = [null_mut::<DlModule>(); MAX_MODULES];
+            let mut seen = [false; MAX_MODULES];
+            let mut n = 0usize;
+            for &dep in m.needed[..m.needed_count.min(MAX_NEEDED)].iter() {
+                if dep.is_null() {
+                    continue;
+                }
+                let id = unsafe { (*dep).modid };
+                if id >= MAX_MODULES || seen[id] {
+                    continue;
+                }
+                seen[id] = true;
+                queue[n] = dep;
+                n += 1;
+            }
+            let mut qi = 0usize;
+            while qi < n {
+                let dep = unsafe { &*queue[qi] };
+                qi += 1;
+                if let Some(addr) = unsafe { lookup_symbol(dep, name) } {
+                    return Some(addr as usize);
+                }
+                for &d2 in dep.needed[..dep.needed_count.min(MAX_NEEDED)].iter() {
+                    if d2.is_null() {
+                        continue;
+                    }
+                    let id = unsafe { (*d2).modid };
+                    if id >= MAX_MODULES || seen[id] || n >= MAX_MODULES {
+                        continue;
+                    }
+                    seen[id] = true;
+                    queue[n] = d2;
+                    n += 1;
+                }
+            }
+        }
+        // Search globals (including the main executable dynsym) and `self`.
         ensure_main_module();
         let count = MODULE_COUNT.load(Ordering::Acquire);
         for id in 1..count.min(MAX_MODULES) {
@@ -1852,7 +1921,8 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
     }
     let _depth_guard = LoadDepthGuard;
     let Some((file, file_len)) = (unsafe { read_file(path) }) else {
-        set_dlerror_locked(Some(c"dlopen: cannot open shared object file"));
+        // Do not set `dlerror` here: library search tries many directories, and a
+        // later miss must not overwrite a real load failure (bad reloc, …).
         return None;
     };
     if file_len < core::mem::size_of::<Elf64Ehdr>() {
@@ -2591,7 +2661,16 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
         }
         let count = pltrelsz / rela_entsz;
         if !unsafe { apply_rela(m, jmp_base as *const Elf64Rela, count) } {
+            // Typically an undefined PLT symbol under `RTLD_NOW`; include the
+            // object basename so tests like `errmsg1` can match the path.
+            let mut msg = [0u8; 480];
+            let mut n = path_basename_copy(path, &mut msg);
+            let suffix = b": cannot load shared object";
+            let s = suffix.len().min(msg.len().saturating_sub(n));
+            msg[n..n + s].copy_from_slice(&suffix[..s]);
+            n += s;
             module_store(modid, null_mut());
+            // Free resources then publish the path-qualified error.
             abort_load(
                 modid,
                 map_base,
@@ -2600,6 +2679,7 @@ unsafe fn load_elf(path: *const c_char, global: bool) -> Option<*mut DlModule> {
                 mod_mem,
                 c"dlopen: unsupported plt relocation",
             );
+            set_dlerror_buf_locked(&msg[..n]);
             return None;
         }
     }
@@ -3884,11 +3964,29 @@ unsafe fn dlopen_in(filename: *const c_char, flags: c_int, lmid: usize) -> *mut 
     // `LD_LIBRARY_PATH` (non-secure), then standard system directories.
     let _g = DL_LOCK.lock();
     CURRENT_LMID.store(lmid, Ordering::Release);
+    // Clear stale errors so a successful search start is unambiguous; a load
+    // failure inside the search sets a fresh message we must keep.
+    set_dlerror_locked(None);
     let h = try_library_search_paths(path, flags, None);
     CURRENT_LMID.store(0, Ordering::Release);
+    // Preserve a more specific error from a failed load attempt (missing
+    // dependency, bad reloc, …). Only claim "not found" when nothing was set.
+    let prior_err = unsafe { *DL_LAST_ERR.as_ptr() };
+    if h.is_null() && prior_err.is_null() {
+        let mut msg = [0u8; 480];
+        let take = path.len().min(200);
+        msg[..take].copy_from_slice(&path[..take]);
+        let mut n = take;
+        let suffix = b": cannot open shared object file";
+        let s = suffix.len().min(msg.len() - n);
+        msg[n..n + s].copy_from_slice(&suffix[..s]);
+        n += s;
+        set_dlerror_buf_locked(&msg[..n]);
+        drop(_g);
+        return null_mut();
+    }
     drop(_g);
     if h.is_null() {
-        set_dlerror(Some(c"dlopen: shared object not found"));
         return null_mut();
     }
     // SAFETY: pin from load/find; wait for constructors then drain any fresh deps.
@@ -4299,7 +4397,51 @@ unsafe fn dlsym_impl(
             set_dlerror_locked(Some(c"dlsym: invalid handle"));
             return null_mut();
         }
-        lookup_symbol_versioned(&*m, name, version)
+        // glibc: `dlsym(handle, …)` searches `handle` then its `DT_NEEDED` tree
+        // (BFS), not only the object's own dynsym.
+        if let Some(addr) = lookup_symbol_versioned(&*m, name, version) {
+            Some(addr)
+        } else {
+            let mut queue = [null_mut::<DlModule>(); MAX_MODULES];
+            let mut seen = [false; MAX_MODULES];
+            let mut n = 0usize;
+            let root = &*m;
+            if root.modid < MAX_MODULES {
+                seen[root.modid] = true;
+            }
+            for &dep in root.needed[..root.needed_count.min(MAX_NEEDED)].iter() {
+                if dep.is_null() {
+                    continue;
+                }
+                let id = (*dep).modid;
+                if id >= MAX_MODULES || seen[id] {
+                    continue;
+                }
+                seen[id] = true;
+                queue[n] = dep;
+                n += 1;
+            }
+            let mut found = None;
+            let mut qi = 0usize;
+            while qi < n && found.is_none() {
+                let dep = &*queue[qi];
+                qi += 1;
+                found = lookup_symbol_versioned(dep, name, version);
+                for &d2 in dep.needed[..dep.needed_count.min(MAX_NEEDED)].iter() {
+                    if d2.is_null() {
+                        continue;
+                    }
+                    let id = (*d2).modid;
+                    if id >= MAX_MODULES || seen[id] || n >= MAX_MODULES {
+                        continue;
+                    }
+                    seen[id] = true;
+                    queue[n] = d2;
+                    n += 1;
+                }
+            }
+            found
+        }
     };
     if let Some(addr) = addr {
         set_dlerror_locked(None);

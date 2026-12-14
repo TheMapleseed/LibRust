@@ -1,0 +1,92 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:b26a7a7b92401187a30e4e31c507e151ebe2bc890f21308b7bd67749e76ea535 done
+#7 exporting config sha256:3282058e17bcec11fc8d3cc151c51bc24b67b4f4d5ed7c3bba3da2c7102bfb98 done
+#7 exporting attestation manifest sha256:3fb0d212ace4c3aae36e3d2d9ea4b0948cb7b2e63a50ea79a62ec88e68ada76e 0.0s done
+#7 exporting manifest list sha256:0101c810c6875a2e57085b25138708c5a39ebd7d3c19d9ecb836909b522371eb
+#7 exporting manifest list sha256:0101c810c6875a2e57085b25138708c5a39ebd7d3c19d9ecb836909b522371eb done
+#7 naming to docker.io/library/purelibc-dev:linux-arm64 done
+#7 unpacking to docker.io/library/purelibc-dev:linux-arm64 done
+#7 DONE 0.1s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/n7mrqznpm3q2wpib1dckicigd
+BUILD-FAIL math/test-float64x-cabs
+BUILD-FAIL math/test-float64x-cabs
+BUILD-FAIL math/test-float64x-cexp
+BUILD-FAIL math/test-float64x-cexp
+BUILD-FAIL math/test-float64x-cospi
+BUILD-FAIL math/test-float64x-cospi
+BUILD-FAIL math/test-float64x-exp2m1
+BUILD-FAIL math/test-float64x-exp2m1
+BUILD-FAIL math/test-float64x-frexp
+BUILD-FAIL math/test-float64x-frexp
+BUILD-FAIL math/test-float64x-modf
+BUILD-FAIL math/test-float64x-modf
+BUILD-FAIL math/test-float64x-nextup
+BUILD-FAIL math/test-float64x-nextup
+BUILD-FAIL math/test-float64x-sincos
+BUILD-FAIL math/test-float64x-sincos
+==== sample BUILD-FAIL ====
+BUILD-FAIL math/test-float64x-acos
+BUILD-FAIL math/test-float64x-acosh
+BUILD-FAIL math/test-float64x-acospi
+BUILD-FAIL math/test-float64x-asin
+BUILD-FAIL math/test-float64x-asinh
+BUILD-FAIL math/test-float64x-asinpi
+BUILD-FAIL math/test-float64x-atan
+BUILD-FAIL math/test-float64x-atan2
+BUILD-FAIL math/test-float64x-atan2pi
+BUILD-FAIL math/test-float64x-atanh
+BUILD-FAIL math/test-float64x-atanpi
+BUILD-FAIL math/test-float64x-cabs
+BUILD-FAIL math/test-float64x-cabs
+BUILD-FAIL math/test-float64x-cacos
+BUILD-FAIL math/test-float64x-cacosh
+/cargo-target/glibc-test-run/logs/math/test-float64x-frexp.log
+/cargo-target/glibc-test-run/logs/math/test-float64x-frexp.o.log
+/cargo-target/glibc-test-run/logs/math/test-float64x-frexp.out
+missing or non-executable /cargo-target/glibc-build/math/test-float64x-cabs
+/cargo-target/glibc-test-run/logs/math/test-double-cabs.o.log
+/cargo-target/glibc-test-run/logs/math/test-float-cabs.o.log
+/cargo-target/glibc-test-run/logs/math/test-float128-cabs.o.log
+/cargo-target/glibc-test-run/logs/math/test-float32-cabs.o.log
+/cargo-target/glibc-test-run/logs/math/test-float32x-cabs.o.log
+/cargo-target/glibc-test-run/logs/math/test-float64-cabs.o.log
+/cargo-target/glibc-test-run/logs/math/test-float64x-cabs.o.log
+/cargo-target/glibc-test-run/logs/math/test-ldouble-cabs.o.log
+/cargo-target/glibc-test-run/logs/math/test-double-cabs.log
+/cargo-target/glibc-test-run/logs/math/test-float-cabs.log
+/cargo-target/glibc-test-run/logs/math/test-float64x-cabs.log
+test-double-cabs.log
+test-double-cabs.o.log
+test-float-cabs.log
+test-float-cabs.o.log
+test-float128-cabs.log
+test-float128-cabs.o.log
+test-float32-cabs.log
+test-float32-cabs.o.log
+test-float32x-cabs.log
+test-float32x-cabs.o.log

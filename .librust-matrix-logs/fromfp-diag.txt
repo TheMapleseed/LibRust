@@ -1,0 +1,96 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:b26a7a7b92401187a30e4e31c507e151ebe2bc890f21308b7bd67749e76ea535 done
+#7 exporting config sha256:3282058e17bcec11fc8d3cc151c51bc24b67b4f4d5ed7c3bba3da2c7102bfb98 done
+#7 exporting attestation manifest sha256:8de91f159a475636506f9f29b51d26a70d0628f513248890ec28c7a2301f12ad
+#7 exporting attestation manifest sha256:8de91f159a475636506f9f29b51d26a70d0628f513248890ec28c7a2301f12ad 0.0s done
+#7 exporting manifest list sha256:e0a8d930a7ea06a037e80b35946cc47c15c9e569619d7239883b53201aff668c 0.0s done
+#7 naming to docker.io/library/purelibc-dev:linux-arm64 done
+#7 unpacking to docker.io/library/purelibc-dev:linux-arm64 done
+#7 DONE 0.1s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/3pbrr4nq5uo28tkgq7x9f2t2r
+fromfp errno lines:
+9473
+fromfp Failure count:
+65880
+fromfp Exception lines:
+Failure: fromfp (max_value, FP_INT_UPWARD, MAX_EXP + 1): Exception "Invalid operation" set
+Failure: fromfp (max_value, FP_INT_UPWARD, UINT_MAX): Exception "Invalid operation" set
+Failure: fromfp (max_value, FP_INT_DOWNWARD, MAX_EXP + 1): Exception "Invalid operation" set
+Failure: fromfp (max_value, FP_INT_DOWNWARD, UINT_MAX): Exception "Invalid operation" set
+Failure: fromfp (max_value, FP_INT_TOWARDZERO, MAX_EXP + 1): Exception "Invalid operation" set
+---- sample non-inf ----
+Failure: Test: fromfp (0x1p64, FP_INT_UPWARD, 0)
+Failure: Test: fromfp (0x1p64, FP_INT_UPWARD, 1)
+Failure: Test: fromfp (0x1p64, FP_INT_UPWARD, 64)
+Failure: fromfp (0x1p64, FP_INT_UPWARD, UINT_MAX): Exception "Invalid operation" set
+Failure: Test: fromfp (0x1p64, FP_INT_UPWARD, UINT_MAX)
+Failure: Test: fromfp (0x1p64, FP_INT_DOWNWARD, 0)
+Failure: Test: fromfp (0x1p64, FP_INT_DOWNWARD, 1)
+Failure: Test: fromfp (0x1p64, FP_INT_DOWNWARD, 64)
+Failure: fromfp (0x1p64, FP_INT_DOWNWARD, UINT_MAX): Exception "Invalid operation" set
+Failure: Test: fromfp (0x1p64, FP_INT_DOWNWARD, UINT_MAX)
+Failure: Test: fromfp (0x1p64, FP_INT_TOWARDZERO, 0)
+Failure: Test: fromfp (0x1p64, FP_INT_TOWARDZERO, 1)
+Failure: Test: fromfp (0x1p64, FP_INT_TOWARDZERO, 64)
+Failure: fromfp (0x1p64, FP_INT_TOWARDZERO, UINT_MAX): Exception "Invalid operation" set
+Failure: Test: fromfp (0x1p64, FP_INT_TOWARDZERO, UINT_MAX)
+Failure: Test: fromfp (0x1p64, FP_INT_TONEARESTFROMZERO, 0)
+Failure: Test: fromfp (0x1p64, FP_INT_TONEARESTFROMZERO, 1)
+Failure: Test: fromfp (0x1p64, FP_INT_TONEARESTFROMZERO, 64)
+Failure: fromfp (0x1p64, FP_INT_TONEARESTFROMZERO, UINT_MAX): Exception "Invalid operation" set
+Failure: Test: fromfp (0x1p64, FP_INT_TONEARESTFROMZERO, UINT_MAX)
+ difference:  2.36118324143482260684900000000000000e+21   0x1.0000000000000000020000000000p+71
+ ulp       :  5192296858534827628532695352475648.0000
+ max.ulp   :  0.0000
+Failure: fromfp_upward (-0x800000000000000000.81p0, FP_INT_TONEAREST, 74): Exception "Invalid operation" set
+Failure: fromfp_upward (-0x800000000000000000.81p0, FP_INT_TONEAREST, 74): errno set to 33, expected 0 (unchanged)
+Failure: Test: fromfp_upward (-0x800000000000000000.81p0, FP_INT_TONEAREST, 74)
+Result:
+ is:          5.97083683322349339894152891926860966e-4947   0x0.0000000000007ff8000000000000p-16382
+ should be:  -2.36118324143482260684900000000000000e+21  -0x1.0000000000000000020000000000p+71
+ difference:  2.36118324143482260684900000000000000e+21   0x1.0000000000000000020000000000p+71
+ ulp       :  5192296858534827628532695352475648.0000
+ max.ulp   :  0.0000
+Failure: fromfp_upward (-0x800000000000000000.81p0, FP_INT_TONEAREST, UINT_MAX): Exception "Invalid operation" set
+Failure: fromfp_upward (-0x800000000000000000.81p0, FP_INT_TONEAREST, UINT_MAX): errno set to 33, expected 0 (unchanged)
+Failure: Test: fromfp_upward (-0x800000000000000000.81p0, FP_INT_TONEAREST, UINT_MAX)
+Result:
+ is:          5.97083683322349339894152891926860966e-4947   0x0.0000000000007ff8000000000000p-16382
+ should be:  -2.36118324143482260684900000000000000e+21  -0x1.0000000000000000020000000000p+71
+ difference:  2.36118324143482260684900000000000000e+21   0x1.0000000000000000020000000000p+71
+ ulp       :  5192296858534827628532695352475648.0000
+ max.ulp   :  0.0000
+
+Test suite completed:
+  Maximum error found of `0' ulp
+  4 max error test cases,
+  51044 input tests,
+  - with 255220 tests for exception flags,
+  - with 50864 tests for errno executed.
+  65880 errors occurred.
+exit status 1

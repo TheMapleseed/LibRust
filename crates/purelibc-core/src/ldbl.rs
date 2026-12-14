@@ -155,6 +155,31 @@ pub fn pack_ldbl(neg: bool, sig: u128, exp2: i32, sticky: bool) -> (LongDouble, 
 /// returning `(value, range_error, inexact)`.
 pub fn pack_ldbl_mode(
     neg: bool,
+    sig: u128,
+    exp2: i32,
+    sticky: bool,
+    mode: crate::math::RoundMode,
+) -> (LongDouble, bool, bool) {
+    pack_mant_bits::<MANT_BITS>(neg, sig, exp2, sticky, mode)
+}
+
+/// Packs into IEEE binary128 bits (`113`-bit significand), independent of `long double` width.
+///
+/// Returns `(bits, range_error, inexact)`.
+pub fn pack_binary128_mode(
+    neg: bool,
+    sig: u128,
+    exp2: i32,
+    sticky: bool,
+    mode: crate::math::RoundMode,
+) -> (u128, bool, bool) {
+    let (v, range_err, inexact) = pack_mant_bits::<113>(neg, sig, exp2, sticky, mode);
+    (to_raw_u128(v), range_err, inexact)
+}
+
+/// Rounds `(neg, sig, exp2, sticky)` to `MB` significand bits.
+fn pack_mant_bits<const MB: u32>(
+    neg: bool,
     mut sig: u128,
     mut exp2: i32,
     mut sticky: bool,
@@ -177,12 +202,16 @@ pub fn pack_ldbl_mode(
     }
 
     let mut unbiased = exp2 + 126;
-    let mut shift = 126 - (MANT_BITS as i32 - 1);
+    let mut shift = 126 - (MB as i32 - 1);
     let min_exp = -16382i32;
+    // IEEE tininess before rounding (binary128 / glibc `underflow:before-rounding`):
+    // the unbounded-exponent magnitude is below `min_normal` even if rounding
+    // later graduates the delivered result to a normal.
+    let tiny_before_rounding = unbiased < min_exp;
 
     if unbiased < min_exp {
         let extra = min_exp - unbiased;
-        if extra > MANT_BITS as i32 {
+        if extra > MB as i32 {
             let away = (mode == crate::math::RoundMode::Downward && neg)
                 || (mode == crate::math::RoundMode::Upward && !neg);
             let out = if away {
@@ -192,7 +221,7 @@ pub fn pack_ldbl_mode(
                     is_inf: false,
                     is_nan: false,
                     sig: 1,
-                    exp2: min_exp - (MANT_BITS as i32 - 1),
+                    exp2: min_exp - (MB as i32 - 1),
                 }
             } else {
                 LongDouble::zero(neg)
@@ -222,9 +251,9 @@ pub fn pack_ldbl_mode(
     };
     if round_up {
         mant += 1;
-        if unbiased == min_exp - 1 && mant == (1u128 << (MANT_BITS - 1)) {
+        if unbiased == min_exp - 1 && mant == (1u128 << (MB - 1)) {
             unbiased = min_exp;
-        } else if mant == (1u128 << MANT_BITS) {
+        } else if mant == (1u128 << MB) {
             mant >>= 1;
             unbiased += 1;
         }
@@ -235,18 +264,13 @@ pub fn pack_ldbl_mode(
             || (mode == crate::math::RoundMode::Downward && !neg)
             || (mode == crate::math::RoundMode::Upward && neg);
         let val = if trunc_max {
-            let max_sig = if MANT_BITS == 64 {
-                u128::from(u64::MAX)
-            } else {
-                (1u128 << 113) - 1
-            };
             LongDouble {
                 neg,
                 is_zero: false,
                 is_inf: false,
                 is_nan: false,
-                sig: max_sig,
-                exp2: 16383 - (MANT_BITS as i32 - 1),
+                sig: (1u128 << MB) - 1,
+                exp2: 16383 - (MB as i32 - 1),
             }
         } else {
             LongDouble::infinity(neg)
@@ -258,11 +282,11 @@ pub fn pack_ldbl_mode(
     }
 
     let final_exp2 = if unbiased == min_exp - 1 {
-        min_exp - (MANT_BITS as i32 - 1)
+        min_exp - (MB as i32 - 1)
     } else {
-        unbiased - (MANT_BITS as i32 - 1)
+        unbiased - (MB as i32 - 1)
     };
-    let range_err = unbiased == min_exp - 1 && inexact;
+    let range_err = inexact && tiny_before_rounding;
     (
         LongDouble {
             neg,
@@ -673,13 +697,26 @@ pub fn dec_to_f32(digits: &[u8], p10: i32, neg: bool) -> (f32, bool) {
 }
 
 /// Decodes an IEEE binary128 `long double` from its raw 128-bit representation.
+///
+/// A signaling NaN becomes a quiet NaN and does not raise `FE_INVALID`.
+/// Math entry points test the raw bits first via
+/// [`crate::mathl::Fp128::load_ldbl_f128`].
 pub fn from_raw_u128(bits: u128) -> LongDouble {
     let neg = (bits >> 127) != 0;
     let exp = ((bits >> 112) & 0x7fff) as i32;
     let frac = bits & ((1u128 << 112) - 1);
     if exp == 0x7fff {
         return if frac != 0 {
-            LongDouble::nan(neg)
+            // Keep the 112-bit payload (including the quiet bit) so callers can
+            // still distinguish a signaling NaN before it is re-encoded quiet.
+            LongDouble {
+                neg,
+                is_zero: false,
+                is_inf: false,
+                is_nan: true,
+                sig: frac,
+                exp2: 0,
+            }
         } else {
             LongDouble::infinity(neg)
         };
@@ -711,7 +748,8 @@ pub fn from_raw_u128(bits: u128) -> LongDouble {
 pub fn to_raw_u128(v: LongDouble) -> u128 {
     let sign = u128::from(v.neg) << 127;
     if v.is_nan {
-        return sign | (0x7fffu128 << 112) | (1u128 << 111);
+        let frac = v.sig & ((1u128 << 112) - 1);
+        return sign | (0x7fffu128 << 112) | frac | (1u128 << 111);
     }
     if v.is_inf {
         return sign | (0x7fffu128 << 112);

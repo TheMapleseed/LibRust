@@ -302,65 +302,11 @@ c_function_alias! {
     "__y1f_finite" => y1f,
     "__yn_finite" => yn,
     "__ynf_finite" => ynf,
-    "acosf64x" => acos,
-    "acoshf64x" => acosh,
-    "asinf64x" => asin,
-    "asinhf64x" => asinh,
-    "atan2f64x" => atan2,
-    "atanf64x" => atan,
-    "atanhf64x" => atanh,
-    "cbrtf64x" => cbrt,
-    "ceilf64x" => ceil,
-    "cosf64x" => cos,
-    "coshf64x" => cosh,
-    "erfcf64x" => erfc,
-    "erff64x" => erf,
-    "exp10f64x" => exp10,
-    "exp2f64x" => exp2,
-    "expf64x" => exp,
-    "expm1f64x" => expm1,
-    "fabsf64x" => fabs,
-    "fdimf64x" => fdim,
-    "floorf64x" => floor,
-    "fmaf64x" => fma,
-    "fmaxf64x" => fmax,
-    "fminf64x" => fmin,
-    "fmodf64x" => fmod,
-    "hypotf64x" => hypot,
-    "ilogbf64x" => ilogb,
-    "j0f64x" => j0,
-    "j1f64x" => j1,
-    "jnf64x" => jn,
-    "ldexpf64x" => ldexp,
-    "lgammaf64x" => lgamma,
-    "llrintf64x" => llrint,
-    "llroundf64x" => llround,
-    "log10f64x" => log10,
-    "log1pf64x" => log1p,
-    "log2f64x" => log2,
-    "logbf64x" => logb,
-    "logf64x" => log,
-    "lrintf64x" => lrint,
-    "lroundf64x" => lround,
-    "nearbyintf64x" => nearbyint,
-    "nextafterf64x" => nextafter,
-    "powf64x" => pow,
-    "remainderf64x" => remainder,
-    "rintf64x" => rint,
-    "roundevenf64x" => roundeven,
-    "roundf64x" => round,
-    "scalblnf64x" => scalbln,
-    "scalbnf64x" => scalbn,
-    "sinf64x" => sin,
-    "sinhf64x" => sinh,
-    "sqrtf64x" => sqrt,
-    "tanf64x" => tan,
-    "tanhf64x" => tanh,
-    "tgammaf64x" => tgamma,
-    "truncf64x" => trunc,
-    "y0f64x" => y0,
-    "y1f64x" => y1,
-    "ynf64x" => yn,
+    // `_Float64x` ≡ `long double` here (binary128 on aarch64, x87 on x86_64).
+    // Real `*f64x` bodies are `.set` aliases to `*l` in `purelibc-arch::ldbl`.
+    // Do not alias them to binary64 `*` — wrong ABI (see float64x canonicalize).
+    // Bessel `j0l`/`y0l`/… and `*f64x` aliases live in `purelibc-arch`.
+    // `roundevenf64x`: real `_Float64x` body in `purelibc-arch` (not binary64).
     // TS 18661 _FloatN aliases onto the matching float/double entry points.
     "acosf32" => acosf,
     "acosf32x" => acos,
@@ -1304,9 +1250,9 @@ pub extern "C" fn log10f(x: c_float) -> c_float {
 /// Accurate `log(1 + x)` (`log1p`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn log1p(x: c_double) -> c_double {
-    // Propagate NaN without raising; core's `x+x` path can trip INVALID on sNaN.
+    // Quiet sNaN + `FE_INVALID`; pass quiet NaN through unchanged.
     if x.is_nan() {
-        return x;
+        return core_math::log1p(x);
     }
     if x < -1.0 {
         math_domain_error();
@@ -1322,8 +1268,13 @@ pub extern "C" fn log1p(x: c_double) -> c_double {
 /// Single-precision accurate `log(1 + x)` (`log1pf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn log1pf(x: c_float) -> c_float {
+    // Widen after quieting: `f32 as f64` can drop the signaling bit silently.
     if x.is_nan() {
-        return x;
+        return if core_math::is_signaling_f32(x) {
+            core_math::fp_invalid_f32(x)
+        } else {
+            x
+        };
     }
     if x < -1.0 {
         math_domain_error();
@@ -1399,25 +1350,31 @@ pub extern "C" fn powf(x: c_float, y: c_float) -> c_float {
 /// Hyperbolic sine (`sinh`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sinh(x: c_double) -> c_double {
-    check_exp_range(x, core_math::sinh(x))
+    check_exp_range(x, core_math::sinh_mode(x, active_round_mode()))
 }
 
 /// Single-precision hyperbolic sine (`sinhf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sinhf(x: c_float) -> c_float {
-    check_expf_range(x, narrow_f32_above(core_math::sinh(f64::from(x))))
+    check_expf_range(
+        x,
+        narrow_f32_above(core_math::sinh_mode(f64::from(x), active_round_mode())),
+    )
 }
 
 /// Hyperbolic cosine (`cosh`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn cosh(x: c_double) -> c_double {
-    check_exp_range(x, core_math::cosh(x))
+    check_exp_range(x, core_math::cosh_mode(x, active_round_mode()))
 }
 
 /// Single-precision hyperbolic cosine (`coshf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn coshf(x: c_float) -> c_float {
-    check_expf_range(x, core_math::cosh(f64::from(x)) as c_float)
+    check_expf_range(
+        x,
+        core_math::cosh_mode(f64::from(x), active_round_mode()) as c_float,
+    )
 }
 
 /// Hyperbolic tangent (`tanh`).
@@ -1435,13 +1392,13 @@ pub extern "C" fn tanhf(x: c_float) -> c_float {
 /// Inverse hyperbolic sine (`asinh`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn asinh(x: c_double) -> c_double {
-    core_math::f64_asinh(x)
+    core_math::f64_asinh_mode(x, active_round_mode())
 }
 
 /// Single-precision `asinhf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn asinhf(x: c_float) -> c_float {
-    narrow_f32_below(core_math::f64_asinh(f64::from(x)))
+    narrow_f32_below(core_math::f64_asinh_mode(f64::from(x), active_round_mode()))
 }
 
 /// Inverse hyperbolic cosine (`acosh`).
@@ -1451,7 +1408,7 @@ pub extern "C" fn acosh(x: c_double) -> c_double {
         math_domain_error();
         return c_double::NAN;
     }
-    core_math::f64_acosh(x)
+    core_math::f64_acosh_mode(x, active_round_mode())
 }
 
 /// Single-precision `acoshf`.
@@ -1461,7 +1418,7 @@ pub extern "C" fn acoshf(x: c_float) -> c_float {
         math_domain_error();
         return c_float::NAN;
     }
-    core_math::f64_acosh(f64::from(x)) as c_float
+    core_math::f64_acosh_mode(f64::from(x), active_round_mode()) as c_float
 }
 
 /// Inverse hyperbolic tangent (`atanh`).
@@ -1505,6 +1462,14 @@ pub extern "C" fn hypot(x: c_double, y: c_double) -> c_double {
 /// Single-precision Euclidean norm (`hypotf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn hypotf(x: c_float, y: c_float) -> c_float {
+    // Widen after quieting: `f32 as f64` can drop a signaling bit silently.
+    if core_math::is_signaling_f32(x) || core_math::is_signaling_f32(y) {
+        let nan = if x.is_nan() { x } else { y };
+        return core_math::fp_invalid_f32(nan);
+    }
+    if x.is_infinite() || y.is_infinite() {
+        return c_float::INFINITY;
+    }
     let r = core_math::hypot(f64::from(x), f64::from(y)) as c_float;
     if r.is_infinite() && x.is_finite() && y.is_finite() {
         math_range_overflow();
@@ -1628,40 +1593,81 @@ pub extern "C" fn jnf(n: c_int, x: c_float) -> c_float {
     core_math::f64_jn(n, f64::from(x)) as c_float
 }
 
+/// Domain/pole handling for Bessel `Y` of the second kind (glibc `y0`/`y1`/`yn`).
+#[inline]
+fn bessel_y_special(x: c_double) -> Option<c_double> {
+    if x.is_nan() {
+        return Some(x + x);
+    }
+    if x < 0.0 {
+        math_domain_error();
+        return Some(c_double::NAN);
+    }
+    if x == 0.0 {
+        math_range_divbyzero();
+        return Some(c_double::NEG_INFINITY);
+    }
+    None
+}
+
 /// Bessel function of the second kind of order 0 (`y0`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn y0(x: c_double) -> c_double {
+    if let Some(v) = bessel_y_special(x) {
+        return v;
+    }
     core_math::f64_y0(x)
 }
 
 /// Single-precision Bessel function `y0f`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn y0f(x: c_float) -> c_float {
-    core_math::f64_y0(f64::from(x)) as c_float
+    y0(f64::from(x)) as c_float
 }
 
 /// Bessel function of the second kind of order 1 (`y1`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn y1(x: c_double) -> c_double {
+    if let Some(v) = bessel_y_special(x) {
+        return v;
+    }
     core_math::f64_y1(x)
 }
 
 /// Single-precision Bessel function `y1f`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn y1f(x: c_float) -> c_float {
-    core_math::f64_y1(f64::from(x)) as c_float
+    y1(f64::from(x)) as c_float
 }
 
 /// Bessel function of the second kind of order `n` (`yn`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn yn(n: c_int, x: c_double) -> c_double {
+    if x.is_nan() {
+        return x + x;
+    }
+    if x < 0.0 {
+        math_domain_error();
+        return c_double::NAN;
+    }
+    if x == 0.0 {
+        // Sign of the pole depends on `n` (odd negative order flips).
+        let abs_n = n.unsigned_abs();
+        let neg = !(n < 0 && (abs_n & 1) != 0);
+        math_range_divbyzero();
+        return if neg {
+            c_double::NEG_INFINITY
+        } else {
+            c_double::INFINITY
+        };
+    }
     core_math::f64_yn(n, x)
 }
 
 /// Single-precision Bessel function `ynf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ynf(n: c_int, x: c_float) -> c_float {
-    core_math::f64_yn(n, f64::from(x)) as c_float
+    yn(n, f64::from(x)) as c_float
 }
 
 #[cfg(test)]

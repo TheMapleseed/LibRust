@@ -47,6 +47,10 @@ case "$PROFILE" in
             -v "purelibc-target-$ARCH_TAG":/cargo-target \
             -e CARGO_TARGET_DIR=/cargo-target \
             -e PURELIBC_HARNESS_HOOKS \
+            -e GLIBC_TEST_SUBDIRS \
+            -e GLIBC_TEST_FILTER \
+            -e GLIBC_TEST_TIMEOUT \
+            -e JOBS \
             -w /work \
             "$IMAGE" "$@"
         ;;
@@ -64,6 +68,10 @@ case "$PROFILE" in
                 -v "purelibc-target-$ARCH_TAG":/cargo-target \
                 -e CARGO_TARGET_DIR=/cargo-target \
                 -e PURELIBC_HARNESS_HOOKS \
+                -e GLIBC_TEST_SUBDIRS \
+                -e GLIBC_TEST_FILTER \
+                -e GLIBC_TEST_TIMEOUT \
+                -e JOBS \
                 -w /work \
                 "$IMAGE" "$@"
         else
@@ -77,6 +85,10 @@ case "$PROFILE" in
                 -v "purelibc-target-$ARCH_TAG":/cargo-target \
                 -e CARGO_TARGET_DIR=/cargo-target \
                 -e PURELIBC_HARNESS_HOOKS \
+                -e GLIBC_TEST_SUBDIRS \
+                -e GLIBC_TEST_FILTER \
+                -e GLIBC_TEST_TIMEOUT \
+                -e JOBS \
                 -w /work \
                 "$IMAGE" "$@"
         fi
@@ -90,6 +102,10 @@ case "$PROFILE" in
             -v "purelibc-target-$ARCH_TAG":/cargo-target \
             -e CARGO_TARGET_DIR=/cargo-target \
             -e PURELIBC_HARNESS_HOOKS \
+            -e GLIBC_TEST_SUBDIRS \
+            -e GLIBC_TEST_FILTER \
+            -e GLIBC_TEST_TIMEOUT \
+            -e JOBS \
             -w /work \
             "$IMAGE" "$@"
         ;;

@@ -1,0 +1,12 @@
+    Checking purelibc-arch v0.1.0 (/Users/thempaleseed/Documents/LibRust/crates/purelibc-arch)
+warning: unused import: `scalbnl_f128_bits`
+   --> crates/purelibc-arch/src/ldbl.rs:309:69
+    |
+309 |     use purelibc_core::math::{copysignl_f128_bits, fabsl_f128_bits, scalbnl_f128_bits};
+    |                                                                     ^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `purelibc-arch` (lib) generated 1 warning (run `cargo fix --lib -p purelibc-arch` to apply 1 suggestion)
+    Checking purelibc v0.1.0 (/Users/thempaleseed/Documents/LibRust/crates/purelibc)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.47s

@@ -1,0 +1,5 @@
+    Checking purelibc-core v0.1.0 (/Users/thempaleseed/Documents/LibRust/crates/purelibc-core)
+    Checking purelibc-alloc v0.1.0 (/Users/thempaleseed/Documents/LibRust/crates/purelibc-alloc)
+    Checking purelibc-arch v0.1.0 (/Users/thempaleseed/Documents/LibRust/crates/purelibc-arch)
+    Checking purelibc v0.1.0 (/Users/thempaleseed/Documents/LibRust/crates/purelibc)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.10s

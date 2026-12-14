@@ -1,0 +1,10 @@
+    Checking pure-syscall v0.1.0 (/Users/thempaleseed/Documents/LibRust/crates/pure-syscall)
+    Checking purelibc-core v0.1.0 (/Users/thempaleseed/Documents/LibRust/crates/purelibc-core)
+error[E0599]: no method named `mul_add` found for type `f64` in the current scope
+    --> crates/purelibc-core/src/mathl.rs:3045:36
+     |
+3045 |     if n <= 1 || xf > f64::from(n).mul_add(2.0, 100.0) {
+     |                                    ^^^^^^^ method not found in `f64`
+
+For more information about this error, try `rustc --explain E0599`.
+error: could not compile `purelibc-core` (lib) due to 1 previous error

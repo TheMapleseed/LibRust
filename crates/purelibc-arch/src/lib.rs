@@ -12,16 +12,20 @@ extern crate std;
 #[cfg(feature = "crt")]
 pub mod crt;
 pub mod efgcvt;
+pub mod f128_math;
 pub mod fenv;
 pub mod ldbl;
 #[cfg(target_arch = "aarch64")]
 pub mod math_advsimd;
+#[cfg(target_arch = "aarch64")]
+pub mod math_sve;
 pub mod numfmt;
 pub mod pkey;
 #[cfg(feature = "crt")]
 mod selfreloc;
 pub mod setjmp;
 pub mod sigreturn;
+pub mod soft_float;
 pub mod syscall_asm;
 pub mod thread;
 pub mod tls;

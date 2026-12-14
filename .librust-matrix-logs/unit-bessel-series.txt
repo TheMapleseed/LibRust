@@ -1,0 +1,10 @@
+   Compiling purelibc-core v0.1.0 (/Users/thempaleseed/Documents/LibRust/crates/purelibc-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.37s
+     Running unittests src/lib.rs (/var/folders/s3/53n9cl0d523380k_t1fbvk6w0000gn/T/cursor-sandbox-cache/ffdbf793e874845098d2b755758be868/cargo-target/debug/build/purelibc-core/d82eabb45f35efac/out/purelibc_core-d82eabb45f35efac)
+
+running 2 tests
+test mathl::tests::bessel_j0_large_stays_bounded ... ok
+test mathl::tests::bessel_j0_known_values ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 128 filtered out; finished in 0.00s
+

@@ -1,0 +1,49 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B 0.0s done
+#1 DONE 0.1s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.1s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.1s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 0.1s done
+#4 DONE 0.1s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers
+#7 exporting layers done
+#7 exporting manifest sha256:602dd60c03e73330c009de26c47a8235c9cb0337303ed35e3923d6152b5859cd 0.0s done
+#7 exporting config sha256:2fda12e1f90e0fea246332327d67a47b909e50015880d8ff73e95434ab43ee80 done
+#7 exporting attestation manifest sha256:94b091cd72f9ad2a6bdcb123be63228a5411c7a122a8a5ccb74be12c5c4edde3
+#7 exporting attestation manifest sha256:94b091cd72f9ad2a6bdcb123be63228a5411c7a122a8a5ccb74be12c5c4edde3 0.3s done
+#7 exporting manifest list sha256:646cb63147f19068590c5e163e401f46cf70998ddf2fc1fbf2521c179b41256f
+#7 exporting manifest list sha256:646cb63147f19068590c5e163e401f46cf70998ddf2fc1fbf2521c179b41256f 0.5s done
+#7 naming to docker.io/library/purelibc-dev:linux-amd64
+#7 naming to docker.io/library/purelibc-dev:linux-amd64 done
+#7 DONE 1.1s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/jri4kzh8k7edwiixxmq5zcpca
+   Compiling purelibc-core v0.1.0 (/work/crates/purelibc-core)
+   Compiling purelibc-alloc v0.1.0 (/work/crates/purelibc-alloc)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 25.31s
+     Running unittests src/lib.rs (/cargo-target/debug/build/purelibc-alloc/43077cef49c5151c/out/purelibc_alloc-43077cef49c5151c)
+
+running 1 test
+test heap::tests::freed_small_blocks_are_reused_and_calloc_zeroes_them ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.04s
+
+ALLOC_EXIT:0

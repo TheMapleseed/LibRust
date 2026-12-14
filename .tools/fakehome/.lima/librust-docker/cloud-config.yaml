@@ -1,0 +1,19 @@
+#cloud-config
+# vim:syntax=yaml
+
+growpart:
+  mode: auto
+  devices: ['/']
+mounts:
+timezone: America/Chicago
+
+users:
+  - name: "thempaleseed"
+    uid: "501"
+    gecos: "David Harmon"
+    homedir: "/home/thempaleseed.linux"
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    lock_passwd: true
+    ssh-authorized-keys:
+      - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO/ZR5MfH+ecjcyCwLijnQr6WX282KTvbiiKw7K24QnQ lima"

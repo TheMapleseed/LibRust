@@ -349,6 +349,20 @@ step_special() {
                 special_record FAIL "missing compiler"
                 return 0
             fi
+            # Match purelibc-cc: arch-specific bits/ must precede the shared
+            # include tree, otherwise the host <bits/fenv.h> is mixed with
+            # purelibc's <fenv.h> and C23 types like femode_t go missing.
+            machine="$("$compiler" -dumpmachine 2>/dev/null || true)"
+            case "$machine" in
+                aarch64*|arm64*) arch_inc="$ROOT/include/arch/aarch64" ;;
+                x86_64*|amd64*) arch_inc="$ROOT/include/arch/x86_64" ;;
+                *)
+                    echo "unsupported target '$machine' for header check" >>"$log"
+                    special_record FAIL "unsupported arch"
+                    return 0
+                    ;;
+            esac
+            cc_flags="$compiler -isystem $arch_inc -isystem $ROOT/include -D_ISOMAC"
             ok=1
             : >"$out"
             # shellcheck disable=SC2046
@@ -358,7 +372,7 @@ step_special() {
                 iout="$BUILD/$sub/$name/$h.iout"
                 mkdir -p "$(dirname "$iout")"
                 if sh "$script" "$lang" "" \
-                    "$compiler -I$ROOT/include -D_ISOMAC" "$h" \
+                    "$cc_flags" "$h" \
                     >"$iout" 2>>"$log"; then
                     echo 0 >"$iout-ret"
                 else
@@ -513,6 +527,144 @@ step_special() {
                 special_record PASS "errno-manual"
             else
                 special_record FAIL "errno-manual"
+            fi
+            ;;
+        test-tgmath3-macro-list)
+            # Makefile sync check: gen-tgmath-tests.py macros == tgmath3-macros.
+            # Make expands $(tgmath3-narrow-macros) = foreach type × libm-narrow-fns;
+            # scrape and expand that cartesian product here (no configured build tree).
+            gen="$GLIBC_DIR/math/gen-tgmath-tests.py"
+            mk="$GLIBC_DIR/math/Makefile"
+            if [ ! -f "$gen" ] || [ ! -f "$mk" ]; then
+                echo "missing gen-tgmath-tests.py or math/Makefile" >>"$log"
+                special_record FAIL "missing tgmath sources"
+                return 0
+            fi
+            if ! command -v python3 >/dev/null 2>&1; then
+                echo "python3 required for $name" >>"$log"
+                special_record FAIL "no python3"
+                return 0
+            fi
+            # Parse a Make list var: NAME = a b \n c \n # NAME
+            make_list() {
+                _var="$1"
+                awk -v var="$_var" '
+                    BEGIN { inlist=0; pat="^" var "[[:space:]]*=" }
+                    $0 ~ pat { inlist=1; sub(/^[^=]*=[[:space:]]*/, ""); }
+                    inlist && $0 ~ ("^[[:space:]]*#[[:space:]]*" var) { exit }
+                    inlist {
+                        line=$0
+                        sub(/#.*/, "", line)
+                        gsub(/\\[[:space:]]*$/, "", line)
+                        n=split(line, a, /[[:space:]]+/)
+                        for (i=1;i<=n;i++) if (a[i] != "") printf "%s ", a[i]
+                        if (inlist==1) inlist=2
+                    }
+                ' "$mk"
+            }
+            narrow_types="$(make_list tgmath3-narrow-types)"
+            narrow_fns="$(make_list libm-narrow-fns)"
+            narrow_macros=""
+            for _t in $narrow_types; do
+                for _f in $narrow_fns; do
+                    narrow_macros="$narrow_macros ${_t}${_f}"
+                done
+            done
+            base_macros="$(make_list tgmath3-macros | tr ' ' '\n' | while read -r tok; do
+                [ -z "$tok" ] && continue
+                # Drop the unexpanded Make reference; we inject the product above.
+                [ "$tok" = '$(tgmath3-narrow-macros)' ] && continue
+                printf '%s ' "$tok"
+            done)"
+            macros="$narrow_macros $base_macros"
+            # shellcheck disable=SC2086
+            if (cd "$GLIBC_DIR/math" && python3 "$gen" check-list $macros) >"$out" 2>>"$log"; then
+                special_record PASS "tgmath3-macro-list"
+            else
+                echo "macro count: $(echo $macros | wc -w)" >>"$log"
+                special_record FAIL "tgmath3-macro-list"
+            fi
+            ;;
+        check-abi-libm|check-abi-libc)
+            # Compare purelibc archive globals to glibc's per-arch *.abilist.
+            # Empty miss list → PASS. Otherwise require misses ⊆ the reviewed
+            # allowlist in `testdata/abimiss-<arch>.txt` (never a gitignored
+            # build dir / Docker volume, which could mask ABI regressions).
+            lib="${name#check-abi-}"
+            archive=""
+            for cand in \
+                "$BUILD/libpurelibc_c.a" \
+                "$ROOT/target/${PURELIBC_TARGET:-}/release/libpurelibc_c.a" \
+                "$CARGO_TARGET_DIR/release/libpurelibc_c.a" \
+                "$ROOT/target/release/libpurelibc_c.a"
+            do
+                if [ -f "$cand" ]; then
+                    archive="$cand"
+                    break
+                fi
+            done
+            if [ -z "$archive" ]; then
+                echo "missing libpurelibc_c.a for $name" >>"$log"
+                special_record FAIL "missing archive"
+                return 0
+            fi
+            diff_sh="$ROOT/scripts/glibc-abilist-diff.sh"
+            if [ ! -f "$diff_sh" ]; then
+                echo "missing $diff_sh" >>"$log"
+                special_record FAIL "missing abilist diff"
+                return 0
+            fi
+            set +e
+            miss="$(sh "$diff_sh" "$GLIBC_DIR" "$archive" 2>>"$log")"
+            rc=$?
+            set -e
+            if [ "$rc" -ne 0 ]; then
+                printf '%s\n' "$miss" >"$out"
+                special_record FAIL "$name diff-script"
+                return 0
+            fi
+            filtered="$(printf '%s\n' "$miss" | awk -v lib="$lib" '$1 == lib { print }' | sort)"
+            printf '%s\n' "$filtered" >"$out"
+            if [ -z "$filtered" ]; then
+                special_record PASS "$name"
+                return 0
+            fi
+            machine="$(uname -m 2>/dev/null || true)"
+            case "$machine" in
+                aarch64|arm64) base_name="abimiss-arm64.txt" ;;
+                x86_64|amd64) base_name="abimiss-amd64.txt" ;;
+                *) base_name="" ;;
+            esac
+            base=""
+            if [ -n "$base_name" ]; then
+                # Prefer committed testdata/ only — ignore target/ and volume copies.
+                cand="$ROOT/testdata/$base_name"
+                if [ -f "$cand" ] && [ -s "$cand" ] \
+                    && awk '
+                        NF == 0 { next }
+                        !/^[a-zA-Z0-9_.+-]+ [A-Za-z0-9_]+ [FD] GLIBC_[0-9.]+$/ { bad=1; exit }
+                        { ok=1 }
+                        END { exit !(ok && !bad) }
+                    ' "$cand"
+                then
+                    base="$cand"
+                fi
+            fi
+            if [ -z "$base" ]; then
+                echo "no ABI miss baseline for '$machine' ($base_name); listing misses" >>"$log"
+                echo "$filtered" >>"$log"
+                special_record FAIL "$name missing symbols (no baseline)"
+                return 0
+            fi
+            # New misses = current − baseline (exact line match).
+            new_miss="$(printf '%s\n' "$filtered" | awk 'NR==FNR { b[$0]=1; next } !($0 in b)' "$base" -)"
+            if [ -n "$new_miss" ]; then
+                echo "ABI regressions vs $base:" >>"$log"
+                echo "$new_miss" >>"$log"
+                special_record FAIL "$name ABI regression"
+            else
+                echo "misses ⊆ baseline $(basename "$base") ($(printf '%s\n' "$filtered" | grep -c . || true) symbols)" >>"$log"
+                special_record PASS "$name"
             fi
             ;;
         *)

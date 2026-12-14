@@ -1,0 +1,61 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:b26a7a7b92401187a30e4e31c507e151ebe2bc890f21308b7bd67749e76ea535 done
+#7 exporting config sha256:3282058e17bcec11fc8d3cc151c51bc24b67b4f4d5ed7c3bba3da2c7102bfb98 done
+#7 exporting attestation manifest sha256:ec6c763f972b77389848b38d04cb53e46fae4eb5e0df61e30e335df731deb11d 0.0s done
+#7 exporting manifest list sha256:9fb37d41cb244346dc980ea17a893d87efc33b6389d310c0a6fd1b1bad286b36 done
+#7 naming to docker.io/library/purelibc-dev:linux-arm64 done
+#7 unpacking to docker.io/library/purelibc-dev:linux-arm64 done
+#7 DONE 0.1s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/sy164utzio82rscrclnv8qg2v
+   Compiling purelibc-core v0.1.0 (/work/crates/purelibc-core)
+   Compiling purelibc-alloc v0.1.0 (/work/crates/purelibc-alloc)
+   Compiling purelibc-arch v0.1.0 (/work/crates/purelibc-arch)
+   Compiling purelibc v0.1.0 (/work/crates/purelibc)
+   Compiling purelibc-archive v0.1.0 (/work/crates/purelibc-archive)
+    Finished `release` profile [optimized] target(s) in 10.25s
+==> probing glibc's test parameters (subdirs: 2)
+==> generating iconvdata charset headers
+==> generating as-const headers
+==> generating math libm-test headers
+==> generating intl msgs.h
+==> generating posix testcases headers
+==> generating as-const test sources
+==> probing compile parameters
+==> compiling 1927 objects
+==> archiving
+==> linking 0 modules
+==> linking 1685 programs
+==> linking support/shell-container
+==> compiling libc message catalogs
+==> compiling locales
+==> running 45 tests
+==> running 9 tests-special
+FAIL: every official test must build, run and pass
+===== GLIBC TESTSUITE REPORT =====
+PASS=29 FAIL=25 BUILD-FAIL=0 UNSUPPORTED=0 NOT-RUN=0
+full report: /cargo-target/glibc-test-run/REPORT

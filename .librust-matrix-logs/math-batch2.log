@@ -1,0 +1,67 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+#4 resolve docker.io/library/rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:b26a7a7b92401187a30e4e31c507e151ebe2bc890f21308b7bd67749e76ea535 done
+#7 exporting config sha256:3282058e17bcec11fc8d3cc151c51bc24b67b4f4d5ed7c3bba3da2c7102bfb98 done
+#7 exporting attestation manifest sha256:95a12ecb28778a2231beea812f63c862798f40b785b40b57c96ebf2594c31e42 done
+#7 exporting manifest list sha256:5c515179cd0de6699c7e863bec37eb0df705021a49f1b34c527edda060f6d6ca done
+#7 naming to docker.io/library/purelibc-dev:linux-arm64
+#7 naming to docker.io/library/purelibc-dev:linux-arm64 done
+#7 unpacking to docker.io/library/purelibc-dev:linux-arm64 done
+#7 DONE 0.1s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/42k5d6trcukpnds7iqqcm0hqr
+
+For more information about this error, try `rustc --explain E0106`.
+error: could not compile `purelibc` (lib) due to 1 previous error
+PASS test-float128-hypot
+PASS test-float128-fma
+PASS test-float128-pow
+PASS test-float128-sqrt
+PASS test-float128-sin
+PASS test-float128-cos
+PASS test-float128-tan
+PASS test-float128-log
+PASS test-float128-log2
+PASS test-float128-log2p1
+PASS test-float128-sinh
+PASS test-float128-cosh
+PASS test-float128-asinh
+PASS test-float128-acosh
+PASS test-float128-conj
+PASS test-float128-exp
+PASS test-double-hypot
+PASS test-double-log1p
+PASS test-double-log2
+PASS test-double-log2p1
+PASS test-double-asinh
+PASS test-double-acosh
+PASS test-double-sinh
+PASS test-double-cosh
+PASS test-double-fma
+PASS test-double-exp2
+FAIL test-float-hypot ::   32 errors occurred.
+PASS test-float-log1p
+SUMMARY pass=27 fail=1
