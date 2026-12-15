@@ -83,7 +83,7 @@ impl Complex32 {
     }
 
     #[inline]
-    fn to_core64(self) -> C64 {
+    pub(crate) fn to_core64(self) -> C64 {
         let (re, im) = self.parts();
         C64::new(f64::from(re), f64::from(im))
     }
@@ -189,7 +189,11 @@ pub extern "C" fn cexp(z: Complex64) -> Complex64 {
 /// Single-precision complex exponential (`cexpf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn cexpf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_exp(z.to_core64()))
+    let r = c64_exp(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex natural logarithm (`clog`).
@@ -201,7 +205,13 @@ pub extern "C" fn clog(z: Complex64) -> Complex64 {
 /// Single-precision complex natural logarithm (`clogf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn clogf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_log(z.to_core64()))
+    let r = c64_log(z.to_core64());
+    // Binary64 evaluation can leave a normal that underflows in binary32; narrow
+    // with the active rounding mode and raise `FE_UNDERFLOW` (glibc `clogf`).
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex power `x^y` (`cpow`).
@@ -225,7 +235,11 @@ pub extern "C" fn csqrt(z: Complex64) -> Complex64 {
 /// Single-precision complex square root (`csqrtf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn csqrtf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_sqrt(z.to_core64()))
+    let r = c64_sqrt(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex sine (`csin`).
@@ -237,7 +251,11 @@ pub extern "C" fn csin(z: Complex64) -> Complex64 {
 /// Single-precision complex sine (`csinf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn csinf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_sin(z.to_core64()))
+    let r = c64_sin(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex cosine (`ccos`).
@@ -249,7 +267,11 @@ pub extern "C" fn ccos(z: Complex64) -> Complex64 {
 /// Single-precision complex cosine (`ccosf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ccosf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_cos(z.to_core64()))
+    let r = c64_cos(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex tangent (`ctan`).
@@ -261,7 +283,11 @@ pub extern "C" fn ctan(z: Complex64) -> Complex64 {
 /// Single-precision complex tangent (`ctanf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ctanf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_tan(z.to_core64()))
+    let r = c64_tan(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex arc sine (`casin`).
@@ -273,7 +299,11 @@ pub extern "C" fn casin(z: Complex64) -> Complex64 {
 /// Single-precision complex arc sine (`casinf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn casinf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_asin(z.to_core64()))
+    let r = c64_asin(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex arc cosine (`cacos`).
@@ -285,7 +315,12 @@ pub extern "C" fn cacos(z: Complex64) -> Complex64 {
 /// Single-precision complex arc cosine (`cacosf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn cacosf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_acos(z.to_core64()))
+    let r = c64_acos(z.to_core64());
+    // Binary64 evaluation can leave a normal that underflows in binary32.
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex arc tangent (`catan`).
@@ -297,7 +332,11 @@ pub extern "C" fn catan(z: Complex64) -> Complex64 {
 /// Single-precision complex arc tangent (`catanf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn catanf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_atan(z.to_core64()))
+    let r = c64_atan(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex hyperbolic sine (`csinh`).
@@ -309,7 +348,11 @@ pub extern "C" fn csinh(z: Complex64) -> Complex64 {
 /// Single-precision complex hyperbolic sine (`csinhf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn csinhf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_sinh(z.to_core64()))
+    let r = c64_sinh(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex hyperbolic cosine (`ccosh`).
@@ -321,7 +364,11 @@ pub extern "C" fn ccosh(z: Complex64) -> Complex64 {
 /// Single-precision complex hyperbolic cosine (`ccoshf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ccoshf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_cosh(z.to_core64()))
+    let r = c64_cosh(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex hyperbolic tangent (`ctanh`).
@@ -333,7 +380,11 @@ pub extern "C" fn ctanh(z: Complex64) -> Complex64 {
 /// Single-precision complex hyperbolic tangent (`ctanhf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ctanhf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_tanh(z.to_core64()))
+    let r = c64_tanh(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex inverse hyperbolic sine (`casinh`).
@@ -345,7 +396,11 @@ pub extern "C" fn casinh(z: Complex64) -> Complex64 {
 /// Single-precision complex inverse hyperbolic sine (`casinhf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn casinhf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_asinh(z.to_core64()))
+    let r = c64_asinh(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex inverse hyperbolic cosine (`cacosh`).
@@ -357,7 +412,11 @@ pub extern "C" fn cacosh(z: Complex64) -> Complex64 {
 /// Single-precision complex inverse hyperbolic cosine (`cacoshf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn cacoshf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_acosh(z.to_core64()))
+    let r = c64_acosh(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 /// Complex inverse hyperbolic tangent (`catanh`).
@@ -369,7 +428,11 @@ pub extern "C" fn catanh(z: Complex64) -> Complex64 {
 /// Single-precision complex inverse hyperbolic tangent (`catanhf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn catanhf(z: Complex32) -> Complex32 {
-    Complex32::from_core64(c64_atanh(z.to_core64()))
+    let r = c64_atanh(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(r.re),
+        crate::math::narrow_f32_complex_part(r.im),
+    )
 }
 
 c_function_alias! {

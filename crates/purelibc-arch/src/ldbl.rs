@@ -17,22 +17,30 @@ use purelibc_core::ldbl::LongDouble;
 use purelibc_core::math::RoundMode;
 #[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
 use purelibc_core::mathl::{self, Fp128};
+#[cfg(target_arch = "aarch64")]
+use purelibc_core::mathl::Kind;
 use purelibc_core::strtod::{ParsedLdbl, parse_ldbl_with};
 
 use crate::numfmt::current_numeric_format;
 
 use crate::fenv::{current_round_mode, raise_conversion_flags};
 
-/// Legacy global sign of `lgamma(x)` / `lgammal(x)` (`signgam` / `__signgam`).
+/// POSIX/SVID global sign of `lgamma` — canonical storage is `__signgam`.
+///
+/// `signgam` is a weak alias so ISO C tests that interpose a differently typed
+/// `signgam` (e.g. `unsigned char`) do not observe writes from `lgamma`.
 #[allow(non_upper_case_globals)]
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub static mut signgam: c_int = 0;
+pub static mut __signgam: c_int = 0;
 
-#[cfg(all(feature = "export-symbols", target_arch = "x86_64"))]
-core::arch::global_asm!(".globl __signgam", ".set __signgam, signgam");
+// Weak alias `signgam` → `__signgam` (glibc layout). Do not `.globl` here:
+// a strong interposed `signgam` from ISO C tests must win at link time.
+#[cfg(feature = "export-symbols")]
+core::arch::global_asm!(".weak signgam", ".set signgam, __signgam");
 
-#[cfg(all(feature = "export-symbols", target_arch = "aarch64"))]
-core::arch::global_asm!(".globl __signgam", ".set __signgam, signgam");
+/// Portable name used by purelibc wrappers; same object as [`__signgam`].
+#[allow(non_upper_case_globals)]
+pub use self::__signgam as signgam;
 
 /// Platform C `wchar_t` type (`i32` on `x86_64`, `u32` on `aarch64`).
 #[cfg(target_arch = "x86_64")]
@@ -219,7 +227,11 @@ fn ldbl_complex_unary(
     f: fn(C128) -> C128,
 ) -> (LongDouble, LongDouble) {
     let r = f(C128::new(Fp128::from_ldbl(z.0), Fp128::from_ldbl(z.1)));
-    (r.re.to_ldbl(), r.im.to_ldbl())
+    let mode = arch_round_mode();
+    (
+        r.re.to_ldbl_mode(mode, false),
+        r.im.to_ldbl_mode(mode, false),
+    )
 }
 
 /// Shared `strfroml` glue for `x86_64` and `aarch64`: formats a `long double` the way
@@ -382,9 +394,12 @@ mod arch {
 
     #[inline]
     fn from_c128(c: C128) -> LongDoubleComplex {
+        // Honor the active rounding direction so directed overflow saturates
+        // to ±max (glibc `cexpl`/`csinhl`/… under FE_DOWNWARD / FE_TOWARDZERO).
+        let mode = arch_round_mode();
         LongDoubleComplex {
-            re: from_ld(c.re.to_ldbl()),
-            im: from_ld(c.im.to_ldbl()),
+            re: from_ld(c.re.to_ldbl_mode(mode, false)),
+            im: from_ld(c.im.to_ldbl_mode(mode, false)),
         }
     }
 
@@ -583,6 +598,116 @@ mod arch {
         // Clamp into `i32` the way glibc does for the binary128 `scalbn` path.
         let clamped = n.clamp(i64::from(c_int::MIN), i64::from(c_int::MAX)) as c_int;
         scalbnl(x, clamped)
+    }
+
+    /// Fractional significand in `[1, 2)` (`significandl`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn significandl(x: uint64x2_t) -> uint64x2_t {
+        with_math_errno(|| {
+            let bits = to_u128(x);
+            Fp128::signal_snan_f128(bits);
+            let xf = Fp128::from_binary128(bits);
+            if xf.kind != Kind::Normal {
+                return from_u128(xf.to_binary128(arch_round_mode()));
+            }
+            // `significand(x) = scalbn(x, -ilogb(x))` → mantissa in `[1, 2)`.
+            // For normalized `Fp128`, `ilogb` equals the MSB exponent.
+            from_u128(mathl::scalbn(xf, -xf.exp).to_binary128(arch_round_mode()))
+        })
+    }
+
+    /// Obsolete POSIX `scalbl(x, n)` (`long double` × `long double` exponent).
+    ///
+    /// Integer-valued `n` scales via [`scalbnl`]; non-integral `n` is a domain
+    /// error (matches glibc `scalb`). Huge finite exponents overflow/underflow
+    /// without `FE_INVALID` (same thresholds as binary64 `scalb`).
+    #[allow(improper_ctypes_definitions)]
+    #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+    pub extern "C" fn scalbl(x: uint64x2_t, n: uint64x2_t) -> uint64x2_t {
+        with_math_errno(|| {
+            let xb = to_u128(x);
+            let nb = to_u128(n);
+            Fp128::signal_snan_f128(xb);
+            Fp128::signal_snan_f128(nb);
+            let xf = Fp128::from_binary128(xb);
+            let nf = Fp128::from_binary128(nb);
+            if xf.kind == Kind::Nan || nf.kind == Kind::Nan {
+                return from_u128(mathl::add(xf, nf).to_binary128(arch_round_mode()));
+            }
+            if nf.kind == Kind::Inf {
+                let r = if !nf.neg {
+                    if xf.kind == Kind::Zero {
+                        mathl::domain_error()
+                    } else {
+                        Fp128::inf(xf.neg)
+                    }
+                } else if xf.kind == Kind::Inf {
+                    mathl::domain_error()
+                } else {
+                    Fp128::zero(xf.neg)
+                };
+                return from_u128(r.to_binary128(arch_round_mode()));
+            }
+            // Huge finite exponents: OF/UF without `FE_INVALID` (glibc `scalb`).
+            // Check magnitude before the integer test — `LDBL_MAX` is integral in
+            // binary128 but `to_f64` would be Inf, and a fragile trunc/cmp path
+            // must not raise Invalid first.
+            if nf.kind == Kind::Normal && nf.exp >= 16 {
+                // |n| >= 2^16 > 65000
+                let rm = arch_round_mode();
+                let r = if !nf.neg {
+                    if xf.kind == Kind::Zero || xf.kind == Kind::Inf {
+                        xf
+                    } else {
+                        purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
+                        let _ = purelibc_core::math::fp_overflow_f64(xf.neg);
+                        // Directed modes saturate away from infinity (glibc).
+                        let to_inf = match rm {
+                            RoundMode::ToNearest => true,
+                            RoundMode::Upward => !xf.neg,
+                            RoundMode::Downward => xf.neg,
+                            RoundMode::TowardZero => false,
+                        };
+                        if to_inf {
+                            Fp128::inf(xf.neg)
+                        } else {
+                            // binary128 max finite: exp 16383, full 113-bit mant.
+                            Fp128::from_binary128(
+                                (u128::from(xf.neg) << 127)
+                                    | (0x7ffeu128 << 112)
+                                    | ((1u128 << 112) - 1),
+                            )
+                        }
+                    }
+                } else if xf.kind == Kind::Zero || xf.kind == Kind::Inf {
+                    xf
+                } else {
+                    purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
+                    let _ = purelibc_core::math::fp_underflow_f64(xf.neg);
+                    // Directed underflow: tiny away from zero may be min subnormal.
+                    let to_zero = match rm {
+                        RoundMode::ToNearest => true,
+                        RoundMode::Upward => xf.neg,
+                        RoundMode::Downward => !xf.neg,
+                        RoundMode::TowardZero => true,
+                    };
+                    if to_zero {
+                        Fp128::zero(xf.neg)
+                    } else {
+                        Fp128::from_binary128((u128::from(xf.neg) << 127) | 1)
+                    }
+                };
+                return from_u128(r.to_binary128(rm));
+            }
+            let ni = mathl::trunc(nf);
+            if mathl::cmp(ni, nf) != Some(core::cmp::Ordering::Equal) {
+                let _ = mathl::domain_error();
+                return from_u128(Fp128::nan(false).to_binary128(arch_round_mode()));
+            }
+            let n_i32 = ni.to_f64() as i32;
+            from_u128(mathl::scalbn(xf, n_i32).to_binary128(arch_round_mode()))
+        })
     }
 
     /// `long double` square root (`sqrtl`).
@@ -845,6 +970,8 @@ mod arch {
         "llroundf128" => "llroundl",
         "fmodf128" => "fmodl",
         "remainderf128" => "remainderl",
+        "dreml" => "remainderl",
+        "dremf128" => "remainderl",
         "remquof128" => "remquol",
         "fmaf128" => "fmal",
         "fdimf128" => "fdiml",
@@ -913,6 +1040,28 @@ mod arch {
         "__y0l_finite" => "y0l",
         "__y1l_finite" => "y1l",
         "__ynl_finite" => "ynl",
+        "__acoshl_finite" => "acoshl",
+        "__acosl_finite" => "acosl",
+        "__asinl_finite" => "asinl",
+        "__atan2l_finite" => "atan2l",
+        "__atanhl_finite" => "atanhl",
+        "__coshl_finite" => "coshl",
+        "__exp10l_finite" => "exp10l",
+        "__exp2l_finite" => "exp2l",
+        "__expl_finite" => "expl",
+        "__fmodl_finite" => "fmodl",
+        "__hypotl_finite" => "hypotl",
+        "__log10l_finite" => "log10l",
+        "__log2l_finite" => "log2l",
+        "__logl_finite" => "logl",
+        "__powl_finite" => "powl",
+        "__remainderl_finite" => "remainderl",
+        // `__scalbl_finite` / `scalbl`: obsolete `scalb` with `long double` args —
+        // provided by a real binary128 body below (`purelibc_scalbl`), not a
+        // binary64 trampoline.
+        "__scalbl_finite" => "scalbl",
+        "__sinhl_finite" => "sinhl",
+        "__sqrtl_finite" => "sqrtl",
         "ceilf64x" => "ceill",
         "floorf64x" => "floorl",
         "truncf64x" => "truncl",
@@ -925,6 +1074,7 @@ mod arch {
         "llroundf64x" => "llroundl",
         "fmodf64x" => "fmodl",
         "remainderf64x" => "remainderl",
+        "dremf64x" => "remainderl",
         "fmaf64x" => "fmal",
         "fdimf64x" => "fdiml",
         "fmaxf64x" => "fmaxl",
@@ -1045,6 +1195,8 @@ mod arch {
         "__sqrtf128_finite" => "sqrtl",
         "__lgammaf128_r_finite" => "lgammal_r",
         "__gammaf128_r_finite" => "lgammal_r",
+        "__lgammal_r_finite" => "lgammal_r",
+        "__gammal_r_finite" => "lgammal_r",
         "cabsf128" => "cabsl",
         "cargf128" => "cargl",
         "crealf128" => "creall",
@@ -1466,7 +1618,7 @@ mod arch {
                 // SAFETY: `signp` is non-null and writable per caller contract.
                 unsafe { *signp = s };
             }
-            from_ld(v.to_ldbl())
+            from_ld(v.to_ldbl_mode(arch_round_mode(), false))
         })
     }
 
@@ -1478,7 +1630,7 @@ mod arch {
             let (v, s) = mathl::lgamma_r(Fp128::from_ldbl(x));
             // SAFETY: `signgam` is the POSIX global integer updated by `lgammal`.
             unsafe { signgam = s };
-            from_ld(v.to_ldbl())
+            from_ld(v.to_ldbl_mode(arch_round_mode(), false))
         })
     }
 
@@ -1548,14 +1700,24 @@ mod arch {
     #[allow(improper_ctypes_definitions)]
     #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
     pub extern "C" fn jnl(n: c_int, x: uint64x2_t) -> uint64x2_t {
-        load_ld(x, |x| from_ld(mathl::jn(n, Fp128::from_ldbl(x)).to_ldbl()))
+        // Mode-aware pack: downward / toward-zero overflow must yield ±max,
+        // not ±∞ (glibc float64x-yn directed-rounding vectors).
+        load_ld(x, |x| {
+            from_ld(
+                mathl::jn(n, Fp128::from_ldbl(x)).to_ldbl_mode(arch_round_mode(), false),
+            )
+        })
     }
 
     /// Bessel `Yn` of the second kind (`ynl`).
     #[allow(improper_ctypes_definitions)]
     #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
     pub extern "C" fn ynl(n: c_int, x: uint64x2_t) -> uint64x2_t {
-        load_ld(x, |x| from_ld(mathl::yn(n, Fp128::from_ldbl(x)).to_ldbl()))
+        load_ld(x, |x| {
+            from_ld(
+                mathl::yn(n, Fp128::from_ldbl(x)).to_ldbl_mode(arch_round_mode(), false),
+            )
+        })
     }
 
     aarch64_ldbl_binary!(
@@ -2573,6 +2735,56 @@ mod arch {
         });
     }
 
+    /// x87 binary max/min family via binary128 bit kernels (payload-preserving).
+    ///
+    /// `from_x87_bytes` / `to_binary128` collapse NaNs to a quiet zero-payload
+    /// image, so sample x87 sNaN first and inject a canonical binary128 sNaN
+    /// (nonzero payload, quiet bit clear) for `$bits_fn`.
+    #[cfg(feature = "export-symbols")]
+    macro_rules! purelibc_x87_bits_binary {
+        ($(($helper:ident, $bits_fn:path)),* $(,)?) => {$(
+            unsafe extern "C" fn $helper(
+                x: *const [u8; 10],
+                y: *const [u8; 10],
+                out: *mut [u8; 10],
+            ) {
+                with_math_errno(|| {
+                    // SAFETY: `x`/`y` are live 10-byte x87 images for this entry.
+                    let x_snan = unsafe { x87_is_snan(x) };
+                    let y_snan = unsafe { x87_is_snan(y) };
+                    let xv = unsafe { read_x87(x) };
+                    let yv = unsafe { read_x87(y) };
+                    let mut xb = Fp128::from_ldbl(xv).to_binary128(arch_round_mode());
+                    let mut yb = Fp128::from_ldbl(yv).to_binary128(arch_round_mode());
+                    // Quiet-bit clear on a zero-payload qNaN yields Inf — inject
+                    // a real sNaN instead.
+                    if x_snan {
+                        xb = (u128::from(xv.neg) << 127) | (0x7fffu128 << 112) | 1;
+                    }
+                    if y_snan {
+                        yb = (u128::from(yv.neg) << 127) | (0x7fffu128 << 112) | 1;
+                    }
+                    let rb = $bits_fn(xb, yb);
+                    // SAFETY: `out` is writable for 10 bytes.
+                    unsafe { write_x87(out, Fp128::from_binary128(rb).to_ldbl()) };
+                });
+            }
+        )*};
+    }
+    #[cfg(feature = "export-symbols")]
+    purelibc_x87_bits_binary! {
+        (purelibc_fmaxmagl_bytes, mathl::fmaxmag_bits),
+        (purelibc_fminmagl_bytes, mathl::fminmag_bits),
+        (purelibc_fmaximuml_bytes, mathl::fmaximum_bits),
+        (purelibc_fminimuml_bytes, mathl::fminimum_bits),
+        (purelibc_fmaximum_numl_bytes, mathl::fmaximum_num_bits),
+        (purelibc_fminimum_numl_bytes, mathl::fminimum_num_bits),
+        (purelibc_fmaximum_magl_bytes, mathl::fmaximum_mag_bits),
+        (purelibc_fminimum_magl_bytes, mathl::fminimum_mag_bits),
+        (purelibc_fmaximum_mag_numl_bytes, mathl::fmaximum_mag_num_bits),
+        (purelibc_fminimum_mag_numl_bytes, mathl::fminimum_mag_num_bits),
+    }
+
     /// x87 `canonicalizel`: copy `*x` into `*cx`, quieting a signaling NaN.
     ///
     /// # Safety
@@ -2601,6 +2813,56 @@ mod arch {
             0
         })
     }
+
+    /// x87 `getpayloadl` body: write the integer NaN payload (or −1) to `out`.
+    ///
+    /// # Safety
+    ///
+    /// `x` may be null; when non-null it must point to a readable 10-byte x87
+    /// image. `out` must be writable for 10 bytes.
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_getpayloadl_bytes(x: *const [u8; 10], out: *mut [u8; 10]) {
+        let result = if x.is_null() {
+            mathl::Fp128::from_f64(-1.0).to_ldbl()
+        } else {
+            // SAFETY: non-null; caller covers the 10-byte image.
+            let w = purelibc_core::classify::X87Words::from_bytes(unsafe { x.read_unaligned() });
+            let se = w.se & 0x7fff;
+            let sig = (u64::from(w.hx) << 32) | u64::from(w.lx);
+            // NaN: all-ones exponent and a non-zero fraction below the integer bit.
+            let frac = sig & 0x7fff_ffff_ffff_ffff;
+            if se != 0x7fff || frac == 0 {
+                mathl::Fp128::from_f64(-1.0).to_ldbl()
+            } else {
+                // Payload = bits below the quiet bit (bit 62).
+                let payload = sig & ((1u64 << 62) - 1);
+                if payload == 0 {
+                    mathl::Fp128::from_f64(0.0).to_ldbl()
+                } else {
+                    // Payload fits in 62 bits → exact as `i64`.
+                    mathl::Fp128::from_i64(payload as i64).to_ldbl()
+                }
+            }
+        };
+        // SAFETY: `out` is writable for 10 bytes.
+        unsafe { write_x87(out, result) };
+    }
+
+    #[cfg(feature = "export-symbols")]
+    core::arch::global_asm!(
+        ".text",
+        ".globl getpayloadl",
+        ".type getpayloadl,@function",
+        "getpayloadl:",
+        // `rdi` = `const long double *`; return value in `st(0)`.
+        "sub rsp, 24",
+        "lea rsi, [rsp]",
+        "call {helper}",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 24",
+        "ret",
+        helper = sym purelibc_getpayloadl_bytes,
+    );
 
     #[cfg(feature = "export-symbols")]
     unsafe extern "C" fn purelibc_remainderl_bytes(
@@ -2918,8 +3180,13 @@ mod arch {
                     C128::new(Fp128::from_ldbl(xr), Fp128::from_ldbl(xi)),
                     C128::new(Fp128::from_ldbl(yr), Fp128::from_ldbl(yi)),
                 );
+                let mode = arch_round_mode();
                 // `out` is a writable `X87ComplexSlot`.
-                write_c128_slot(out, res.re.to_ldbl(), res.im.to_ldbl());
+                write_c128_slot(
+                    out,
+                    res.re.to_ldbl_mode(mode, false),
+                    res.im.to_ldbl_mode(mode, false),
+                );
             });
         }
     }
@@ -3256,10 +3523,24 @@ mod arch {
         fdiml => purelibc_fdiml_bytes,
         fmaxl => purelibc_fmaxl_bytes,
         fminl => purelibc_fminl_bytes,
+        fmaxmagl => purelibc_fmaxmagl_bytes,
+        fminmagl => purelibc_fminmagl_bytes,
+        fmaximuml => purelibc_fmaximuml_bytes,
+        fminimuml => purelibc_fminimuml_bytes,
+        fmaximum_numl => purelibc_fmaximum_numl_bytes,
+        fminimum_numl => purelibc_fminimum_numl_bytes,
+        fmaximum_magl => purelibc_fmaximum_magl_bytes,
+        fminimum_magl => purelibc_fminimum_magl_bytes,
+        fmaximum_mag_numl => purelibc_fmaximum_mag_numl_bytes,
+        fminimum_mag_numl => purelibc_fminimum_mag_numl_bytes,
         remainderl => purelibc_remainderl_bytes,
         nextafterl => purelibc_nextafterl_bytes,
         nexttowardl => purelibc_nextafterl_bytes,
     );
+
+    // Legacy BSD name for `remainderl` (must not alias the binary64 `drem`).
+    #[cfg(feature = "export-symbols")]
+    core::arch::global_asm!(".globl dreml", ".set dreml, remainderl");
 
     /// IEC 60559 narrowing from 80-bit `long double` to `double` / `float`.
     #[cfg(feature = "export-symbols")]
@@ -3267,8 +3548,7 @@ mod arch {
         use core::ffi::{c_double, c_float};
 
         use purelibc_core::math::{
-            RoundMode, fp128_narrow_f32, fp128_narrow_f32_mode, fp128_narrow_f64,
-            fp128_narrow_f64_mode,
+            RoundMode, fp128_narrow_f32_mode, fp128_narrow_f64_mode,
         };
         use purelibc_core::mathl::{self, Fp128, Kind};
 
@@ -3516,7 +3796,7 @@ mod arch {
             with_math_errno(|| {
                 // SAFETY: asm stubs pass live x87 argument slots.
                 let a = Fp128::from_ldbl(unsafe { decode_x87(x) });
-                fp128_narrow_f64(mathl::sqrt(a))
+                fp128_narrow_f64_mode(mathl::sqrt(a), false, arch_round_mode())
             })
         }
 
@@ -3533,8 +3813,7 @@ mod arch {
                 let b = Fp128::from_ldbl(unsafe { decode_x87(y) });
                 // SAFETY: asm stubs pass live x87 argument slots.
                 let c = Fp128::from_ldbl(unsafe { decode_x87(z) });
-                let bits = mathl::fma_binary128(a, b, c, arch_round_mode());
-                fp128_narrow_f64(Fp128::from_binary128(bits))
+                mathl::fma_narrow_f64(a, b, c, arch_round_mode())
             })
         }
 
@@ -3567,7 +3846,7 @@ mod arch {
             with_math_errno(|| {
                 // SAFETY: asm stubs pass live x87 argument slots.
                 let a = Fp128::from_ldbl(unsafe { decode_x87(x) });
-                fp128_narrow_f32(mathl::sqrt(a))
+                fp128_narrow_f32_mode(mathl::sqrt(a), false, arch_round_mode())
             })
         }
 
@@ -3584,8 +3863,7 @@ mod arch {
                 let b = Fp128::from_ldbl(unsafe { decode_x87(y) });
                 // SAFETY: asm stubs pass live x87 argument slots.
                 let c = Fp128::from_ldbl(unsafe { decode_x87(z) });
-                let bits = mathl::fma_binary128(a, b, c, arch_round_mode());
-                fp128_narrow_f32(Fp128::from_binary128(bits))
+                mathl::fma_narrow_f32(a, b, c, arch_round_mode())
             })
         }
 
@@ -4188,6 +4466,30 @@ mod arch {
         ".set nearbyintf64x, nearbyintl",
         ".globl fmaf64x",
         ".set fmaf64x, fmal",
+        ".globl getpayloadf64x",
+        ".set getpayloadf64x, getpayloadl",
+        ".globl ilogbf64x",
+        ".set ilogbf64x, ilogbl",
+        ".globl fmaxmagf64x",
+        ".set fmaxmagf64x, fmaxmagl",
+        ".globl fminmagf64x",
+        ".set fminmagf64x, fminmagl",
+        ".globl fmaximumf64x",
+        ".set fmaximumf64x, fmaximuml",
+        ".globl fminimumf64x",
+        ".set fminimumf64x, fminimuml",
+        ".globl fmaximum_numf64x",
+        ".set fmaximum_numf64x, fmaximum_numl",
+        ".globl fminimum_numf64x",
+        ".set fminimum_numf64x, fminimum_numl",
+        ".globl fmaximum_magf64x",
+        ".set fmaximum_magf64x, fmaximum_magl",
+        ".globl fminimum_magf64x",
+        ".set fminimum_magf64x, fminimum_magl",
+        ".globl fmaximum_mag_numf64x",
+        ".set fmaximum_mag_numf64x, fmaximum_mag_numl",
+        ".globl fminimum_mag_numf64x",
+        ".set fminimum_mag_numf64x, fminimum_mag_numl",
         ".globl fmodf64x",
         ".set fmodf64x, fmodl",
         ".globl hypotf64x",
@@ -4200,6 +4502,144 @@ mod arch {
         ".set asinf64x, asinl",
         ".globl atanf64x",
         ".set atanf64x, atanl",
+        ".globl acoshf64x",
+        ".set acoshf64x, acoshl",
+        ".globl asinhf64x",
+        ".set asinhf64x, asinhl",
+        ".globl atanhf64x",
+        ".set atanhf64x, atanhl",
+        ".globl coshf64x",
+        ".set coshf64x, coshl",
+        ".globl sinhf64x",
+        ".set sinhf64x, sinhl",
+        ".globl tanhf64x",
+        ".set tanhf64x, tanhl",
+        ".globl exp2f64x",
+        ".set exp2f64x, exp2l",
+        ".globl exp10f64x",
+        ".set exp10f64x, exp10l",
+        ".globl expm1f64x",
+        ".set expm1f64x, expm1l",
+        ".globl exp2m1f64x",
+        ".set exp2m1f64x, exp2m1l",
+        ".globl exp10m1f64x",
+        ".set exp10m1f64x, exp10m1l",
+        ".globl log2f64x",
+        ".set log2f64x, log2l",
+        ".globl log10f64x",
+        ".set log10f64x, log10l",
+        ".globl log1pf64x",
+        ".set log1pf64x, log1pl",
+        ".globl log2p1f64x",
+        ".set log2p1f64x, log2p1l",
+        ".globl log10p1f64x",
+        ".set log10p1f64x, log10p1l",
+        ".globl logbf64x",
+        ".set logbf64x, logbl",
+        ".globl cbrtf64x",
+        ".set cbrtf64x, cbrtl",
+        ".globl erff64x",
+        ".set erff64x, erfl",
+        ".globl erfcf64x",
+        ".set erfcf64x, erfcl",
+        ".globl lgammaf64x",
+        ".set lgammaf64x, lgammal",
+        ".globl tgammaf64x",
+        ".set tgammaf64x, tgammal",
+        ".globl fdimf64x",
+        ".set fdimf64x, fdiml",
+        ".globl frexpf64x",
+        ".set frexpf64x, frexpl",
+        ".globl modff64x",
+        ".set modff64x, modfl",
+        ".globl remquof64x",
+        ".set remquof64x, remquol",
+        ".globl remainderf64x",
+        ".set remainderf64x, remainderl",
+        ".globl scalblnf64x",
+        ".set scalblnf64x, scalblnl",
+        ".globl sincosf64x",
+        ".set sincosf64x, sincosl",
+        ".globl lrintf64x",
+        ".set lrintf64x, lrintl",
+        ".globl llrintf64x",
+        ".set llrintf64x, llrintl",
+        ".globl lroundf64x",
+        ".set lroundf64x, lroundl",
+        ".globl llroundf64x",
+        ".set llroundf64x, llroundl",
+        ".globl llogbf64x",
+        ".set llogbf64x, llogbl",
+        ".globl nextdownf64x",
+        ".set nextdownf64x, nextdownl",
+        ".globl nextupf64x",
+        ".set nextupf64x, nextupl",
+        ".globl pownf64x",
+        ".set pownf64x, pownl",
+        ".globl powrf64x",
+        ".set powrf64x, powrl",
+        ".globl rootnf64x",
+        ".set rootnf64x, rootnl",
+        ".globl rsqrtf64x",
+        ".set rsqrtf64x, rsqrtl",
+        ".globl sinpif64x",
+        ".set sinpif64x, sinpil",
+        ".globl cospif64x",
+        ".set cospif64x, cospil",
+        ".globl tanpif64x",
+        ".set tanpif64x, tanpil",
+        ".globl asinpif64x",
+        ".set asinpif64x, asinpil",
+        ".globl acospif64x",
+        ".set acospif64x, acospil",
+        ".globl atanpif64x",
+        ".set atanpif64x, atanpil",
+        ".globl atan2pif64x",
+        ".set atan2pif64x, atan2pil",
+        ".globl cabsf64x",
+        ".set cabsf64x, cabsl",
+        ".globl cargf64x",
+        ".set cargf64x, cargl",
+        ".globl cimagf64x",
+        ".set cimagf64x, cimagl",
+        ".globl crealf64x",
+        ".set crealf64x, creall",
+        ".globl conjf64x",
+        ".set conjf64x, conjl",
+        ".globl cprojf64x",
+        ".set cprojf64x, cprojl",
+        ".globl cexpf64x",
+        ".set cexpf64x, cexpl",
+        ".globl clogf64x",
+        ".set clogf64x, clogl",
+        ".globl cpowf64x",
+        ".set cpowf64x, cpowl",
+        ".globl csqrtf64x",
+        ".set csqrtf64x, csqrtl",
+        ".globl csinf64x",
+        ".set csinf64x, csinl",
+        ".globl ccosf64x",
+        ".set ccosf64x, ccosl",
+        ".globl ctanf64x",
+        ".set ctanf64x, ctanl",
+        ".globl csinhf64x",
+        ".set csinhf64x, csinhl",
+        ".globl ccoshf64x",
+        ".set ccoshf64x, ccoshl",
+        ".globl ctanhf64x",
+        ".set ctanhf64x, ctanhl",
+        ".globl casinf64x",
+        ".set casinf64x, casinl",
+        ".globl cacosf64x",
+        ".set cacosf64x, cacosl",
+        ".globl catanf64x",
+        ".set catanf64x, catanl",
+        ".globl casinhf64x",
+        ".set casinhf64x, casinhl",
+        ".globl cacoshf64x",
+        ".set cacoshf64x, cacoshl",
+        ".globl catanhf64x",
+        ".set catanhf64x, catanhl",
         ".globl __fpclassifyf64x",
         ".set __fpclassifyf64x, __fpclassifyl",
         ".globl __issignalingf64x",

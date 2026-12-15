@@ -74,11 +74,34 @@ $(purelibc-probe-dir)/link/%:
 
 # Compile parameters: the prerequisite is the real source, so $<, $(<F) and
 # $(suffix $@) select the same CFLAGS-/CPPFLAGS-/ASFLAGS- entries as glibc's
-# compile rules.
+# compile rules. `override CFLAGS` already folds in CFLAGS-$(@F)/$(<F).
+#
+# Target-specific `$(objpfx)foo.o: CFLAGS += …` does not apply to the probe
+# path. Mirror glibc attachments that need `-fno-builtin`:
+#   • tgmath3: GCC otherwise turns `__builtin_tgmath` selections into hardware
+#     ops and the interceptor never runs (`called_mant_dig == 0`).
+#   • libm-test `test-*`: without this, GCC inlines `ceil`/`floor`/… as
+#     ROUNDSD/FRINT*, which on x86 sets FE_INEXACT and skips our libm.
+# Do not fold in the rest of `libm-test-no-inline-cflags` (errno/math macros).
+ifneq ($(tgmath3-macro-tests),)
+$(foreach t,$(tgmath3-macro-tests),$(eval $(purelibc-probe-dir)/obj/$(t).o: CFLAGS += -fno-builtin))
+endif
+# Math libm-tests for integer-valued ops only. On x86, GCC's ROUNDSD/ROUNDSS
+# builtins set FE_INEXACT; our bit-exact ceil/floor/… must be called instead.
+# Do not blanket every `test-*` — that forces soft `fma` and exposes separate
+# tininess/UF gaps still covered by hardware FMA on aarch64.
+ifeq ($(subdir),math)
+purelibc-nobuiltin-tests := $(sort $(foreach t,$(tests) $(tests-static),$(foreach s,ceil floor trunc round roundeven rint nearbyint fma,$(filter %-$(s) $(s) %-$(s)f,$(t)))))
+$(foreach t,$(purelibc-nobuiltin-tests),$(eval $(purelibc-probe-dir)/obj/$(t).o: CFLAGS += -fno-builtin))
+endif
+
 .SECONDEXPANSION:
 $(purelibc-probe-dir)/obj/%: $$(call purelibc-source,$$(basename $$(notdir $$*)))
 	$(shell mkdir -p $@.d)
+	# Drop any prior `resolved` marker from record-cc: this rule rewrites
+	# cflags/asflags as space-separated Make text, which must be shlex'd.
+	$(shell rm -f $@.d/resolved)
 	$(file >$@.d/source,$(abspath $(filter-out purelibc-force,$<)))
 	$(file >$@.d/cflags,$(if $(filter %.cc,$<),$(CXXFLAGS) $(CPPFLAGS),$(CFLAGS) $(CPPFLAGS)))
-	$(file >$@.d/asflags,$(CPPFLAGS) $(S-CPPFLAGS) $(ASFLAGS) $(ASFLAGS-$(suffix $@)) $(sysdep-ASFLAGS) $(ASFLAGS-$(<F)) $(ASFLAGS-$(@F)))
+	$(file >$@.d/asflags,$(CPPFLAGS) $(S-CPPFLAGS) $(ASFLAGS) $(ASFLAGS-$(suffix $(notdir $*))) $(sysdep-ASFLAGS) $(ASFLAGS-$(<F)) $(ASFLAGS-$(notdir $*)))
 	@:

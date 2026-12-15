@@ -1,9 +1,0 @@
-testing _Float128 (without inline functions)
-
-Test suite completed:
-  Maximum error found of `0' ulp
-  4 max error test cases,
-  4728 input tests,
-  - with 18948 tests for exception flags,
-  - with 4350 tests for errno executed.
-  All tests passed successfully.

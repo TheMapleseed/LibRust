@@ -1,12 +1,12 @@
 //! C23 / TS 18661-4 libm additions and narrowing helpers.
 
-use core::ffi::{c_double, c_float, c_int, c_long, c_longlong, c_uint, c_void};
+use core::ffi::{c_char, c_double, c_float, c_int, c_long, c_longlong, c_uint};
 
 use purelibc_core::math as core_math;
 
 use crate::math::{
-    exp2, exp10, exp10f, fma, fmax, fmaxf, fmin, fminf, ilogb, ilogbf, lgamma, lgamma_r, lgammaf,
-    lgammaf_r, log1p, log1pf, log2, log10, log10f, pow, powf, scalbn, scalbnf, sqrt, sqrtf,
+    exp2, exp10, ilogb, ilogbf, lgamma, lgamma_r, lgammaf, lgammaf_r, log1p, log1pf, log2,
+    log10, pow, powf, scalbn, scalbnf, sqrt, sqrtf,
 };
 /// `FP_INT_UPWARD`.
 pub const FP_INT_UPWARD: c_int = 0;
@@ -19,9 +19,25 @@ pub const FP_INT_TONEARESTFROMZERO: c_int = 3;
 /// `FP_INT_TONEAREST`.
 pub const FP_INT_TONEAREST: c_int = 4;
 
-/// `FP_LLOGB0` on two's-complement long.
+// Match `<bits/fp-logb.h>`: aarch64 uses `-LONG_MAX` / `LONG_MAX`;
+// x86_64 uses `LONG_MIN` for both (`__FP_LOGB{0,NAN}_IS_MIN`).
+#[cfg(target_arch = "aarch64")]
+/// `FP_LLOGB0` on aarch64.
+pub const FP_LLOGB0: c_long = -c_long::MAX;
+#[cfg(target_arch = "aarch64")]
+/// `FP_LLOGBNAN` on aarch64.
+pub const FP_LLOGBNAN: c_long = c_long::MAX;
+#[cfg(target_arch = "x86_64")]
+/// `FP_LLOGB0` on x86_64.
 pub const FP_LLOGB0: c_long = c_long::MIN;
-/// `FP_LLOGBNAN` on two's-complement long.
+#[cfg(target_arch = "x86_64")]
+/// `FP_LLOGBNAN` on x86_64.
+pub const FP_LLOGBNAN: c_long = c_long::MIN;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+/// `FP_LLOGB0` default.
+pub const FP_LLOGB0: c_long = -c_long::MAX;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+/// `FP_LLOGBNAN` default.
 pub const FP_LLOGBNAN: c_long = c_long::MAX;
 
 /// Obsolete `gamma` → `lgamma`.
@@ -36,44 +52,265 @@ pub extern "C" fn gammaf(x: c_float) -> c_float {
     lgammaf(x)
 }
 
-/// Obsolete SVID math error callback (`matherr`); always reports "no handler".
+/// SVID `struct exception` passed to [`matherr`].
+#[repr(C)]
+pub struct MathException {
+    /// Error type (`DOMAIN`, `SING`, `OVERFLOW`, `UNDERFLOW`, `TLOSS`, `PLOSS`).
+    pub type_: c_int,
+    /// Name of the function that failed.
+    pub name: *mut c_char,
+    /// First argument.
+    pub arg1: c_double,
+    /// Second argument.
+    pub arg2: c_double,
+    /// Proposed return value (handler may modify).
+    pub retval: c_double,
+}
+
+/// Domain error type for [`MathException::type_`].
+pub const DOMAIN: c_int = 1;
+/// Singularity / pole for [`MathException::type_`].
+pub const SING: c_int = 2;
+/// Overflow for [`MathException::type_`].
+pub const OVERFLOW: c_int = 3;
+/// Underflow for [`MathException::type_`].
+pub const UNDERFLOW: c_int = 4;
+
+/// Default SVID `matherr` body (no-op). Exposed as the weak `matherr` via asm.
 ///
 /// # Safety
 ///
-/// `exc` may be null; when non-null it is unread.
+/// `exc` may be null; unread by the default handler.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub unsafe extern "C" fn matherr(_exc: *mut c_void) -> c_int {
+pub unsafe extern "C" fn purelibc_matherr_default(_exc: *mut MathException) -> c_int {
     0
+}
+
+// Weak `matherr` → default body so applications/tests may interpose a strong
+// definition (glibc SVID compat / `test-matherr`).
+#[cfg(all(feature = "export-symbols", target_arch = "aarch64"))]
+core::arch::global_asm!(
+    ".weak matherr",
+    ".type matherr,%function",
+    ".set matherr, purelibc_matherr_default",
+);
+#[cfg(all(feature = "export-symbols", target_arch = "x86_64"))]
+core::arch::global_asm!(
+    ".weak matherr",
+    ".type matherr,@function",
+    ".set matherr, purelibc_matherr_default",
+);
+
+/// Set when a binary references the pre-2.27 SVID compat symbols (see the
+/// `compat_symbol_reference` shim). Default libm never calls [`matherr`]; only
+/// compat-era tests that opt in via that reference get the SVID callback.
+static SVID_MATHERR_ENABLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Enable SVID `matherr` callbacks (compat-symbol shim constructor).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn purelibc_enable_svid_matherr() {
+    SVID_MATHERR_ENABLED.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the compat SVID `matherr` path is active for this process.
+#[inline]
+pub fn svid_matherr_enabled() -> bool {
+    SVID_MATHERR_ENABLED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Call the interposed/weak `matherr` (resolved at link time).
+///
+/// # Safety
+///
+/// `exc` must be null or a valid writable [`MathException`].
+pub unsafe fn call_matherr(exc: *mut MathException) -> c_int {
+    unsafe extern "C" {
+        fn matherr(exc: *mut MathException) -> c_int;
+    }
+    // SAFETY: forwarded to the link-time `matherr`.
+    unsafe { matherr(exc) }
+}
+
+fn raise_if_invalid_nan_f128(
+    a: purelibc_core::mathl::Fp128,
+    b: purelibc_core::mathl::Fp128,
+    r: purelibc_core::mathl::Fp128,
+) {
+    use purelibc_core::mathl::Kind;
+    if r.kind != Kind::Nan {
+        return;
+    }
+    if a.kind == Kind::Nan || b.kind == Kind::Nan {
+        return;
+    }
+    purelibc_core::errno::set_errno(purelibc_core::errno::EDOM);
+    let _ = core_math::fp_invalid_f64(1.0);
+}
+
+/// Raise `FE_INVALID` for any binary64 signaling NaN operand; return quiet `f32`.
+fn narrow_snan_f32(args: &[c_double]) -> Option<c_float> {
+    for &x in args {
+        if core_math::is_signaling_f64(x) {
+            let q = core_math::fp_invalid_f64(x);
+            return Some(q as c_float);
+        }
+    }
+    None
+}
+
+/// Narrowing add/sub of two binary64 values into binary32 (one rounding).
+fn narrow_addsub_f64_to_f32(x: c_double, y: c_double, is_sub: bool) -> c_float {
+    use purelibc_core::math::{RoundMode, fp128_narrow_f32_mode};
+    use purelibc_core::mathl::{self, Fp128, Kind};
+
+    if let Some(nan) = narrow_snan_f32(&[x, y]) {
+        return nan;
+    }
+    let mode = crate::fenv::current_round_mode();
+    let a = Fp128::from_f64(x);
+    let b = Fp128::from_f64(y);
+    let (ea, eb) = if is_sub { (a, b.neg()) } else { (a, b) };
+    if ea.kind == Kind::Zero && eb.kind == Kind::Zero {
+        let neg = if ea.neg == eb.neg {
+            ea.neg
+        } else {
+            matches!(mode, RoundMode::Downward)
+        };
+        return if neg { -0.0 } else { 0.0 };
+    }
+    let r = mathl::add(ea, eb);
+    raise_if_invalid_nan_f128(ea, eb, r);
+    if r.kind == Kind::Zero && ea.neg != eb.neg {
+        return if matches!(mode, RoundMode::Downward) {
+            -0.0
+        } else {
+            0.0
+        };
+    }
+    let sticky = ea.kind == Kind::Normal
+        && eb.kind == Kind::Normal
+        && (ea.exp - eb.exp).unsigned_abs() > 132;
+    let opposite = sticky && ea.neg != eb.neg;
+    if opposite {
+        let toward_zero = matches!(mode, RoundMode::TowardZero)
+            || (matches!(mode, RoundMode::Downward) && !r.neg)
+            || (matches!(mode, RoundMode::Upward) && r.neg);
+        let out = if toward_zero {
+            let truncated = fp128_narrow_f32_mode(r, false, mode);
+            let back = Fp128::from_f32(truncated);
+            let exact_f32 = r.kind == Kind::Normal
+                && back.kind == Kind::Normal
+                && back.neg == r.neg
+                && back.exp == r.exp
+                && back.mant == r.mant;
+            if exact_f32 {
+                core_math::nextafterf(truncated, 0.0)
+            } else {
+                truncated
+            }
+        } else {
+            fp128_narrow_f32_mode(r, false, mode)
+        };
+        let tiny = r.kind == Kind::Zero || (r.kind == Kind::Normal && r.exp <= -126);
+        if tiny {
+            let _ = core_math::fp_underflow_f32(out.is_sign_negative());
+            if out == 0.0 {
+                purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
+            }
+        }
+        return out;
+    }
+    fp128_narrow_f32_mode(r, sticky && ea.neg == eb.neg, mode)
 }
 
 /// Narrowing add (`fadd`): `(float)(x + y)`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fadd(x: c_double, y: c_double) -> c_float {
-    (x + y) as c_float
+    narrow_addsub_f64_to_f32(x, y, false)
 }
 
 /// Narrowing subtract (`fsub`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fsub(x: c_double, y: c_double) -> c_float {
-    (x - y) as c_float
+    narrow_addsub_f64_to_f32(x, y, true)
+}
+
+/// Narrowing multiply (`fmul`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn fmul(x: c_double, y: c_double) -> c_float {
+    use purelibc_core::mathl::{self, Fp128};
+
+    if let Some(nan) = narrow_snan_f32(&[x, y]) {
+        return nan;
+    }
+    let mode = crate::fenv::current_round_mode();
+    let a = Fp128::from_f64(x);
+    let b = Fp128::from_f64(y);
+    let r = mathl::mul_mode(a, b, mode);
+    raise_if_invalid_nan_f128(a, b, r);
+    core_math::fp128_narrow_f32_mode(r, false, mode)
 }
 
 /// Narrowing divide (`fdiv`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fdiv(x: c_double, y: c_double) -> c_float {
-    (x / y) as c_float
+    use purelibc_core::mathl::{self, Fp128, Kind};
+
+    if let Some(nan) = narrow_snan_f32(&[x, y]) {
+        return nan;
+    }
+    let mode = crate::fenv::current_round_mode();
+    let a = Fp128::from_f64(x);
+    let b = Fp128::from_f64(y);
+    if b.kind == Kind::Zero && a.kind == Kind::Normal {
+        purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
+        let neg = a.neg ^ b.neg;
+        let _ = core_math::fp_divbyzero_f32(neg);
+        return if neg {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        };
+    }
+    let r = mathl::div(a, b);
+    raise_if_invalid_nan_f128(a, b, r);
+    core_math::fp128_narrow_f32_mode(r, false, mode)
 }
 
 /// Narrowing fused multiply-add (`ffma`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ffma(x: c_double, y: c_double, z: c_double) -> c_float {
-    fma(x, y, z) as c_float
+    use purelibc_core::mathl::Fp128;
+
+    if let Some(nan) = narrow_snan_f32(&[x, y, z]) {
+        return nan;
+    }
+    let mode = crate::fenv::current_round_mode();
+    purelibc_core::mathl::fma_narrow_f32(
+        Fp128::from_f64(x),
+        Fp128::from_f64(y),
+        Fp128::from_f64(z),
+        mode,
+    )
 }
 
 /// Narrowing square root (`fsqrt`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fsqrt(x: c_double) -> c_float {
-    sqrt(x) as c_float
+    use purelibc_core::mathl::{self, Fp128};
+
+    if let Some(nan) = narrow_snan_f32(&[x]) {
+        return nan;
+    }
+    let mode = crate::fenv::current_round_mode();
+    let a = Fp128::from_f64(x);
+    let r = mathl::sqrt(a);
+    if r.kind == purelibc_core::mathl::Kind::Nan && a.kind != purelibc_core::mathl::Kind::Nan {
+        purelibc_core::errno::set_errno(purelibc_core::errno::EDOM);
+        let _ = core_math::fp_invalid_f32(1.0);
+    }
+    core_math::fp128_narrow_f32_mode(r, false, mode)
 }
 
 /// TS 18661-1 `fmaxmag`: magnitude max that discards quiet NaN (like `fmax`).
@@ -95,7 +332,8 @@ pub extern "C" fn fmaxmag(x: c_double, y: c_double) -> c_double {
     } else if ay > ax {
         y
     } else {
-        fmax(x, y)
+        // Prefer +0 over −0; do not use `f64::max` / MAXSD.
+        core_math::f64_fmax(x, y)
     }
 }
 
@@ -118,7 +356,7 @@ pub extern "C" fn fmaxmagf(x: c_float, y: c_float) -> c_float {
     } else if ay > ax {
         y
     } else {
-        fmaxf(x, y)
+        core_math::f32_fmax(x, y)
     }
 }
 
@@ -141,7 +379,7 @@ pub extern "C" fn fminmag(x: c_double, y: c_double) -> c_double {
     } else if ay < ax {
         y
     } else {
-        fmin(x, y)
+        core_math::f64_fmin(x, y)
     }
 }
 
@@ -164,20 +402,79 @@ pub extern "C" fn fminmagf(x: c_float, y: c_float) -> c_float {
     } else if ay < ax {
         y
     } else {
-        fminf(x, y)
+        core_math::f32_fmin(x, y)
     }
 }
 
-/// `exp10(x) - 1` (`exp10m1`).
+/// `exp10(x) - 1` (`exp10m1`) — glibc `s_exp10m1_template` thresholds.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn exp10m1(x: c_double) -> c_double {
+    if x.is_nan() {
+        return x + x;
+    }
+    if x == 0.0 {
+        return x;
+    }
+    // `|x| ≤ 1/2`: `expm1(x · ln10)` keeps full precision near zero.
+    if (-0.5..=0.5).contains(&x) {
+        let r = crate::math::expm1(x * core::f64::consts::LN_10);
+        if r != 0.0 && !r.is_normal() {
+            purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
+            let _ = crate::fenv::feraiseexcept(crate::fenv::FE_UNDERFLOW);
+        }
+        return r;
+    }
+    // Large positive: `exp10(x)` alone (no cancellation with −1).
+    // `DBL_MANT_DIG/3 + 2` ≈ 19.666…
+    if x > (53.0 / 3.0) + 2.0 {
+        let r = exp10(x);
+        if !r.is_finite() && x.is_finite() {
+            purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
+        }
+        return r;
+    }
+    // Large negative: `10^x − 1 → −1` without a vanishing intermediate.
+    if x < -(53.0 / 3.0) - 2.0 {
+        return -1.0;
+    }
     exp10(x) - 1.0
 }
 
-/// Single-precision `exp10m1f`.
+/// Single-precision `exp10m1f` — evaluate in binary64 then narrow.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn exp10m1f(x: c_float) -> c_float {
-    exp10f(x) - 1.0
+    if x.is_nan() {
+        return x + x;
+    }
+    if x == 0.0 {
+        return x;
+    }
+    // Large negative: exact result ∈ (−1, 0). Match `exp2m1f` directed rounding.
+    if x < -(24.0 / 3.0) - 2.0 {
+        if x.is_infinite() {
+            return -1.0;
+        }
+        purelibc_core::math::raise_inexact_f32();
+        let rm = crate::fenv::current_round_mode();
+        if matches!(
+            rm,
+            purelibc_core::math::RoundMode::TowardZero | purelibc_core::math::RoundMode::Upward
+        ) {
+            return purelibc_core::math::nextafterf(-1.0, 0.0);
+        }
+        return -1.0;
+    }
+    let r64 = exp10m1(f64::from(x));
+    let r32 = r64 as c_float;
+    // A finite binary64 result may still overflow binary32.
+    if x.is_finite() && r64.is_finite() && !r32.is_finite() {
+        purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
+        let _ = purelibc_core::math::fp_overflow_f32(r64.is_sign_negative());
+    } else if x.is_finite() && r64 != 0.0 && r32 == 0.0 {
+        purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
+        let _ = purelibc_core::math::fp_underflow_f32(r64.is_sign_negative());
+    }
+    r32
 }
 
 /// `exp2(x) - 1` (`exp2m1`).
@@ -341,7 +638,15 @@ pub extern "C" fn log10p1(x: c_double) -> c_double {
     }
     let ax = x.abs();
     if ax < f64::EPSILON * 0.5 {
-        return x * core::f64::consts::LOG10_E;
+        let r = x * core::f64::consts::LOG10_E;
+        // Tiny inputs underflow the scaled result (glibc `log10p1`).
+        if r != 0.0 && !r.is_normal() {
+            purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
+            let _ = crate::fenv::feraiseexcept(crate::fenv::FE_UNDERFLOW);
+        } else if r == 0.0 {
+            return purelibc_core::math::fp_underflow_f64(x.is_sign_negative());
+        }
+        return r;
     }
     if ax < 0.25 {
         return log1p(x) * core::f64::consts::LOG10_E;
@@ -355,44 +660,80 @@ pub extern "C" fn log10p1(x: c_double) -> c_double {
 /// Single-precision `log10p1f`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn log10p1f(x: c_float) -> c_float {
+    use purelibc_core::mathl::{self, Fp128};
+
+    if core_math::is_signaling_f32(x) {
+        return core_math::fp_invalid_f32(x);
+    }
     if x == 0.0 {
         return x;
     }
-    let ax = x.abs();
-    if ax < f32::EPSILON * 0.5 {
-        return (f64::from(x) * core::f64::consts::LOG10_E) as c_float;
-    }
-    if ax < 0.25 {
-        return (log1p(f64::from(x)) * core::f64::consts::LOG10_E) as c_float;
-    }
-    if x >= (1u32 << 24) as f32 {
-        return log10f(x);
-    }
-    log10f(1.0 + x)
+    let mode = crate::fenv::current_round_mode();
+    let r = mathl::log10p1(Fp128::from_f32(x));
+    core_math::fp128_narrow_f32_mode(r, false, mode)
 }
 
 /// Reciprocal square root (`rsqrt`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn rsqrt(x: c_double) -> c_double {
-    1.0 / sqrt(x)
+    use purelibc_core::mathl::{self, Fp128};
+
+    if core_math::is_signaling_f64(x) {
+        return core_math::fp_invalid_f64(x);
+    }
+    if x == 0.0 {
+        // Pole: ±Inf with `ERANGE` / `FE_DIVBYZERO` (glibc `rsqrt(±0)`).
+        return purelibc_core::math::fp_divbyzero_f64(x.is_sign_negative());
+    }
+    if x < 0.0 {
+        crate::math::math_domain_error();
+        return f64::NAN;
+    }
+    if x.is_nan() {
+        return x;
+    }
+    let mode = crate::fenv::current_round_mode();
+    let bits = mathl::rsqrt_binary128(Fp128::from_f64(x), mode);
+    core_math::fp128_narrow_f64_mode(Fp128::from_binary128(bits), false, mode)
 }
 
 /// Single-precision `rsqrtf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn rsqrtf(x: c_float) -> c_float {
-    1.0 / sqrtf(x)
+    use purelibc_core::mathl::{self, Fp128};
+
+    if core_math::is_signaling_f32(x) {
+        return core_math::fp_invalid_f32(x);
+    }
+    if x == 0.0 {
+        return purelibc_core::math::fp_divbyzero_f32(x.is_sign_negative());
+    }
+    if x < 0.0 {
+        crate::math::math_domain_error();
+        return f32::NAN;
+    }
+    if x.is_nan() {
+        return x;
+    }
+    let mode = crate::fenv::current_round_mode();
+    // Unrounded `1/sqrt` via wide Fp128, then one binary32 rounding.
+    let one = Fp128::from_f64(1.0);
+    let r = mathl::div(one, mathl::sqrt(Fp128::from_f32(x)));
+    core_math::fp128_narrow_f32_mode(r, false, mode)
 }
 
 /// `x^n` for integer `n` (`pown`; `n` is C `long long`).
+///
+/// Do not cast `n` through `f64`/`f32` — `|n| > 2^53` would round the exponent.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn pown(x: c_double, n: c_longlong) -> c_double {
-    pow(x, n as f64)
+    core_math::f64_pown(x, n as i64)
 }
 
 /// Single-precision `pownf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn pownf(x: c_float, n: c_longlong) -> c_float {
-    powf(x, n as c_float)
+    core_math::f32_pown(x, n as i64)
 }
 
 /// Power for positive bases (`powr`); domain errors become NaN + `FE_INVALID`.
@@ -439,83 +780,175 @@ pub extern "C" fn powrf(x: c_float, y: c_float) -> c_float {
     powf(base, y)
 }
 
+/// Signed fifth root via scaled Newton (avoids `pow` ULP errors on ±5).
+fn root5_signed(x: c_double) -> c_double {
+    let ax = core_math::f64_abs(x);
+    if ax == 0.0 || !ax.is_finite() {
+        return x;
+    }
+    // Reduce to mantissa in [1, 32) with exponent multiple of 5.
+    let bits = ax.to_bits();
+    let mut exp = ((bits >> 52) & 0x7ff) as i32;
+    let mut mant = bits & ((1u64 << 52) - 1);
+    if exp == 0 {
+        let lz = mant.leading_zeros() as i32 - 11;
+        mant <<= lz as u32;
+        exp = 1 - lz;
+        mant &= (1u64 << 52) - 1;
+    }
+    let unbiased = exp - 1023;
+    let e_mod = unbiased.rem_euclid(5);
+    let exp_out = unbiased - e_mod;
+    let mut m = f64::from_bits((0x3ffu64 << 52) | mant);
+    let mut k = e_mod;
+    while k > 0 {
+        m *= 2.0;
+        k -= 1;
+    }
+    // m ∈ [1, 32). Seed with pow, then Halley/Newton polish.
+    let mut r = pow(m, 0.2);
+    for _ in 0..6 {
+        let r2 = r * r;
+        let r4 = r2 * r2;
+        // Newton for r^5 = m: r <- (4r + m/r^4) / 5
+        r = (4.0 * r + m / r4) / 5.0;
+    }
+    let scale_exp = exp_out / 5;
+    let scale = if scale_exp == 0 {
+        1.0
+    } else {
+        f64::from_bits(((1023 + scale_exp) as u64) << 52)
+    };
+    let mut out = r * scale;
+    if x.is_sign_negative() {
+        out = -out;
+    }
+    out
+}
+
 /// `x^(1/n)` (`rootn`; `n` is C `long long`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn rootn(x: c_double, n: c_longlong) -> c_double {
     if n == 0 {
+        crate::math::math_domain_error();
         return f64::NAN;
     }
-    pow(x, 1.0 / (n as f64))
+    if core_math::is_signaling_f64(x) {
+        return core_math::fp_invalid_f64(x);
+    }
+    if x.is_nan() {
+        return x;
+    }
+    let neg_exp = n < 0;
+    // `unsigned_abs` returns `u64` and correctly handles `LLONG_MIN` (= 2^63).
+    let abs_n = n.unsigned_abs();
+    let odd = (abs_n & 1) != 0;
+    if x < 0.0 && !odd {
+        crate::math::math_domain_error();
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        if !neg_exp {
+            return if odd { x } else { 0.0 };
+        }
+        // pole: |0|^negative → ±Inf
+        crate::errno::set_errno(crate::errno::ERANGE);
+        let _ = crate::fenv::feraiseexcept(crate::fenv::FE_DIVBYZERO);
+        return if odd {
+            core_math::f64_copysign(f64::INFINITY, x)
+        } else {
+            f64::INFINITY
+        };
+    }
+    if x.is_infinite() {
+        if !neg_exp {
+            return if odd { x } else { f64::INFINITY };
+        }
+        return if odd {
+            core_math::f64_copysign(0.0, x)
+        } else {
+            0.0
+        };
+    }
+    // Prefer exact special cases: n=±1 is identity/reciprocal; n=±3 uses `cbrt`
+    // (preserves sign and matches glibc ULP). Otherwise pow(|x|, 1/|n|).
+    let r = if abs_n == 1 {
+        x
+    } else if abs_n == 3 {
+        crate::math::cbrt(x)
+    } else if abs_n == 5 {
+        root5_signed(x)
+    } else {
+        // High-precision |x|^(1/|n|) via binary128 pow, then re-apply sign.
+        core_math::f64_rootn_abs_pow(x, abs_n)
+    };
+    if neg_exp {
+        if r == 0.0 {
+            crate::errno::set_errno(crate::errno::ERANGE);
+            let _ = crate::fenv::feraiseexcept(crate::fenv::FE_DIVBYZERO);
+            return core_math::f64_copysign(f64::INFINITY, r);
+        }
+        let inv = 1.0 / r;
+        if inv.is_infinite() && r.is_finite() {
+            crate::errno::set_errno(crate::errno::ERANGE);
+            let _ = crate::fenv::feraiseexcept(crate::fenv::FE_OVERFLOW);
+        }
+        inv
+    } else {
+        r
+    }
 }
 
 /// Single-precision `rootnf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn rootnf(x: c_float, n: c_longlong) -> c_float {
+    use purelibc_core::mathl::{self, Fp128};
+
     if n == 0 {
+        crate::math::math_domain_error();
         return f32::NAN;
     }
-    powf(x, 1.0 / (n as c_float))
+    if core_math::is_signaling_f32(x) {
+        return core_math::fp_invalid_f32(x);
+    }
+    if x.is_nan() {
+        return x;
+    }
+    let mode = crate::fenv::current_round_mode();
+    let r = mathl::rootn(Fp128::from_f32(x), n as i64);
+    core_math::fp128_narrow_f32_mode(r, false, mode)
 }
 
 /// ISO C `compoundn(x, n)` = `(1 + x)^n` (`n` is C `long long`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn compoundn(x: c_double, n: c_longlong) -> c_double {
-    if core_math::is_signaling_f64(x) {
-        return core_math::fp_invalid_f64(x);
-    }
-    if x < -1.0 {
-        return sqrt(-1.0);
-    }
-    if n == 0 {
-        return 1.0;
-    }
-    if x.is_nan() {
-        return x;
-    }
-    if x == -1.0 {
-        return if n > 0 { 0.0 } else { 1.0 / 0.0 };
-    }
-    if x.is_infinite() {
-        return if n > 0 { x } else { 0.0 };
-    }
-    pow(1.0 + x, n as f64)
+    core_math::f64_compoundn_mode(x, n as i64, crate::math::active_round_mode())
 }
 
 /// Single-precision `compoundnf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn compoundnf(x: c_float, n: c_longlong) -> c_float {
-    if core_math::is_signaling_f32(x) {
-        return core_math::fp_invalid_f32(x);
-    }
-    if x < -1.0 {
-        return sqrtf(-1.0);
-    }
-    if n == 0 {
-        return 1.0;
-    }
-    if x.is_nan() {
-        return x;
-    }
-    if x == -1.0 {
-        return if n > 0 { 0.0 } else { 1.0 / 0.0 };
-    }
-    if x.is_infinite() {
-        return if n > 0 { x } else { 0.0 };
-    }
-    powf(1.0 + x, n as c_float)
+    core_math::f32_compoundn_mode(x, n as i64, crate::math::active_round_mode())
 }
 
 /// Long `ilogb` (`llogb`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn llogb(x: c_double) -> c_long {
     if x == 0.0 {
+        crate::errno::set_errno(crate::errno::EDOM);
+        core_math::raise_invalid();
         return FP_LLOGB0;
     }
-    if x.is_nan() {
-        return FP_LLOGBNAN;
-    }
-    if x.is_infinite() {
-        return c_long::MAX;
+    let bits = x.to_bits() & !(1u64 << 63);
+    let e = (bits >> 52) as i32;
+    if e == 0x7ff {
+        crate::errno::set_errno(crate::errno::EDOM);
+        core_math::raise_invalid();
+        return if (bits & 0x000f_ffff_ffff_ffff) != 0 {
+            FP_LLOGBNAN
+        } else {
+            c_long::MAX
+        };
     }
     c_long::from(ilogb(x))
 }
@@ -524,13 +957,20 @@ pub extern "C" fn llogb(x: c_double) -> c_long {
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn llogbf(x: c_float) -> c_long {
     if x == 0.0 {
+        crate::errno::set_errno(crate::errno::EDOM);
+        core_math::raise_invalid();
         return FP_LLOGB0;
     }
-    if x.is_nan() {
-        return FP_LLOGBNAN;
-    }
-    if x.is_infinite() {
-        return c_long::MAX;
+    let bits = x.to_bits() & !(1u32 << 31);
+    let e = (bits >> 23) as i32;
+    if e == 0xff {
+        crate::errno::set_errno(crate::errno::EDOM);
+        core_math::raise_invalid();
+        return if (bits & 0x007f_ffff) != 0 {
+            FP_LLOGBNAN
+        } else {
+            c_long::MAX
+        };
     }
     c_long::from(ilogbf(x))
 }
@@ -538,6 +978,9 @@ pub extern "C" fn llogbf(x: c_float) -> c_long {
 /// Fractional significand in `[1, 2)` (`significand`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn significand(x: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) {
+        return core_math::fp_invalid_f64(x);
+    }
     if x == 0.0 || !x.is_finite() {
         return x;
     }
@@ -547,6 +990,9 @@ pub extern "C" fn significand(x: c_double) -> c_double {
 /// Single-precision `significandf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn significandf(x: c_float) -> c_float {
+    if core_math::is_signaling_f32(x) {
+        return core_math::fp_invalid_f32(x);
+    }
     if x == 0.0 || !x.is_finite() {
         return x;
     }
@@ -565,11 +1011,14 @@ pub unsafe extern "C" fn getpayload(x: *const c_double) -> c_double {
     }
     // SAFETY: caller provides a readable double.
     let v = unsafe { *x };
-    if !v.is_nan() {
+    // Bit test only — must not raise `FE_INVALID` on sNaN (TS 18661-1).
+    let bits = v.to_bits();
+    let exp = (bits >> 52) & 0x7ff;
+    let sig = bits & ((1u64 << 52) - 1);
+    if exp != 0x7ff || sig == 0 {
         return -1.0;
     }
-    let bits = v.to_bits() & ((1u64 << 51) - 1);
-    bits as c_double
+    (bits & ((1u64 << 51) - 1)) as c_double
 }
 
 /// Single-precision `getpayloadf`.
@@ -584,29 +1033,77 @@ pub unsafe extern "C" fn getpayloadf(x: *const c_float) -> c_float {
     }
     // SAFETY: readable.
     let v = unsafe { *x };
-    if !v.is_nan() {
+    let bits = v.to_bits();
+    let exp = (bits >> 23) & 0xff;
+    let sig = bits & 0x7f_ffff;
+    if exp != 0xff || sig == 0 {
         return -1.0;
     }
-    let bits = v.to_bits() & 0x3f_ffff;
-    bits as c_float
+    (bits & 0x3f_ffff) as c_float
 }
 
-fn payload_ok_f64(payload: c_double, allow_zero: bool) -> bool {
-    matches!(
-        payload.partial_cmp(&0.0),
-        Some(core::cmp::Ordering::Greater) | Some(core::cmp::Ordering::Equal)
-    ) && (allow_zero || payload != 0.0)
-        && payload == crate::math::floor(payload)
-        && payload < ((1u64 << 51) as f64)
+/// Install a NaN payload into `*x` (glibc `s_setpayload_main` algorithm).
+///
+/// On failure, stores `+0.0` into `*x` and returns 1.
+fn setpayload_bits_f64(payload: c_double, quiet: bool) -> Result<u64, ()> {
+    const BIAS: u32 = 1023;
+    const MANT: u32 = 52;
+    const PAYLOAD_DIG: u32 = 51;
+    let mut ix = payload.to_bits();
+    let exponent = (ix >> MANT) as u32;
+    // Reject negatives (sign bit), oversize, non-integers, and disallowed zero.
+    let shift = BIAS.wrapping_add(MANT).wrapping_sub(exponent);
+    let frac_mask = if shift < 64 {
+        (1u64 << shift).wrapping_sub(1)
+    } else {
+        u64::MAX
+    };
+    if exponent >= BIAS + PAYLOAD_DIG
+        || (exponent < BIAS && !(quiet && ix == 0))
+        || (ix & frac_mask) != 0
+    {
+        return Err(());
+    }
+    if ix != 0 {
+        ix &= (1u64 << MANT) - 1;
+        ix |= 1u64 << MANT;
+        ix >>= shift;
+    }
+    ix |= 0x7ff0_0000_0000_0000u64;
+    if quiet {
+        ix |= 1u64 << 51;
+    }
+    Ok(ix)
 }
 
-fn payload_ok_f32(payload: c_float, allow_zero: bool) -> bool {
-    matches!(
-        payload.partial_cmp(&0.0),
-        Some(core::cmp::Ordering::Greater) | Some(core::cmp::Ordering::Equal)
-    ) && (allow_zero || payload != 0.0)
-        && payload == crate::math::floorf(payload)
-        && payload < 0x40_0000 as f32
+fn setpayload_bits_f32(payload: c_float, quiet: bool) -> Result<u32, ()> {
+    const BIAS: u32 = 127;
+    const MANT: u32 = 23;
+    const PAYLOAD_DIG: u32 = 22;
+    let mut ix = payload.to_bits();
+    let exponent = (ix >> MANT) as u32;
+    let shift = BIAS.wrapping_add(MANT).wrapping_sub(exponent);
+    let frac_mask = if shift < 32 {
+        (1u32 << shift).wrapping_sub(1)
+    } else {
+        u32::MAX
+    };
+    if exponent >= BIAS + PAYLOAD_DIG
+        || (exponent < BIAS && !(quiet && ix == 0))
+        || (ix & frac_mask) != 0
+    {
+        return Err(());
+    }
+    if ix != 0 {
+        ix &= (1u32 << MANT) - 1;
+        ix |= 1u32 << MANT;
+        ix >>= shift;
+    }
+    ix |= 0x7f80_0000u32;
+    if quiet {
+        ix |= 1u32 << 22;
+    }
+    Ok(ix)
 }
 
 /// Install a quiet-NaN payload (`setpayload`).
@@ -616,13 +1113,21 @@ fn payload_ok_f32(payload: c_float, allow_zero: bool) -> bool {
 /// `x` must be writable.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn setpayload(x: *mut c_double, payload: c_double) -> c_int {
-    if x.is_null() || !payload_ok_f64(payload, true) {
+    if x.is_null() {
         return 1;
     }
-    let bits = (0x7ffu64 << 52) | (1u64 << 51) | (payload as u64);
-    // SAFETY: writable.
-    unsafe { *x = f64::from_bits(bits) };
-    0
+    match setpayload_bits_f64(payload, true) {
+        Ok(bits) => {
+            // SAFETY: writable.
+            unsafe { *x = f64::from_bits(bits) };
+            0
+        }
+        Err(()) => {
+            // glibc stores +0 on failure.
+            unsafe { *x = 0.0 };
+            1
+        }
+    }
 }
 
 /// Single-precision `setpayloadf`.
@@ -632,13 +1137,19 @@ pub unsafe extern "C" fn setpayload(x: *mut c_double, payload: c_double) -> c_in
 /// `x` must be writable.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn setpayloadf(x: *mut c_float, payload: c_float) -> c_int {
-    if x.is_null() || !payload_ok_f32(payload, true) {
+    if x.is_null() {
         return 1;
     }
-    let bits = (0xffu32 << 23) | (1u32 << 22) | (payload as u32);
-    // SAFETY: writable.
-    unsafe { *x = f32::from_bits(bits) };
-    0
+    match setpayload_bits_f32(payload, true) {
+        Ok(bits) => {
+            unsafe { *x = f32::from_bits(bits) };
+            0
+        }
+        Err(()) => {
+            unsafe { *x = 0.0 };
+            1
+        }
+    }
 }
 
 /// Install a signaling-NaN payload (`setpayloadsig`).
@@ -648,13 +1159,19 @@ pub unsafe extern "C" fn setpayloadf(x: *mut c_float, payload: c_float) -> c_int
 /// `x` must be writable.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn setpayloadsig(x: *mut c_double, payload: c_double) -> c_int {
-    if x.is_null() || !payload_ok_f64(payload, false) {
+    if x.is_null() {
         return 1;
     }
-    let bits = (0x7ffu64 << 52) | (payload as u64);
-    // SAFETY: writable.
-    unsafe { *x = f64::from_bits(bits) };
-    0
+    match setpayload_bits_f64(payload, false) {
+        Ok(bits) => {
+            unsafe { *x = f64::from_bits(bits) };
+            0
+        }
+        Err(()) => {
+            unsafe { *x = 0.0 };
+            1
+        }
+    }
 }
 
 /// Single-precision `setpayloadsigf`.
@@ -664,13 +1181,55 @@ pub unsafe extern "C" fn setpayloadsig(x: *mut c_double, payload: c_double) -> c
 /// `x` must be writable.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn setpayloadsigf(x: *mut c_float, payload: c_float) -> c_int {
-    if x.is_null() || !payload_ok_f32(payload, false) {
+    if x.is_null() {
         return 1;
     }
-    let bits = (0xffu32 << 23) | (payload as u32);
-    // SAFETY: writable.
-    unsafe { *x = f32::from_bits(bits) };
-    0
+    match setpayload_bits_f32(payload, false) {
+        Ok(bits) => {
+            unsafe { *x = f32::from_bits(bits) };
+            0
+        }
+        Err(()) => {
+            unsafe { *x = 0.0 };
+            1
+        }
+    }
+}
+
+/// Map IEEE bits to an unsigned key where totalOrder becomes integer `<=`.
+///
+/// Matches glibc `s_totalorder.c` (preferred quiet-NaN, high order bit clear for sNaN).
+#[inline]
+fn totalorder_key_f64(bits: u64) -> u64 {
+    // Equivalent to glibc: `ix ^= (ix >> 63) >> 1` then signed `<=`, expressed as unsigned key.
+    if bits & (1u64 << 63) != 0 {
+        !bits
+    } else {
+        bits | (1u64 << 63)
+    }
+}
+
+#[inline]
+fn totalorder_key_f32(bits: u32) -> u32 {
+    if bits & (1u32 << 31) != 0 {
+        !bits
+    } else {
+        bits | (1u32 << 31)
+    }
+}
+
+/// Read `double` object representation without an FP load (preserves sNaN payloads).
+#[inline]
+unsafe fn load_f64_bits(p: *const c_double) -> u64 {
+    // SAFETY: caller guarantees a readable `double`-sized object; integer load avoids quieting.
+    unsafe { p.cast::<u64>().read_unaligned() }
+}
+
+/// Read `float` object representation without an FP load.
+#[inline]
+unsafe fn load_f32_bits(p: *const c_float) -> u32 {
+    // SAFETY: caller guarantees a readable `float`-sized object.
+    unsafe { p.cast::<u32>().read_unaligned() }
 }
 
 /// Total ordering of floating values (`totalorder`).
@@ -683,17 +1242,9 @@ pub unsafe extern "C" fn totalorder(x: *const c_double, y: *const c_double) -> c
     if x.is_null() || y.is_null() {
         return 0;
     }
-    // SAFETY: readable.
-    let (a, b) = unsafe { (*x, *y) };
-    let mut ax = a.to_bits() as i64;
-    let mut bx = b.to_bits() as i64;
-    if ax < 0 {
-        ax = i64::MIN - ax;
-    }
-    if bx < 0 {
-        bx = i64::MIN - bx;
-    }
-    i32::from(ax <= bx)
+    // SAFETY: readable double objects.
+    let (a, b) = unsafe { (load_f64_bits(x), load_f64_bits(y)) };
+    i32::from(totalorder_key_f64(a) <= totalorder_key_f64(b))
 }
 
 /// Single-precision `totalorderf`.
@@ -706,17 +1257,9 @@ pub unsafe extern "C" fn totalorderf(x: *const c_float, y: *const c_float) -> c_
     if x.is_null() || y.is_null() {
         return 0;
     }
-    // SAFETY: readable.
-    let (a, b) = unsafe { (*x, *y) };
-    let mut ax = a.to_bits() as i32;
-    let mut bx = b.to_bits() as i32;
-    if ax < 0 {
-        ax = i32::MIN - ax;
-    }
-    if bx < 0 {
-        bx = i32::MIN - bx;
-    }
-    i32::from(ax <= bx)
+    // SAFETY: readable float objects.
+    let (a, b) = unsafe { (load_f32_bits(x), load_f32_bits(y)) };
+    i32::from(totalorder_key_f32(a) <= totalorder_key_f32(b))
 }
 
 /// Total ordering of magnitudes (`totalordermag`).
@@ -729,11 +1272,9 @@ pub unsafe extern "C" fn totalordermag(x: *const c_double, y: *const c_double) -
     if x.is_null() || y.is_null() {
         return 0;
     }
-    // SAFETY: readable.
-    let (a, b) = unsafe { (*x, *y) };
-    let ax = a.to_bits() & 0x7fff_ffff_ffff_ffff;
-    let bx = b.to_bits() & 0x7fff_ffff_ffff_ffff;
-    i32::from(ax <= bx)
+    // SAFETY: readable double objects.
+    let (a, b) = unsafe { (load_f64_bits(x), load_f64_bits(y)) };
+    i32::from((a & 0x7fff_ffff_ffff_ffff) <= (b & 0x7fff_ffff_ffff_ffff))
 }
 
 /// Single-precision `totalordermagf`.
@@ -746,10 +1287,36 @@ pub unsafe extern "C" fn totalordermagf(x: *const c_float, y: *const c_float) ->
     if x.is_null() || y.is_null() {
         return 0;
     }
-    // SAFETY: readable.
-    let (a, b) = unsafe { (*x, *y) };
-    let ax = a.to_bits() & 0x7fff_ffff;
-    let bx = b.to_bits() & 0x7fff_ffff;
+    // SAFETY: readable float objects.
+    let (a, b) = unsafe { (load_f32_bits(x), load_f32_bits(y)) };
+    i32::from((a & 0x7fff_ffff) <= (b & 0x7fff_ffff))
+}
+
+/// Pre-C23 `totalorder` — by-value ABI (`compat_totalorder`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn compat_totalorder(x: c_double, y: c_double) -> c_int {
+    i32::from(totalorder_key_f64(x.to_bits()) <= totalorder_key_f64(y.to_bits()))
+}
+
+/// Pre-C23 `totalorderf`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn compat_totalorderf(x: c_float, y: c_float) -> c_int {
+    i32::from(totalorder_key_f32(x.to_bits()) <= totalorder_key_f32(y.to_bits()))
+}
+
+/// Pre-C23 `totalordermag`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn compat_totalordermag(x: c_double, y: c_double) -> c_int {
+    let ax = x.to_bits() & 0x7fff_ffff_ffff_ffff;
+    let bx = y.to_bits() & 0x7fff_ffff_ffff_ffff;
+    i32::from(ax <= bx)
+}
+
+/// Pre-C23 `totalordermagf`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn compat_totalordermagf(x: c_float, y: c_float) -> c_int {
+    let ax = x.to_bits() & 0x7fff_ffff;
+    let bx = y.to_bits() & 0x7fff_ffff;
     i32::from(ax <= bx)
 }
 
@@ -833,11 +1400,15 @@ fn fromfp_in_range_signed(rx: c_double, width: u32) -> bool {
 }
 
 fn fromfp_in_range_unsigned(rx: c_double, width: u32) -> bool {
-    if width == 0 || !rx.is_finite() || rx.is_sign_negative() {
+    if width == 0 || !rx.is_finite() {
         return false;
     }
+    // ±0 is in range for any positive width (glibc `ufromfp(-0, …)`).
     if rx == 0.0 {
         return true;
+    }
+    if rx.is_sign_negative() {
+        return false;
     }
     crate::math::ilogb(rx) <= width as i32 - 1
 }
@@ -851,6 +1422,74 @@ pub extern "C" fn fromfp(x: c_double, round: c_int, width: c_uint) -> c_double {
         return fromfp_domain_f64();
     }
     rx
+}
+
+/// Pre-C23 `fromfp` — returns `intmax_t`, width capped at 64 (glibc `compat_fromfp.h`).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn compat_fromfp(x: c_double, round: c_int, width: c_uint) -> i64 {
+    purelibc_core::mathl::compat_fromfp_f64(
+        x,
+        purelibc_core::mathl::FromFpRound::from_c_int(round),
+        width,
+        false,
+    )
+}
+
+/// Pre-C23 `ufromfp` — returns `uintmax_t`, width capped at 64.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn compat_ufromfp(x: c_double, round: c_int, width: c_uint) -> u64 {
+    purelibc_core::mathl::compat_ufromfp_f64(
+        x,
+        purelibc_core::mathl::FromFpRound::from_c_int(round),
+        width,
+        false,
+    )
+}
+
+/// Pre-C23 `fromfpx` (`intmax_t`, raises inexact).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn compat_fromfpx(x: c_double, round: c_int, width: c_uint) -> i64 {
+    purelibc_core::mathl::compat_fromfp_f64(
+        x,
+        purelibc_core::mathl::FromFpRound::from_c_int(round),
+        width,
+        true,
+    )
+}
+
+/// Pre-C23 `ufromfpx` (`uintmax_t`, raises inexact).
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn compat_ufromfpx(x: c_double, round: c_int, width: c_uint) -> u64 {
+    purelibc_core::mathl::compat_ufromfp_f64(
+        x,
+        purelibc_core::mathl::FromFpRound::from_c_int(round),
+        width,
+        true,
+    )
+}
+
+/// Pre-C23 float `fromfpf` → `intmax_t`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn compat_fromfpf_alias(x: c_float, round: c_int, width: c_uint) -> i64 {
+    compat_fromfp(f64::from(x), round, width)
+}
+
+/// Pre-C23 float `ufromfpf` → `uintmax_t`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn compat_ufromfpf_alias(x: c_float, round: c_int, width: c_uint) -> u64 {
+    compat_ufromfp(f64::from(x), round, width)
+}
+
+/// Pre-C23 float `fromfpxf`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn compat_fromfpxf_alias(x: c_float, round: c_int, width: c_uint) -> i64 {
+    compat_fromfpx(f64::from(x), round, width)
+}
+
+/// Pre-C23 float `ufromfpxf`.
+#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
+pub extern "C" fn compat_ufromfpxf_alias(x: c_float, round: c_int, width: c_uint) -> u64 {
+    compat_ufromfpx(f64::from(x), round, width)
 }
 
 /// Single-precision `fromfpf`.
@@ -1053,74 +1692,156 @@ c_function_alias! {
     "totalordermagf32" => totalordermagf,
     "totalordermagf32x" => totalordermag,
     "totalordermagf64" => totalordermag,
-    // Pre-C23 / SHLIB_COMPAT entry points used by `libm-test-compat_*`.
-    // `*f64x` / `*f128` / `*l` payload and fromfp need binary128 bodies in arch.
-    "compat_fromfp" => fromfp,
-    "compat_fromfpf" => fromfpf,
-    "compat_fromfpf32" => fromfpf,
-    "compat_fromfpf32x" => fromfp,
-    "compat_fromfpf64" => fromfp,
-    "compat_fromfpx" => fromfpx,
-    "compat_fromfpxf" => fromfpxf,
-    "compat_fromfpxf32" => fromfpxf,
-    "compat_fromfpxf32x" => fromfpx,
-    "compat_fromfpxf64" => fromfpx,
-    "compat_ufromfp" => ufromfp,
-    "compat_ufromfpf" => ufromfpf,
-    "compat_ufromfpf32" => ufromfpf,
-    "compat_ufromfpf32x" => ufromfp,
-    "compat_ufromfpf64" => ufromfp,
-    "compat_ufromfpx" => ufromfpx,
-    "compat_ufromfpxf" => ufromfpxf,
-    "compat_ufromfpxf32" => ufromfpxf,
-    "compat_ufromfpxf32x" => ufromfpx,
-    "compat_ufromfpxf64" => ufromfpx,
-    "compat_totalorder" => totalorder,
-    "compat_totalorderf" => totalorderf,
-    "compat_totalorderf32" => totalorderf,
-    "compat_totalorderf32x" => totalorder,
-    "compat_totalorderf64" => totalorder,
-    "compat_totalordermag" => totalordermag,
-    "compat_totalordermagf" => totalordermagf,
-    "compat_totalordermagf32" => totalordermagf,
-    "compat_totalordermagf32x" => totalordermag,
-    "compat_totalordermagf64" => totalordermag,
+    // Pre-C23 / SHLIB_COMPAT entry points (`INTMAX_WIDTH` cap).
+    "compat_fromfpf" => compat_fromfpf_alias,
+    "compat_fromfpf32" => compat_fromfpf_alias,
+    "compat_fromfpf32x" => compat_fromfp,
+    "compat_fromfpf64" => compat_fromfp,
+    "compat_fromfpxf" => compat_fromfpxf_alias,
+    "compat_fromfpxf32" => compat_fromfpxf_alias,
+    "compat_fromfpxf32x" => compat_fromfpx,
+    "compat_fromfpxf64" => compat_fromfpx,
+    "compat_ufromfpf" => compat_ufromfpf_alias,
+    "compat_ufromfpf32" => compat_ufromfpf_alias,
+    "compat_ufromfpf32x" => compat_ufromfp,
+    "compat_ufromfpf64" => compat_ufromfp,
+    "compat_ufromfpxf" => compat_ufromfpxf_alias,
+    "compat_ufromfpxf32" => compat_ufromfpxf_alias,
+    "compat_ufromfpxf32x" => compat_ufromfpx,
+    "compat_ufromfpxf64" => compat_ufromfpx,
+    "compat_totalorderf32" => compat_totalorderf,
+    "compat_totalorderf32x" => compat_totalorder,
+    "compat_totalorderf64" => compat_totalorder,
+    "compat_totalordermagf32" => compat_totalordermagf,
+    "compat_totalordermagf32x" => compat_totalordermag,
+    "compat_totalordermagf64" => compat_totalordermag,
 }
 
-/// Narrowing multiply (`fmul`).
-#[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
-pub extern "C" fn fmul(x: c_double, y: c_double) -> c_float {
-    (x * y) as c_float
+fn f64_addsub_mode(x: c_double, y: c_double, is_sub: bool) -> c_double {
+    use purelibc_core::math::{RoundMode, fp128_narrow_f64_mode};
+    use purelibc_core::mathl::{self, Fp128, Kind};
+
+    if let Some(nan) = narrow_snan_f32(&[x, y]) {
+        return f64::from(nan);
+    }
+    let mode = crate::fenv::current_round_mode();
+    let a = Fp128::from_f64(x);
+    let b = Fp128::from_f64(y);
+    let (ea, eb) = if is_sub { (a, b.neg()) } else { (a, b) };
+    if ea.kind == Kind::Zero && eb.kind == Kind::Zero {
+        let neg = if ea.neg == eb.neg {
+            ea.neg
+        } else {
+            matches!(mode, RoundMode::Downward)
+        };
+        return if neg { -0.0 } else { 0.0 };
+    }
+    let r = mathl::add(ea, eb);
+    raise_if_invalid_nan_f128(ea, eb, r);
+    if r.kind == Kind::Zero && ea.neg != eb.neg {
+        return if matches!(mode, RoundMode::Downward) {
+            -0.0
+        } else {
+            0.0
+        };
+    }
+    // Far addend below 1 ULP of binary64: preserve sticky for directed modes.
+    let sticky = ea.kind == Kind::Normal
+        && eb.kind == Kind::Normal
+        && (ea.exp - eb.exp).unsigned_abs() > 60;
+    let opposite = sticky && ea.neg != eb.neg;
+    if opposite {
+        let toward_zero = matches!(mode, RoundMode::TowardZero)
+            || (matches!(mode, RoundMode::Downward) && !r.neg)
+            || (matches!(mode, RoundMode::Upward) && r.neg);
+        if toward_zero {
+            let truncated = fp128_narrow_f64_mode(r, false, mode);
+            let back = Fp128::from_f64(truncated);
+            let exact = r.kind == Kind::Normal
+                && back.kind == Kind::Normal
+                && back.neg == r.neg
+                && back.exp == r.exp
+                && back.mant == r.mant;
+            if exact {
+                return core_math::nextafter(truncated, 0.0);
+            }
+            return truncated;
+        }
+        return fp128_narrow_f64_mode(r, false, mode);
+    }
+    fp128_narrow_f64_mode(r, sticky && ea.neg == eb.neg, mode)
 }
 
-/// Double-width add returning `double` (`f64add`).
+/// Same-format add returning `double` (`f64add` / `f32xadd`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn f64add(x: c_double, y: c_double) -> c_double {
-    x + y
+    f64_addsub_mode(x, y, false)
 }
 
-/// Double-width subtract (`f64sub`).
+/// Same-format subtract (`f64sub`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn f64sub(x: c_double, y: c_double) -> c_double {
-    x - y
+    f64_addsub_mode(x, y, true)
 }
 
-/// Double-width multiply (`f64mul`).
+/// Same-format multiply (`f64mul`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn f64mul(x: c_double, y: c_double) -> c_double {
-    x * y
+    use purelibc_core::mathl::{self, Fp128};
+
+    if let Some(nan) = narrow_snan_f32(&[x, y]) {
+        return f64::from(nan);
+    }
+    let mode = crate::fenv::current_round_mode();
+    let a = Fp128::from_f64(x);
+    let b = Fp128::from_f64(y);
+    let r = mathl::mul_mode(a, b, mode);
+    raise_if_invalid_nan_f128(a, b, r);
+    core_math::fp128_narrow_f64_mode(r, false, mode)
 }
 
-/// Double-width divide (`f64div`).
+/// Same-format divide (`f64div`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn f64div(x: c_double, y: c_double) -> c_double {
-    x / y
+    use purelibc_core::mathl::{self, Fp128, Kind};
+
+    if let Some(nan) = narrow_snan_f32(&[x, y]) {
+        return f64::from(nan);
+    }
+    let mode = crate::fenv::current_round_mode();
+    let a = Fp128::from_f64(x);
+    let b = Fp128::from_f64(y);
+    if b.kind == Kind::Zero && a.kind == Kind::Normal {
+        purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
+        let neg = a.neg ^ b.neg;
+        let _ = core_math::fp_divbyzero_f64(neg);
+        return if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    let r = mathl::div(a, b);
+    raise_if_invalid_nan_f128(a, b, r);
+    core_math::fp128_narrow_f64_mode(r, false, mode)
 }
 
-/// Double-width fused multiply-add (`f64fma`).
+/// Same-format fused multiply-add (`f64fma` / `f32xfma`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn f64fma(x: c_double, y: c_double, z: c_double) -> c_double {
-    fma(x, y, z)
+    use purelibc_core::mathl::Fp128;
+
+    if let Some(nan) = narrow_snan_f32(&[x, y, z]) {
+        return f64::from(nan);
+    }
+    let mode = crate::fenv::current_round_mode();
+    // Exact `a*b+c` then one binary64 rounding (preserves tiny sticky / UF).
+    purelibc_core::mathl::fma_narrow_f64(
+        Fp128::from_f64(x),
+        Fp128::from_f64(y),
+        Fp128::from_f64(z),
+        mode,
+    )
 }
 
 /// Double-width square root (`f64sqrt`).

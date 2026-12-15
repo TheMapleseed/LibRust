@@ -591,14 +591,17 @@ step_special() {
             # allowlist in `testdata/abimiss-<arch>.txt` (never a gitignored
             # build dir / Docker volume, which could mask ABI regressions).
             lib="${name#check-abi-}"
+            # Prefer the harness build dir (`CARGO_TARGET_DIR`, e.g. the Docker
+            # volume) over `$ROOT/target/…`: a host-side stale archive mounted
+            # into the container can otherwise win and invent ABI regressions.
             archive=""
             for cand in \
+                "${CARGO_TARGET_DIR:+$CARGO_TARGET_DIR/release/libpurelibc_c.a}" \
                 "$BUILD/libpurelibc_c.a" \
                 "$ROOT/target/${PURELIBC_TARGET:-}/release/libpurelibc_c.a" \
-                "$CARGO_TARGET_DIR/release/libpurelibc_c.a" \
                 "$ROOT/target/release/libpurelibc_c.a"
             do
-                if [ -f "$cand" ]; then
+                if [ -n "$cand" ] && [ -f "$cand" ]; then
                     archive="$cand"
                     break
                 fi

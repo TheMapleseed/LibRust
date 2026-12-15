@@ -76,51 +76,90 @@ pub fn fp_invalid_f32(x: f32) -> f32 {
 }
 
 /// Triggers runtime `FE_DIVBYZERO` and returns signed infinity (`f64`).
+///
+/// Also sets `errno = ERANGE` (glibc pole / divide-by-zero range error).
 #[cold]
 #[inline(never)]
 pub fn fp_divbyzero_f64(neg: bool) -> f64 {
+    crate::errno::set_errno(crate::errno::ERANGE);
     let n = core::hint::black_box(if neg { -1.0_f64 } else { 1.0_f64 });
     core::hint::black_box(n / core::hint::black_box(0.0_f64))
 }
 
 /// Triggers runtime `FE_DIVBYZERO` and returns signed infinity (`f32`).
+///
+/// Also sets `errno = ERANGE` (glibc pole / divide-by-zero range error).
 #[cold]
 #[inline(never)]
 pub fn fp_divbyzero_f32(neg: bool) -> f32 {
+    crate::errno::set_errno(crate::errno::ERANGE);
     let n = core::hint::black_box(if neg { -1.0_f32 } else { 1.0_f32 });
     core::hint::black_box(n / core::hint::black_box(0.0_f32))
 }
 
 /// Triggers runtime `FE_OVERFLOW | FE_INEXACT` respecting active rounding mode (`f64`).
+///
+/// Also sets `errno = ERANGE` (glibc libm range error).
 #[cold]
 #[inline(never)]
 pub fn fp_overflow_f64(neg: bool) -> f64 {
+    crate::errno::set_errno(crate::errno::ERANGE);
     let big = core::hint::black_box(if neg { -1e300_f64 } else { 1e300_f64 });
     core::hint::black_box(big * core::hint::black_box(1e300_f64))
 }
 
 /// Triggers runtime `FE_OVERFLOW | FE_INEXACT` respecting active rounding mode (`f32`).
+///
+/// Also sets `errno = ERANGE` (glibc libm range error).
 #[cold]
 #[inline(never)]
 pub fn fp_overflow_f32(neg: bool) -> f32 {
+    crate::errno::set_errno(crate::errno::ERANGE);
     let big = core::hint::black_box(if neg { -1e30_f32 } else { 1e30_f32 });
     core::hint::black_box(big * core::hint::black_box(1e30_f32))
 }
 
 /// Triggers runtime `FE_UNDERFLOW | FE_INEXACT` respecting active rounding mode (`f64`).
+///
+/// Also sets `errno = ERANGE` (glibc libm range error).
 #[cold]
 #[inline(never)]
 pub fn fp_underflow_f64(neg: bool) -> f64 {
+    crate::errno::set_errno(crate::errno::ERANGE);
     let tiny = core::hint::black_box(if neg { -1e-300_f64 } else { 1e-300_f64 });
     core::hint::black_box(tiny * core::hint::black_box(1e-300_f64))
 }
 
 /// Triggers runtime `FE_UNDERFLOW | FE_INEXACT` respecting active rounding mode (`f32`).
+///
+/// Also sets `errno = ERANGE` (glibc libm range error).
 #[cold]
 #[inline(never)]
 pub fn fp_underflow_f32(neg: bool) -> f32 {
+    crate::errno::set_errno(crate::errno::ERANGE);
     let tiny = core::hint::black_box(if neg { -1e-30_f32 } else { 1e-30_f32 });
     core::hint::black_box(tiny * core::hint::black_box(1e-30_f32))
+}
+
+/// Raises `FE_UNDERFLOW | FE_INEXACT` without writing `errno`.
+///
+/// Used when tininess-before-rounding fires but the rounded result is still a
+/// normal (glibc `fma` leaves `errno` unchanged in that case).
+#[cold]
+#[inline(never)]
+pub fn raise_underflow_inexact_f64_no_errno(neg: bool) {
+    let saved = crate::errno::get_errno();
+    let _ = fp_underflow_f64(neg);
+    crate::errno::set_errno(saved);
+}
+
+/// Raises `FE_UNDERFLOW | FE_INEXACT` without writing `errno` (`f32`).
+#[cold]
+#[inline(never)]
+pub fn raise_underflow_inexact_f32_no_errno(neg: bool) {
+    let saved = crate::errno::get_errno();
+    let _ = fp_underflow_f32(neg);
+    crate::errno::set_errno(saved);
 }
 
 /// Triggers runtime `FE_INEXACT` (`f64`).
@@ -317,10 +356,20 @@ pub fn f64_fmod(x: f64, y: f64) -> f64 {
     let mut ex = (ux >> 52) as i32;
     let mut ey = (uy >> 52) as i32;
 
-    if uy == 0 || uy > 0x7ff0_0000_0000_0000 || ex == 0x7ff {
+    // NaN operands: return a quiet NaN, no errno (glibc).
+    if uy > 0x7ff0_0000_0000_0000 || (ex == 0x7ff && ux > 0x7ff0_0000_0000_0000) {
         #[allow(
             clippy::eq_op,
-            reason = "raises FE_INVALID on 0/0 or inf/inf per IEEE 754"
+            reason = "propagates/quietens NaN via invalid-producing ops"
+        )]
+        return (x * y) / (x * y);
+    }
+    // Domain error: fmod(±Inf, y) or fmod(x, ±0) with non-NaN operands.
+    if uy == 0 || ex == 0x7ff {
+        crate::errno::set_errno(crate::errno::EDOM);
+        #[allow(
+            clippy::eq_op,
+            reason = "raises FE_INVALID on 0/0 or Inf/finite per IEEE 754"
         )]
         return (x * y) / (x * y);
     }
@@ -392,10 +441,18 @@ pub fn f32_fmod(x: f32, y: f32) -> f32 {
     let mut ex = (ux >> 23) as i32;
     let mut ey = (uy >> 23) as i32;
 
-    if uy == 0 || uy > 0x7f80_0000 || ex == 0xff {
+    if uy > 0x7f80_0000 || (ex == 0xff && ux > 0x7f80_0000) {
         #[allow(
             clippy::eq_op,
-            reason = "raises FE_INVALID on 0/0 or inf/inf per IEEE 754"
+            reason = "propagates/quietens NaN via invalid-producing ops"
+        )]
+        return (x * y) / (x * y);
+    }
+    if uy == 0 || ex == 0xff {
+        crate::errno::set_errno(crate::errno::EDOM);
+        #[allow(
+            clippy::eq_op,
+            reason = "raises FE_INVALID on 0/0 or Inf/finite per IEEE 754"
         )]
         return (x * y) / (x * y);
     }
@@ -606,6 +663,9 @@ pub fn scalbnf(x: c_float, n: c_int) -> c_float {
 
 /// Safe `frexp(x)` returning `(mantissa, exp)`.
 pub fn frexp_pair(x: c_double) -> (c_double, c_int) {
+    if is_signaling_f64(x) {
+        return (fp_invalid_f64(x), 0);
+    }
     let bits = x.to_bits();
     let ee = ((bits >> 52) & 0x7ff) as i32;
     if ee == 0 {
@@ -631,6 +691,9 @@ pub fn frexp_pair(x: c_double) -> (c_double, c_int) {
 
 /// Safe `frexpf(x)` returning `(mantissa, exp)`.
 pub fn frexpf_pair(x: c_float) -> (c_float, c_int) {
+    if is_signaling_f32(x) {
+        return (fp_invalid_f32(x), 0);
+    }
     let bits = x.to_bits();
     let ee = ((bits >> 23) & 0xff) as i32;
     if ee == 0 {
@@ -650,6 +713,10 @@ pub fn frexpf_pair(x: c_float) -> (c_float, c_int) {
 
 /// Safe `modf(x)` returning `(frac, int)`.
 pub fn modf_pair(x: c_double) -> (c_double, c_double) {
+    if is_signaling_f64(x) {
+        let q = fp_invalid_f64(x);
+        return (q, q);
+    }
     if x.is_nan() || x.is_infinite() {
         return (if x.is_nan() { x } else { f64_copysign(0.0, x) }, x);
     }
@@ -681,11 +748,13 @@ const FP_ILOGBNAN: c_int = i32::MAX;
 pub fn ilogb(x: c_double) -> c_int {
     let bits = x.to_bits() & !(1u64 << 63);
     if bits == 0 {
+        crate::errno::set_errno(crate::errno::EDOM);
         raise_invalid();
         return FP_ILOGB0;
     }
     let e = (bits >> 52) as i32;
     if e == 0x7ff {
+        crate::errno::set_errno(crate::errno::EDOM);
         raise_invalid();
         return if (bits & 0x000f_ffff_ffff_ffff) != 0 {
             FP_ILOGBNAN
@@ -703,11 +772,13 @@ pub fn ilogb(x: c_double) -> c_int {
 pub fn ilogbf(x: c_float) -> c_int {
     let bits = x.to_bits() & !(1u32 << 31);
     if bits == 0 {
+        crate::errno::set_errno(crate::errno::EDOM);
         raise_invalid();
         return FP_ILOGB0;
     }
     let e = (bits >> 23) as i32;
     if e == 0xff {
+        crate::errno::set_errno(crate::errno::EDOM);
         raise_invalid();
         return if (bits & 0x007f_ffff) != 0 {
             FP_ILOGBNAN
@@ -723,6 +794,9 @@ pub fn ilogbf(x: c_float) -> c_int {
 
 /// Unbiased exponent of `x` (`logb`).
 pub fn logb(x: c_double) -> c_double {
+    if is_signaling_f64(x) {
+        return fp_invalid_f64(x);
+    }
     if !x.is_finite() {
         return x * x;
     }
@@ -734,6 +808,9 @@ pub fn logb(x: c_double) -> c_double {
 
 /// Unbiased exponent of `x` (`logbf`).
 pub fn logbf(x: c_float) -> c_float {
+    if is_signaling_f32(x) {
+        return fp_invalid_f32(x);
+    }
     if !x.is_finite() {
         return x * x;
     }
@@ -811,7 +888,13 @@ pub fn remainderf(x: c_float, y: c_float) -> c_float {
 pub fn nan_f64_from_bytes(tag: Option<&[u8]>) -> c_double {
     let payload = match tag {
         Some(b) if !b.is_empty() => {
-            crate::strtol::parse_u64_slice(b, 0, false).value & 0x0007_ffff_ffff_ffff
+            let p = crate::strtol::parse_u64_slice(b, 0, false);
+            // Entire tag must be a valid integer (`nan("123)")` → default qNaN).
+            if p.consumed == b.len() {
+                p.value & 0x0007_ffff_ffff_ffff
+            } else {
+                0
+            }
         }
         _ => 0,
     };
@@ -822,7 +905,12 @@ pub fn nan_f64_from_bytes(tag: Option<&[u8]>) -> c_double {
 pub fn nan_f32_from_bytes(tag: Option<&[u8]>) -> c_float {
     let payload = match tag {
         Some(b) if !b.is_empty() => {
-            (crate::strtol::parse_u64_slice(b, 0, false).value as u32) & 0x003f_ffff
+            let p = crate::strtol::parse_u64_slice(b, 0, false);
+            if p.consumed == b.len() {
+                (p.value as u32) & 0x003f_ffff
+            } else {
+                0
+            }
         }
         _ => 0,
     };
@@ -1117,10 +1205,25 @@ fn kernel_tan(mut x: f64, mut y: f64, iy: i32) -> f64 {
     }
 }
 
+/// Quiet NaN → pass through; signaling NaN / ±Inf → `FE_INVALID`.
+#[inline]
+fn trig_nonfinite_f64(x: f64) -> f64 {
+    if x.is_nan() {
+        if is_signaling_f64(x) {
+            fp_invalid_f64(x)
+        } else {
+            x
+        }
+    } else {
+        // ±Inf
+        fp_invalid_f64(x)
+    }
+}
+
 /// Sine (`sin`).
 pub fn sin(x: c_double) -> c_double {
     if !x.is_finite() {
-        return fp_invalid_f64(x);
+        return trig_nonfinite_f64(x);
     }
     let ax = f64_abs(x);
     if ax < p2(-27) {
@@ -1147,7 +1250,7 @@ pub fn sin(x: c_double) -> c_double {
 /// Cosine (`cos`).
 pub fn cos(x: c_double) -> c_double {
     if !x.is_finite() {
-        return fp_invalid_f64(x);
+        return trig_nonfinite_f64(x);
     }
     let ax = f64_abs(x);
     if ax < p2(-27) {
@@ -1171,7 +1274,7 @@ pub fn cos(x: c_double) -> c_double {
 /// Tangent (`tan`).
 pub fn tan(x: c_double) -> c_double {
     if !x.is_finite() {
-        return fp_invalid_f64(x);
+        return trig_nonfinite_f64(x);
     }
     let ax = f64_abs(x);
     if ax < p2(-27) {
@@ -1193,7 +1296,7 @@ pub fn tan(x: c_double) -> c_double {
 /// Simultaneous `(sin(x), cos(x))` (`sincos`).
 pub fn sincos_pair(x: c_double) -> (c_double, c_double) {
     if !x.is_finite() {
-        let v = fp_invalid_f64(x);
+        let v = trig_nonfinite_f64(x);
         return (v, v);
     }
     let ax = f64_abs(x);
@@ -1542,8 +1645,24 @@ pub fn fp128_narrow_f64_mode(r: crate::mathl::Fp128, extra_sticky: bool, mode: R
                 mode,
             );
             if o.overflow {
-                crate::errno::set_errno(crate::errno::ERANGE);
-                return fp_overflow_f64(r.neg);
+                match o.value {
+                    crate::fpconv::Value::Inf => {
+                        // True overflow to ±∞: `FE_OVERFLOW` + `ERANGE`.
+                        return fp_overflow_f64(r.neg);
+                    }
+                    crate::fpconv::Value::Finite { sig, exp2 } => {
+                        // Directed saturation to ±max: `FE_OVERFLOW` without
+                        // changing errno (glibc `tgamma_downward` tinies).
+                        let saved = crate::errno::get_errno();
+                        let _ = fp_overflow_f64(r.neg);
+                        crate::errno::set_errno(saved);
+                        let mag = scalbn(sig as u64 as f64, exp2);
+                        return if o.neg { -mag } else { mag };
+                    }
+                    crate::fpconv::Value::Zero => {
+                        return fp_overflow_f64(r.neg);
+                    }
+                }
             }
             let mag = match o.value {
                 crate::fpconv::Value::Zero => {
@@ -2160,6 +2279,11 @@ pub fn cosh_mode(x: c_double, mode: RoundMode) -> c_double {
 
 /// Hyperbolic tangent (`tanh`).
 pub fn tanh(x: c_double) -> c_double {
+    tanh_mode(x, RoundMode::ToNearest)
+}
+
+/// Hyperbolic tangent under `mode` (binary128 mid-range + mode-aware narrow).
+pub fn tanh_mode(x: c_double, mode: RoundMode) -> c_double {
     if x.is_nan() {
         return x + x;
     }
@@ -2167,11 +2291,30 @@ pub fn tanh(x: c_double) -> c_double {
         return x;
     }
     let ax = f64_abs(x);
-    if ax < p2(-27) {
-        if ax < p2(-200) {
-            return tiny_step(x, x > 0.0);
+    // `|tanh(x)| < |x|`; once `x³/3` is lost against `x`, directed modes must
+    // still step one ULP toward zero (glibc `tanh_downward(0x1p-100)`).
+    if ax < p2(-53) {
+        let keep_x = matches!(
+            (mode, x > 0.0),
+            (RoundMode::ToNearest, _)
+                | (RoundMode::Upward, true)
+                | (RoundMode::Downward, false)
+        );
+        if keep_x {
+            if ax < f64::MIN_POSITIVE {
+                let _ = fp_underflow_f64(x < 0.0);
+            } else {
+                raise_inexact_f64();
+            }
+            return x;
         }
-        return x - x * (x * x * (1.0 / 3.0));
+        return tiny_step(x, x > 0.0);
+    }
+    if ax < p2(-27) {
+        let xf = crate::mathl::Fp128::from_f64(x);
+        let x3 = crate::mathl::mul(crate::mathl::mul(xf, xf), xf);
+        let r = crate::mathl::sub(xf, crate::mathl::div(x3, crate::mathl::Fp128::from_i64(3)));
+        return fp128_narrow_f64_mode(r, true, mode);
     }
     if ax > 22.0 {
         let one = f64_copysign(1.0, x);
@@ -2180,12 +2323,11 @@ pub fn tanh(x: c_double) -> c_double {
         }
         return one - f64_copysign(core::hint::black_box(p2(-60)), x);
     }
-    if ax >= 1.0 {
-        let t = expm1(2.0 * ax);
-        return f64_copysign(1.0 - 2.0 / (t + 2.0), x);
-    }
-    let t = expm1(-2.0 * ax);
-    f64_copysign(-t / (t + 2.0), x)
+    fp128_narrow_f64_mode(
+        crate::mathl::tanh(crate::mathl::Fp128::from_f64(x)),
+        false,
+        mode,
+    )
 }
 
 /// Euclidean norm `sqrt(x^2 + y^2)` (`hypot`).
@@ -2286,18 +2428,21 @@ pub fn f64_scalb(x: c_double, fn_val: c_double) -> c_double {
     if !fn_val.is_finite() {
         if fn_val > 0.0 {
             return if x == 0.0 {
+                crate::errno::set_errno(crate::errno::EDOM);
                 fp_invalid_f64(x)
             } else {
                 f64_copysign(f64::INFINITY, x)
             };
         }
         return if x.is_infinite() {
+            crate::errno::set_errno(crate::errno::EDOM);
             fp_invalid_f64(x)
         } else {
             f64_copysign(0.0, x)
         };
     }
     if f64_trunc(fn_val) != fn_val {
+        crate::errno::set_errno(crate::errno::EDOM);
         raise_inexact_f64();
         return fp_invalid_f64(0.0);
     }
@@ -2326,18 +2471,21 @@ pub fn f32_scalb(x: f32, fn_val: f32) -> f32 {
     if !fn_val.is_finite() {
         if fn_val > 0.0 {
             return if x == 0.0 {
+                crate::errno::set_errno(crate::errno::EDOM);
                 fp_invalid_f32(x)
             } else {
                 f32_copysign(f32::INFINITY, x)
             };
         }
         return if x.is_infinite() {
+            crate::errno::set_errno(crate::errno::EDOM);
             fp_invalid_f32(x)
         } else {
             f32_copysign(0.0, x)
         };
     }
     if f32_trunc(fn_val) != fn_val {
+        crate::errno::set_errno(crate::errno::EDOM);
         raise_inexact_f32();
         return fp_invalid_f32(0.0);
     }
@@ -2783,6 +2931,7 @@ pub fn f32_fdim(x: f32, y: f32) -> f32 {
 /// IEEE-754 / TS 18661-1 `fmax(x, y)`.
 ///
 /// Signaling NaN → `FE_INVALID` + quiet NaN. Quiet NaN yields the other operand.
+/// Implemented without `f64::max` / `MAXSD` so `fmax(−0, +0)` is `+0` on x86.
 #[inline]
 pub fn f64_fmax(x: f64, y: f64) -> f64 {
     if is_signaling_f64(x) || is_signaling_f64(y) {
@@ -2794,12 +2943,18 @@ pub fn f64_fmax(x: f64, y: f64) -> f64 {
     if y.is_nan() {
         return x;
     }
-    if x == 0.0 && y == 0.0 {
-        if (x.to_bits() >> 63) == 0 { x } else { y }
-    } else if x >= y {
+    let xb = x.to_bits();
+    let yb = y.to_bits();
+    // Both ±0: `fmax(−0,−0)=−0`, otherwise +0.
+    if (xb | yb) << 1 == 0 {
+        return if (xb & yb) >> 63 != 0 { -0.0 } else { 0.0 };
+    }
+    if x > y {
         x
-    } else {
+    } else if y > x {
         y
+    } else {
+        x
     }
 }
 
@@ -2815,16 +2970,23 @@ pub fn f32_fmax(x: f32, y: f32) -> f32 {
     if y.is_nan() {
         return x;
     }
-    if x == 0.0 && y == 0.0 {
-        if (x.to_bits() >> 31) == 0 { x } else { y }
-    } else if x >= y {
+    let xb = x.to_bits();
+    let yb = y.to_bits();
+    if (xb | yb) << 1 == 0 {
+        return if (xb & yb) >> 31 != 0 { -0.0 } else { 0.0 };
+    }
+    if x > y {
         x
-    } else {
+    } else if y > x {
         y
+    } else {
+        x
     }
 }
 
 /// IEEE-754 / TS 18661-1 `fmin(x, y)`.
+///
+/// Avoid `f64::min` / `MINSD` so `fmin(+0, −0)` is `−0` on x86.
 #[inline]
 pub fn f64_fmin(x: f64, y: f64) -> f64 {
     if is_signaling_f64(x) || is_signaling_f64(y) {
@@ -2836,12 +2998,18 @@ pub fn f64_fmin(x: f64, y: f64) -> f64 {
     if y.is_nan() {
         return x;
     }
-    if x == 0.0 && y == 0.0 {
-        if (x.to_bits() >> 63) != 0 { x } else { y }
-    } else if x <= y {
+    let xb = x.to_bits();
+    let yb = y.to_bits();
+    // Both ±0: `fmin(+0,+0)=+0`, otherwise −0.
+    if (xb | yb) << 1 == 0 {
+        return if (xb | yb) >> 63 != 0 { -0.0 } else { 0.0 };
+    }
+    if x < y {
         x
-    } else {
+    } else if y < x {
         y
+    } else {
+        x
     }
 }
 
@@ -2857,12 +3025,17 @@ pub fn f32_fmin(x: f32, y: f32) -> f32 {
     if y.is_nan() {
         return x;
     }
-    if x == 0.0 && y == 0.0 {
-        if (x.to_bits() >> 31) != 0 { x } else { y }
-    } else if x <= y {
+    let xb = x.to_bits();
+    let yb = y.to_bits();
+    if (xb | yb) << 1 == 0 {
+        return if (xb | yb) >> 31 != 0 { -0.0 } else { 0.0 };
+    }
+    if x < y {
         x
-    } else {
+    } else if y < x {
         y
+    } else {
+        x
     }
 }
 
@@ -2872,6 +3045,7 @@ pub fn f64_remquo(x: f64, y: f64) -> (f64, c_int) {
         return (x + y, 0);
     }
     if x.is_infinite() || y == 0.0 {
+        crate::errno::set_errno(crate::errno::EDOM);
         return (fp_invalid_f64(x), 0);
     }
     if y.is_infinite() {
@@ -2880,9 +3054,12 @@ pub fn f64_remquo(x: f64, y: f64) -> (f64, c_int) {
     let sx = (x.to_bits() >> 63) != 0;
     let sy = (y.to_bits() >> 63) != 0;
     let ax = f64_abs(x);
-    let mut ay = f64_abs(y);
+    let ay = f64_abs(y);
     let mut q: u32 = 0;
-    let mut r = if ay < f64::from_bits(0x7fc0_0000_0000_0000) {
+    // Avoid `8*ay` overflow/underflow: only use the octet reduction when it is
+    // exact and finite. Otherwise fall back to a direct compare/subtract path.
+    let ey = ((ay.to_bits() >> 52) & 0x7ff) as i32;
+    let mut r = if ey != 0 && ey < 0x7ff - 3 {
         let rem8 = f64_fmod(ax, 8.0 * ay);
         let mut cur = rem8;
         if cur >= 4.0 * ay {
@@ -2898,7 +3075,21 @@ pub fn f64_remquo(x: f64, y: f64) -> (f64, c_int) {
             q |= 1;
         }
         cur
-    } else if ax >= ay {
+    } else if ax == ay {
+        // Exact multiple: rem 0, quotient ±1 (sign applied later).
+        q = 1;
+        0.0
+    } else if ax < ay {
+        ax
+    } else if ey == 0 {
+        // Subnormal divisor: every finite value is an integer multiple of
+        // `min_subnorm`, so rem is exact via bit-level `fmod`. Huge ratios
+        // leave the low quotient bits unspecified in POSIX; glibc expects 0.
+        let rem = f64_fmod(ax, ay);
+        q = 0;
+        rem
+    } else {
+        // Huge divisor (|y| >= 2^1020): at most a couple of subtracts.
         let mut cur = ax - ay;
         q = 1;
         if cur >= ay {
@@ -2906,16 +3097,25 @@ pub fn f64_remquo(x: f64, y: f64) -> (f64, c_int) {
             q = 2;
         }
         cur
-    } else {
-        ax
     };
-    ay *= 0.5;
-    if r > ay || (r == ay && (q & 1) != 0) {
-        r -= 2.0 * ay;
-        q = q.wrapping_add(1);
+    // Round remainder to nearest even quotient without `ay/2` underflowing
+    // when `ay` is a tiny subnormal (`ay *= 0.5` would raise FE_UNDERFLOW).
+    if r != 0.0 {
+        let twice_r = r + r;
+        if twice_r > ay || (twice_r == ay && (q & 1) != 0) {
+            r -= ay;
+            q = q.wrapping_add(1);
+        }
     }
     let quo = ((q & 0x7f) as i32) * if sx ^ sy { -1 } else { 1 };
-    let res = if sx { -r } else { r };
+    // Exact zero remainder takes the sign of `x` (IEEE remainder / glibc remquo).
+    let res = if r == 0.0 {
+        f64_copysign(0.0, x)
+    } else if sx {
+        -r
+    } else {
+        r
+    };
     (res, quo)
 }
 
@@ -2925,6 +3125,7 @@ pub fn f32_remquo(x: f32, y: f32) -> (f32, c_int) {
         return (x + y, 0);
     }
     if x.is_infinite() || y == 0.0 {
+        crate::errno::set_errno(crate::errno::EDOM);
         return (fp_invalid_f32(x), 0);
     }
     if y.is_infinite() {
@@ -2933,9 +3134,10 @@ pub fn f32_remquo(x: f32, y: f32) -> (f32, c_int) {
     let sx = (x.to_bits() >> 31) != 0;
     let sy = (y.to_bits() >> 31) != 0;
     let ax = f32_abs(x);
-    let mut ay = f32_abs(y);
+    let ay = f32_abs(y);
     let mut q: u32 = 0;
-    let mut r = if ay < f32::from_bits(0x7e00_0000) {
+    let ey = ((ay.to_bits() >> 23) & 0xff) as i32;
+    let mut r = if ey != 0 && ey < 0xff - 3 {
         let rem8 = f32_fmod(ax, 8.0 * ay);
         let mut cur = rem8;
         if cur >= 4.0 * ay {
@@ -2951,7 +3153,16 @@ pub fn f32_remquo(x: f32, y: f32) -> (f32, c_int) {
             q |= 1;
         }
         cur
-    } else if ax >= ay {
+    } else if ax == ay {
+        q = 1;
+        0.0
+    } else if ax < ay {
+        ax
+    } else if ey == 0 {
+        let rem = f32_fmod(ax, ay);
+        q = 0;
+        rem
+    } else {
         let mut cur = ax - ay;
         q = 1;
         if cur >= ay {
@@ -2959,16 +3170,22 @@ pub fn f32_remquo(x: f32, y: f32) -> (f32, c_int) {
             q = 2;
         }
         cur
-    } else {
-        ax
     };
-    ay *= 0.5;
-    if r > ay || (r == ay && (q & 1) != 0) {
-        r -= 2.0 * ay;
-        q = q.wrapping_add(1);
+    if r != 0.0 {
+        let twice_r = r + r;
+        if twice_r > ay || (twice_r == ay && (q & 1) != 0) {
+            r -= ay;
+            q = q.wrapping_add(1);
+        }
     }
     let quo = ((q & 0x7f) as i32) * if sx ^ sy { -1 } else { 1 };
-    let res = if sx { -r } else { r };
+    let res = if r == 0.0 {
+        f32_copysign(0.0, x)
+    } else if sx {
+        -r
+    } else {
+        r
+    };
     (res, quo)
 }
 
@@ -3011,11 +3228,45 @@ pub fn f64_fma(a: f64, b: f64, c: f64) -> f64 {
 
 /// Exact IEEE-754 fused multiply-add `a * b + c` (`fma`) honoring explicit `RoundMode`.
 pub fn f64_fma_mode(a: f64, b: f64, c: f64, mode: RoundMode) -> f64 {
-    if a.is_nan() || b.is_nan() || c.is_nan() {
-        return a * b + c;
+    // Quiet NaNs without evaluating `a*b` (MAX*MAX+qNaN must not raise OF).
+    if is_signaling_f64(a) || is_signaling_f64(b) || is_signaling_f64(c) {
+        let nan = if a.is_nan() {
+            a
+        } else if b.is_nan() {
+            b
+        } else {
+            c
+        };
+        return fp_invalid_f64(nan);
+    }
+    // `Inf × 0 + x` is invalid for any `x` (including quiet NaN) — check before
+    // the quiet-NaN early returns (libc-test `fma(inf,0,nan)`).
+    if (a.is_infinite() && b == 0.0) || (b.is_infinite() && a == 0.0) {
+        let _ = fp_invalid_f64(a);
+        return f64::NAN;
+    }
+    if a.is_nan() {
+        return a + a;
+    }
+    if b.is_nan() {
+        return b + b;
+    }
+    if c.is_nan() {
+        return c + c;
     }
     if a.is_infinite() || b.is_infinite() || c.is_infinite() {
-        return a * b + c;
+        // `Inf×0` already handled above.
+        // Finite×finite + ±Inf is exactly ±Inf; do not evaluate `a*b` in f64
+        // (MAX*MAX overflows and would spuriously raise OF then Invalid with −Inf).
+        if c.is_infinite() && a.is_finite() && b.is_finite() {
+            return c;
+        }
+        let prod = a * b;
+        if prod.is_infinite() && c.is_infinite() && (prod.to_bits() >> 63) != (c.to_bits() >> 63) {
+            let _ = fp_invalid_f64(c);
+            return f64::NAN;
+        }
+        return prod + c;
     }
     if a == 0.0 || b == 0.0 {
         let prod_sign = ((a.to_bits() ^ b.to_bits()) >> 63) != 0;
@@ -3115,6 +3366,10 @@ fn encode_f64_round_mode(
     mode: RoundMode,
 ) -> f64 {
     let sbit = if sign { 1u64 << 63 } else { 0 };
+    // Soft `fma` matches glibc/libm: tininess before rounding on every arch
+    // (even when other ops use after-rounding on x86). Rounding up to
+    // min_normal still raises FE_UNDERFLOW but leaves errno unchanged.
+    let mut tiny_before = exp < -1022;
     if exp < -1022 {
         let shift = (-1022 - exp) as u32;
         if shift >= 128 {
@@ -3126,6 +3381,9 @@ fn encode_f64_round_mode(
         sticky |= (norm_hi & ((1u128 << shift) - 1)) != 0;
         norm_hi >>= shift;
         exp = -1023;
+    }
+    if exp == -1023 {
+        tiny_before = true;
     }
 
     let rem = norm_hi & ((1u128 << 75) - 1);
@@ -3153,10 +3411,17 @@ fn encode_f64_round_mode(
     if exp >= 1024 {
         return fp_overflow_f64(sign);
     }
-    if exp == -1023 {
-        if inexact {
+    if tiny_before && inexact {
+        if exp == -1023 {
             let _ = fp_underflow_f64(sign);
+            return f64::from_bits(sbit | (mant & ((1u64 << 52) - 1)));
         }
+        // Rounded up to a normal: UF+IX, errno unchanged (glibc fma).
+        raise_underflow_inexact_f64_no_errno(sign);
+        let ebits = ((exp + 1023) as u64) << 52;
+        return f64::from_bits(sbit | ebits | (mant & ((1u64 << 52) - 1)));
+    }
+    if exp == -1023 {
         return f64::from_bits(sbit | (mant & ((1u64 << 52) - 1)));
     }
     if inexact {
@@ -3173,14 +3438,42 @@ pub fn f32_fma(a: f32, b: f32, c: f32) -> f32 {
 
 /// Exact IEEE-754 single-precision fused multiply-add (`fmaf`) honoring explicit `RoundMode`.
 pub fn f32_fma_mode(a: f32, b: f32, c: f32, mode: RoundMode) -> f32 {
-    if a.is_nan()
-        || b.is_nan()
-        || c.is_nan()
-        || a.is_infinite()
-        || b.is_infinite()
-        || c.is_infinite()
-    {
-        return a * b + c;
+    if is_signaling_f32(a) || is_signaling_f32(b) || is_signaling_f32(c) {
+        let nan = if a.is_nan() {
+            a
+        } else if b.is_nan() {
+            b
+        } else {
+            c
+        };
+        return fp_invalid_f32(nan);
+    }
+    // `Inf × 0 + x` is invalid for any `x` (including quiet NaN).
+    if (a.is_infinite() && b == 0.0) || (b.is_infinite() && a == 0.0) {
+        let _ = fp_invalid_f32(a);
+        return f32::NAN;
+    }
+    if a.is_nan() {
+        return a + a;
+    }
+    if b.is_nan() {
+        return b + b;
+    }
+    if c.is_nan() {
+        return c + c;
+    }
+    if a.is_infinite() || b.is_infinite() || c.is_infinite() {
+        // `Inf×0` already handled above.
+        // Finite×finite + ±Inf is exactly ±Inf; skip `a*b` (avoids spurious OF).
+        if c.is_infinite() && a.is_finite() && b.is_finite() {
+            return c;
+        }
+        let prod = a * b;
+        if prod.is_infinite() && c.is_infinite() && (prod.to_bits() >> 31) != (c.to_bits() >> 31) {
+            let _ = fp_invalid_f32(c);
+            return f32::NAN;
+        }
+        return prod + c;
     }
     if a == 0.0 || b == 0.0 {
         let prod_sign = ((a.to_bits() ^ b.to_bits()) >> 31) != 0;
@@ -3266,6 +3559,9 @@ pub fn f32_fma_mode(a: f32, b: f32, c: f32, mode: RoundMode) -> f32 {
     res_m <<= lz;
     res_e -= lz as i32;
     let sbit = if res_sign { 1u32 << 31 } else { 0 };
+    // Soft `fmaf`: tininess before rounding (matches glibc); errno only when
+    // the rounded result is still subnormal.
+    let mut tiny_before = res_e < -126;
     if res_e < -126 {
         let shift = (-126 - res_e) as u32;
         if shift >= 128 {
@@ -3277,6 +3573,9 @@ pub fn f32_fma_mode(a: f32, b: f32, c: f32, mode: RoundMode) -> f32 {
         sticky |= (res_m & ((1u128 << shift) - 1)) != 0;
         res_m >>= shift;
         res_e = -127;
+    }
+    if res_e == -127 {
+        tiny_before = true;
     }
     let rem = res_m & ((1u128 << 104) - 1);
     let half = 1u128 << 103;
@@ -3302,10 +3601,17 @@ pub fn f32_fma_mode(a: f32, b: f32, c: f32, mode: RoundMode) -> f32 {
     if res_e >= 128 {
         return fp_overflow_f32(res_sign);
     }
-    if res_e == -127 {
-        if inexact {
+    if tiny_before && inexact {
+        if res_e == -127 {
             let _ = fp_underflow_f32(res_sign);
+            return f32::from_bits(sbit | (mant & ((1u32 << 23) - 1)));
         }
+        raise_underflow_inexact_f32_no_errno(res_sign);
+        return f32::from_bits(
+            sbit | (((res_e + 127) as u32) << 23) | (mant & ((1u32 << 23) - 1)),
+        );
+    }
+    if res_e == -127 {
         return f32::from_bits(sbit | (mant & ((1u32 << 23) - 1)));
     }
     if inexact {
@@ -3316,23 +3622,69 @@ pub fn f32_fma_mode(a: f32, b: f32, c: f32, mode: RoundMode) -> f32 {
 
 /// Cube root of `f64` (`cbrt`).
 pub fn f64_cbrt(x: f64) -> f64 {
+    if is_signaling_f64(x) {
+        return fp_invalid_f64(x);
+    }
     if x.is_nan() || x.is_infinite() || x == 0.0 {
         return x;
     }
     let sign = x.to_bits() & (1u64 << 63);
-    let mut ax = f64_abs(x);
-    let mut scale = 1.0_f64;
-    if ax < f64::from_bits(0x0010_0000_0000_0000) {
-        ax *= 18014398509481984.0; // 2^54
-        scale = 1.0 / 262144.0; // 2^-18
+    let ax = f64_abs(x);
+    // Reduce to mantissa in [1, 8) via integer exponent so Newton never sees
+    // subnormals or near-overflow values (avoids spurious FE_UNDERFLOW /
+    // FE_OVERFLOW on |x| near the ends of the binary64 range).
+    let bits = ax.to_bits();
+    let mut exp = ((bits >> 52) & 0x7ff) as i32;
+    let mut mant_bits = bits & ((1u64 << 52) - 1);
+    if exp == 0 {
+        // Subnormal: normalize.
+        let lz = mant_bits.leading_zeros() as i32 - 11;
+        mant_bits <<= lz as u32;
+        exp = 1 - lz;
+        mant_bits &= (1u64 << 52) - 1;
     }
-    let hx = (ax.to_bits() >> 32) as u32;
+    let unbiased = exp - 1023;
+    // Write exponent so mantissa*2^e ∈ [1, 8): e ≡ unbiased (mod 3), e in {0,1,2}.
+    let mut e_mod = unbiased.rem_euclid(3);
+    let exp_out = unbiased - e_mod;
+    let mut m = f64::from_bits((0x3ffu64 << 52) | mant_bits); // [1, 2)
+    while e_mod > 0 {
+        m *= 2.0;
+        e_mod -= 1;
+    }
+    // m ∈ [1, 8). Halley iteration for cbrt.
+    let hx = (m.to_bits() >> 32) as u32;
     let t_hi = hx / 3 + 715_094_163;
     let mut r = f64::from_bits(u64::from(t_hi) << 32);
-    for _ in 0..4 {
+    for _ in 0..6 {
         let r3 = r * r * r;
-        r *= (r3 + 2.0 * ax) / (2.0 * r3 + ax);
+        r *= (r3 + 2.0 * m) / (2.0 * r3 + m);
     }
+    // Perfect power-of-two cubes reduce to m==1 → cbrt must be exact 1
+    // (e.g. cbrt(8)=2, cbrt(2^-126)=2^-42) so directed f32 casts stay exact.
+    if m == 1.0 {
+        r = 1.0;
+    } else {
+        // ULP-correct so r^3 is the float on the correct side of m.
+        while r * r * r < m {
+            r = f64::from_bits(r.to_bits() + 1);
+        }
+        loop {
+            let prev = f64::from_bits(r.to_bits() - 1);
+            if prev * prev * prev >= m {
+                r = prev;
+            } else {
+                break;
+            }
+        }
+    }
+    // Scale by 2^(exp_out/3); exp_out is divisible by 3.
+    let scale_exp = exp_out / 3;
+    let scale = if scale_exp == 0 {
+        1.0
+    } else {
+        f64::from_bits(((1023 + scale_exp) as u64) << 52)
+    };
     f64::from_bits((r * scale).to_bits() | sign)
 }
 
@@ -3388,6 +3740,11 @@ pub fn f64_acosh_mode(x: f64, mode: RoundMode) -> f64 {
 
 /// Inverse hyperbolic tangent (`atanh`).
 pub fn f64_atanh(x: f64) -> f64 {
+    f64_atanh_mode(x, RoundMode::ToNearest)
+}
+
+/// `atanh` under an explicit rounding mode.
+pub fn f64_atanh_mode(x: f64, mode: RoundMode) -> f64 {
     let ax = f64_abs(x);
     if ax.is_nan() {
         return x + x;
@@ -3401,23 +3758,22 @@ pub fn f64_atanh(x: f64) -> f64 {
     if x == 0.0 {
         return x;
     }
-    if ax < p2(-28) {
-        if ax < p2(-200) {
-            return tiny_step(x, x < 0.0);
-        }
-        return x + (x * x * x) / 3.0;
-    }
-    let res = if ax < 0.5 {
-        let t = ax + ax;
-        0.5 * log1p(t + t * ax / (1.0 - ax))
-    } else {
-        0.5 * log1p((ax + ax) / (1.0 - ax))
-    };
-    f64_copysign(res, x)
+    // Binary128 evaluation, then mode-aware narrow (directed modes need the
+    // extra ULP from `x³/3` on tiny inputs).
+    fp128_narrow_f64_mode(
+        crate::mathl::atanh(crate::mathl::Fp128::from_f64(x)),
+        false,
+        mode,
+    )
 }
 
 /// Error function `erf(x)` computed via 127-bit intermediate arithmetic.
 pub fn f64_erf(x: f64) -> f64 {
+    f64_erf_mode(x, RoundMode::ToNearest)
+}
+
+/// `erf` under an explicit rounding mode (glibc directed-rounding ULP).
+pub fn f64_erf_mode(x: f64, mode: RoundMode) -> f64 {
     if x.is_nan() {
         return x + x;
     }
@@ -3431,11 +3787,20 @@ pub fn f64_erf(x: f64) -> f64 {
     if ax >= 6.0 {
         return f64_copysign(1.0, x) - f64_copysign(core::hint::black_box(p2(-60)), x);
     }
-    fp128_to_f64_checked(crate::mathl::erf(crate::mathl::Fp128::from_f64(x)))
+    fp128_narrow_f64_mode(
+        crate::mathl::erf(crate::mathl::Fp128::from_f64(x)),
+        false,
+        mode,
+    )
 }
 
 /// Complementary error function `erfc(x)` computed via 127-bit intermediate arithmetic.
 pub fn f64_erfc(x: f64) -> f64 {
+    f64_erfc_mode(x, RoundMode::ToNearest)
+}
+
+/// `erfc` under an explicit rounding mode.
+pub fn f64_erfc_mode(x: f64, mode: RoundMode) -> f64 {
     if x.is_nan() {
         return x + x;
     }
@@ -3451,15 +3816,46 @@ pub fn f64_erfc(x: f64) -> f64 {
     if x >= 27.5 {
         return fp_underflow_f64(false);
     }
+    // Tiny `|x|`: `1 − erf(x)` collapses to 1 in binary128; restore the
+    // directed ULP (`erfc_downward(tiny) → nextDown(1)`).
+    let ax = f64_abs(x);
+    if ax < p2(-60) {
+        if x > 0.0 {
+            return match mode {
+                RoundMode::Downward | RoundMode::TowardZero => tiny_step(1.0, true),
+                _ => {
+                    raise_inexact_f64();
+                    1.0
+                }
+            };
+        }
+        // erfc(−ε) = 1 + erf(ε) > 1
+        return match mode {
+            RoundMode::Upward => tiny_step(1.0, false),
+            RoundMode::Downward | RoundMode::TowardZero => {
+                raise_inexact_f64();
+                1.0
+            }
+            RoundMode::ToNearest => {
+                raise_inexact_f64();
+                1.0
+            }
+        };
+    }
     let r = crate::mathl::erfc(crate::mathl::Fp128::from_f64(x));
     if r.kind == crate::mathl::Kind::Zero {
         return fp_underflow_f64(false);
     }
-    fp128_to_f64_checked(r)
+    fp128_narrow_f64_mode(r, false, mode)
 }
 
 /// Natural log of `|Gamma(x)|` plus `signgam` (`lgamma_r`) via 127-bit intermediate arithmetic.
 pub fn f64_lgamma_r(x: f64) -> (f64, c_int) {
+    f64_lgamma_r_mode(x, RoundMode::ToNearest)
+}
+
+/// `lgamma_r` under an explicit rounding mode.
+pub fn f64_lgamma_r_mode(x: f64, mode: RoundMode) -> (f64, c_int) {
     if x.is_nan() {
         return (x + x, 1);
     }
@@ -3479,34 +3875,90 @@ pub fn f64_lgamma_r(x: f64) -> (f64, c_int) {
         return (fp_divbyzero_f64(false), 1);
     }
     let (r, sgn) = crate::mathl::lgamma_r(crate::mathl::Fp128::from_f64(x));
-    (fp128_to_f64_checked(r), sgn)
+    (fp128_narrow_f64_mode(r, false, mode), sgn)
 }
 
 /// Gamma function `tgamma(x)` via 127-bit intermediate arithmetic.
+#[inline]
 pub fn f64_tgamma(x: f64) -> f64 {
+    f64_tgamma_mode(x, RoundMode::ToNearest)
+}
+
+/// Gamma function `tgamma(x)` honoring `mode` when narrowing from binary128.
+pub fn f64_tgamma_mode(x: f64, mode: RoundMode) -> f64 {
     if x.is_nan() {
         return x + x;
     }
     if x == 0.0 {
         return fp_divbyzero_f64(x.is_sign_negative());
     }
+    // Non-positive integers and −∞: `FE_INVALID` + `errno = EDOM` (glibc).
     if x < 0.0 && f64_trunc(x) == x {
+        crate::errno::set_errno(crate::errno::EDOM);
         return fp_invalid_f64(x);
     }
     if x.is_infinite() {
-        return if x > 0.0 { x } else { fp_invalid_f64(x) };
+        return if x > 0.0 {
+            x
+        } else {
+            crate::errno::set_errno(crate::errno::EDOM);
+            fp_invalid_f64(x)
+        };
     }
     if x > 171.6243769563027 {
         return fp_overflow_f64(false);
+    }
+    // Tiny `|x|`: `Γ(x)≈1/x−γ` with `Γ < 1/x`. At `|1/x|≳2^60`, `γ` is below an
+    // f128 ULP, so apply the directed-rounding nudge in binary64.
+    // Overflow only when `|x| ≤ 2^-1024` (`1/|x| ≥ 2^1024`); values just above
+    // (e.g. libc-test `0x1.000000000001p-1024`) yield a finite reciprocal with
+    // only `FE_INEXACT` — do not use `ilogb <= -1024` (that binade is mostly finite).
+    if f64_abs(x) < f64::from_bits((1023u64 - 60) << 52) {
+        const RECIP_OVERFLOW: f64 = f64::from_bits(0x0004_0000_0000_0000); // 2^-1024
+        let ax = f64_abs(x);
+        if ax <= RECIP_OVERFLOW {
+            // `|Γ|` overflows binary64; exact magnitude is just below ∞.
+            let neg = x.is_sign_negative();
+            return match mode {
+                RoundMode::Upward if !neg => fp_overflow_f64(false),
+                RoundMode::Downward if neg => fp_overflow_f64(true),
+                RoundMode::ToNearest => fp_overflow_f64(neg),
+                RoundMode::Upward | RoundMode::Downward | RoundMode::TowardZero => {
+                    let saved = crate::errno::get_errno();
+                    let _ = fp_overflow_f64(neg);
+                    crate::errno::set_errno(saved);
+                    if neg {
+                        -f64::MAX
+                    } else {
+                        f64::MAX
+                    }
+                }
+            };
+        }
+        let inv = 1.0 / x;
+        // Exact lies just below `inv` (toward −∞).
+        let next_down = f64::from_bits(if inv.is_sign_negative() {
+            inv.to_bits() + 1
+        } else {
+            inv.to_bits() - 1
+        });
+        return match mode {
+            RoundMode::Downward => next_down,
+            RoundMode::TowardZero if inv > 0.0 => next_down,
+            _ => inv,
+        };
     }
     let r = crate::mathl::tgamma(crate::mathl::Fp128::from_f64(x));
     if r.kind == crate::mathl::Kind::Zero {
         return fp_underflow_f64(r.neg);
     }
+    // Positive integers in this range are exact factorials — mode-independent.
     if x > 0.0 && x <= 23.0 && f64_trunc(x) == x {
         return r.to_f64();
     }
-    fp128_to_f64_checked(r)
+    // Sticky bit: f128 `tgamma` may land on a binary64 midpoint / power of two
+    // while the exact Γ is slightly below (glibc directed 0-ulp tinies).
+    fp128_narrow_f64_mode(r, true, mode)
 }
 
 /// Bessel function of the first kind of order 0 (`j0`).
@@ -3537,6 +3989,213 @@ pub fn f64_y1(x: f64) -> f64 {
 /// Bessel function of the second kind of order `n` (`yn`).
 pub fn f64_yn(n: c_int, x: f64) -> f64 {
     crate::mathl::bessel_yn(n, x)
+}
+
+/// Narrow an `Fp128` power result to `f64`.
+///
+/// Unlike [`fp128_to_f64_checked`], quiet NaN and ±Inf from the *input* specials
+/// (`pown(qNaN,…)`, `pown(±Inf,…)`) must not raise `FE_INVALID` / `FE_OVERFLOW`.
+/// Range errors are raised only when a finite nonzero `x` overflows or underflows.
+fn fp128_to_f64_pow_result(r: crate::mathl::Fp128, x_finite_nonzero: bool) -> f64 {
+    match r.kind {
+        crate::mathl::Kind::Nan => f64::NAN,
+        crate::mathl::Kind::Inf => {
+            if x_finite_nonzero {
+                fp_overflow_f64(r.neg)
+            } else if r.neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        }
+        crate::mathl::Kind::Zero => {
+            if x_finite_nonzero {
+                // Exact zero from a finite nonzero base is underflow (glibc `pown`).
+                let _ = fp_underflow_f64(r.neg);
+            }
+            if r.neg {
+                -0.0
+            } else {
+                0.0
+            }
+        }
+        crate::mathl::Kind::Normal => {
+            if x_finite_nonzero {
+                fp128_to_f64_checked(r)
+            } else {
+                r.to_f64()
+            }
+        }
+    }
+}
+
+/// `x^n` for integer `n` (`pown`); keeps full `i64` exponent precision.
+pub fn f64_pown(x: f64, n: i64) -> f64 {
+    // Probe sNaN on the original encoding before any lift that might quiet it.
+    if is_signaling_f64(x) {
+        return fp_invalid_f64(x);
+    }
+    let r = crate::mathl::pown(crate::mathl::Fp128::from_f64(x), n);
+    let finite_nz = x.is_finite() && x != 0.0;
+    fp128_to_f64_pow_result(r, finite_nz)
+}
+
+/// Single-precision `pown`.
+pub fn f32_pown(x: f32, n: i64) -> f32 {
+    if is_signaling_f32(x) {
+        return fp_invalid_f32(x);
+    }
+    let r64 = f64_pown(f64::from(x), n);
+    let finite_nz = x.is_finite() && x != 0.0;
+    // A result that fits in binary64 may still overflow binary32.
+    if finite_nz && r64.is_finite() {
+        let r32 = r64 as f32;
+        if !r32.is_finite() {
+            return fp_overflow_f32(r64.is_sign_negative());
+        }
+        if r32 == 0.0 && r64 != 0.0 {
+            return fp_underflow_f32(r64.is_sign_negative());
+        }
+        return r32;
+    }
+    r64 as f32
+}
+
+/// `(1 + x)^n` (`compoundn`) via the binary128 `log1p`/`exp` form.
+pub fn f64_compoundn(x: f64, n: i64) -> f64 {
+    f64_compoundn_mode(x, n, RoundMode::ToNearest)
+}
+
+/// `compoundn` under an explicit rounding mode (overflow respects the mode).
+pub fn f64_compoundn_mode(x: f64, n: i64, mode: RoundMode) -> f64 {
+    if is_signaling_f64(x) {
+        return fp_invalid_f64(x);
+    }
+    if x.is_nan() {
+        // qNaN^0 → 1 (glibc); other exponents propagate the quiet NaN.
+        return if n == 0 { 1.0 } else { x };
+    }
+    // Domain: `x < -1` (including −∞) → invalid + qNaN (glibc `compoundn`).
+    if x < -1.0 {
+        return fp_invalid_f64(f64::NAN);
+    }
+    // `compoundn(-1, n)`: 1 for n==0; +0 for n>0; pole for n<0.
+    if x == -1.0 {
+        return if n == 0 {
+            1.0
+        } else if n > 0 {
+            0.0
+        } else {
+            fp_divbyzero_f64(false)
+        };
+    }
+    // `n == 1` is exactly `1+x` — honor the active rounding mode so near-max `x`
+    // overflows under `FE_UPWARD` (glibc `compoundn_upward`).
+    // Do not shortcut `n == -1`: `(1+x)` can overflow and wrongly flush `1/(1+x)`.
+    if n == 1 {
+        let r = x + 1.0;
+        if x.is_finite() && !r.is_finite() {
+            crate::errno::set_errno(crate::errno::ERANGE);
+        }
+        return r;
+    }
+    let bits = crate::mathl::Fp128::from_f64(x).to_binary128(mode);
+    let out_bits = crate::mathl::compoundn_bits_mode(bits, n, mode);
+    let r = crate::mathl::Fp128::from_binary128(out_bits);
+    let finite_nz = x.is_finite() && x != 0.0 && x != -1.0;
+    // Narrow under `mode` so directed overflow from a huge `exp(n log1p x)` is seen.
+    match r.kind {
+        crate::mathl::Kind::Nan => f64::NAN,
+        crate::mathl::Kind::Inf => {
+            if finite_nz {
+                fp_overflow_f64(r.neg)
+            } else if r.neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        }
+        crate::mathl::Kind::Zero => fp128_to_f64_pow_result(r, finite_nz),
+        crate::mathl::Kind::Normal => {
+            if !finite_nz {
+                return r.to_f64();
+            }
+            // Pack with the caller's mode; `to_f64` is nearest-even only.
+            let out = fp128_narrow_f64_mode(r, false, mode);
+            if !out.is_finite() {
+                crate::errno::set_errno(crate::errno::ERANGE);
+            } else if out == 0.0 {
+                crate::errno::set_errno(crate::errno::ERANGE);
+            }
+            out
+        }
+    }
+}
+
+/// Single-precision `compoundn`.
+pub fn f32_compoundn(x: f32, n: i64) -> f32 {
+    f32_compoundn_mode(x, n, RoundMode::ToNearest)
+}
+
+/// Single-precision `compoundn` under `mode`.
+pub fn f32_compoundn_mode(x: f32, n: i64, mode: RoundMode) -> f32 {
+    if is_signaling_f32(x) {
+        return fp_invalid_f32(x);
+    }
+    if x.is_nan() {
+        return if n == 0 { 1.0 } else { x };
+    }
+    if x < -1.0 {
+        return fp_invalid_f32(f32::NAN);
+    }
+    if x == -1.0 {
+        return if n == 0 {
+            1.0
+        } else if n > 0 {
+            0.0
+        } else {
+            fp_divbyzero_f32(false)
+        };
+    }
+    if n == 1 {
+        let r = x + 1.0;
+        if x.is_finite() && !r.is_finite() {
+            crate::errno::set_errno(crate::errno::ERANGE);
+        }
+        return r;
+    }
+    let r64 = f64_compoundn_mode(f64::from(x), n, mode);
+    let finite_nz = x.is_finite() && x != 0.0 && x != -1.0;
+    if finite_nz && r64.is_finite() {
+        let r32 = r64 as f32;
+        if !r32.is_finite() {
+            return fp_overflow_f32(r64.is_sign_negative());
+        }
+        if r32 == 0.0 && r64 != 0.0 {
+            return fp_underflow_f32(r64.is_sign_negative());
+        }
+        return r32;
+    }
+    r64 as f32
+}
+
+/// Compute `copysign(|x|^(1/abs_n), x)` via binary128 `pow` for odd-root ULP.
+///
+/// Caller must reject even `abs_n` with `x < 0`.
+pub fn f64_rootn_abs_pow(x: f64, abs_n: u64) -> f64 {
+    let ax = f64_abs(x);
+    // `abs_n` as f64 is exact for every `|long long|` magnitude we accept.
+    let inv_n = crate::mathl::div(
+        crate::mathl::Fp128::from_f64(1.0),
+        crate::mathl::Fp128::from_f64(abs_n as f64),
+    );
+    let r = crate::mathl::pow(crate::mathl::Fp128::from_f64(ax), inv_n);
+    let out = fp128_to_f64_checked(r);
+    if x.is_sign_negative() {
+        -out
+    } else {
+        out
+    }
 }
 
 #[cfg(test)]

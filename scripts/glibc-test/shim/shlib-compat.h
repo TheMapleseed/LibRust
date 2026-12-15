@@ -2,13 +2,31 @@
  *
  * Upstream shlib-compat.h builds symbol-version references from the generated
  * abi-versions.h. purelibc is a static archive with no symbol versions, so a
- * compat reference has nothing to bind to beyond the unversioned symbol that
- * the test itself declares. The reference is therefore an intentional no-op
- * here; the symbol it names is still resolved and called by the test. */
+ * versioned bind is impossible. Referencing a pre-2.27 SVID compat symbol
+ * still opts the binary into the SVID `matherr` path (glibc `test-matherr` /
+ * `test-matherr-2`); modern binaries that omit the reference must not see
+ * callbacks (`test-matherr-3`). */
 #ifndef _SHLIB_COMPAT_H
 #define _SHLIB_COMPAT_H 1
 
-#define compat_symbol_reference(lib, local, symbol, version)
+#ifdef __cplusplus
+extern "C" void purelibc_enable_svid_matherr(void);
+#else
+void purelibc_enable_svid_matherr(void);
+#endif
+
+/* Opt the linked binary into SVID `matherr`. Name the ctor with `__LINE__`
+ * only — `version`/`symbol` may expand to macros that are not paste-safe.
+ * Enabling for every compat reference is harmless: default `_LIB_VERSION`
+ * is `_POSIX_`, so `matherr` stays dormant unless a test switches to `_SVID_`. */
+#define purelibc_compat_paste2(a, b) a##b
+#define purelibc_compat_paste(a, b) purelibc_compat_paste2(a, b)
+#define compat_symbol_reference(lib, local, symbol, version) \
+  static void __attribute__((constructor(101), used)) \
+  purelibc_compat_paste(purelibc_compat_ref_, __LINE__)(void) \
+  { \
+    purelibc_enable_svid_matherr(); \
+  }
 #define compat_symbol(lib, local, symbol, version)
 #define versioned_symbol(lib, local, symbol, version)
 #ifndef weak_alias

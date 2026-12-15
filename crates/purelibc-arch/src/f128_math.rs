@@ -630,8 +630,7 @@ mod symbols {
                 let a = decode_f128(abi::to_bits(x));
                 let b = decode_f128(abi::to_bits(y));
                 let c = decode_f128(abi::to_bits(z));
-                let bits = purelibc_core::mathl::fma_binary128(a, b, c, mode());
-                purelibc_core::math::fp128_narrow_f64(Fp128::from_binary128(bits))
+                purelibc_core::mathl::fma_narrow_f64(a, b, c, mode())
             })
         }
 
@@ -640,7 +639,11 @@ mod symbols {
         pub extern "C" fn f64sqrtf128(x: abi::Reg) -> f64 {
             crate::ldbl::with_math_errno(|| {
                 let a = decode_f128(abi::to_bits(x));
-                purelibc_core::math::fp128_narrow_f64(purelibc_core::mathl::sqrt(a))
+                purelibc_core::math::fp128_narrow_f64_mode(
+                    purelibc_core::mathl::sqrt(a),
+                    false,
+                    mode(),
+                )
             })
         }
 
@@ -751,8 +754,7 @@ mod symbols {
                 let a = decode_f128(abi::to_bits(x));
                 let b = decode_f128(abi::to_bits(y));
                 let c = decode_f128(abi::to_bits(z));
-                let bits = purelibc_core::mathl::fma_binary128(a, b, c, mode());
-                purelibc_core::math::fp128_narrow_f32(Fp128::from_binary128(bits))
+                purelibc_core::mathl::fma_narrow_f32(a, b, c, mode())
             })
         }
 
@@ -761,7 +763,11 @@ mod symbols {
         pub extern "C" fn f32sqrtf128(x: abi::Reg) -> f32 {
             crate::ldbl::with_math_errno(|| {
                 let a = decode_f128(abi::to_bits(x));
-                purelibc_core::math::fp128_narrow_f32(purelibc_core::mathl::sqrt(a))
+                purelibc_core::math::fp128_narrow_f32_mode(
+                    purelibc_core::mathl::sqrt(a),
+                    false,
+                    mode(),
+                )
             })
         }
 
@@ -1150,6 +1156,65 @@ mod symbols {
             });
             // SAFETY: `cx` is writable for 16 bytes.
             unsafe { cx.write_unaligned(out) };
+            status
+        }
+
+        // On aarch64 these are asm aliases of `*l`. On x86_64, `_Float128` is a
+        // distinct binary128 XMM ABI and must be exported here.
+        #[cfg(target_arch = "x86_64")]
+        /// NaN payload of a binary128 `_Float128` (`getpayloadf128`).
+        ///
+        /// # Safety
+        ///
+        /// `x` must be null or point to a readable 16-byte `_Float128`.
+        #[allow(improper_ctypes_definitions)]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn getpayloadf128(x: *const u128) -> abi::Reg {
+            if x.is_null() {
+                return abi::from_bits(purelibc_core::mathl::getpayload_bits(0));
+            }
+            // SAFETY: non-null; caller covers the 16-byte image.
+            let bits = unsafe { x.read_unaligned() };
+            abi::from_bits(purelibc_core::mathl::getpayload_bits(bits))
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        /// Install a quiet-NaN payload (`setpayloadf128`).
+        ///
+        /// # Safety
+        ///
+        /// `x` must be null or writable for 16 bytes.
+        #[allow(improper_ctypes_definitions)]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn setpayloadf128(x: *mut u128, payload: abi::Reg) -> c_int {
+            if x.is_null() {
+                return 1;
+            }
+            let mut out = 0u128;
+            let status =
+                purelibc_core::mathl::setpayload_bits(&mut out, abi::to_bits(payload));
+            // SAFETY: `x` is writable for 16 bytes.
+            unsafe { x.write_unaligned(out) };
+            status
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        /// Install a signaling-NaN payload (`setpayloadsigf128`).
+        ///
+        /// # Safety
+        ///
+        /// `x` must be null or writable for 16 bytes.
+        #[allow(improper_ctypes_definitions)]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn setpayloadsigf128(x: *mut u128, payload: abi::Reg) -> c_int {
+            if x.is_null() {
+                return 1;
+            }
+            let mut out = 0u128;
+            let status =
+                purelibc_core::mathl::setpayloadsig_bits(&mut out, abi::to_bits(payload));
+            // SAFETY: `x` is writable for 16 bytes.
+            unsafe { x.write_unaligned(out) };
             status
         }
 

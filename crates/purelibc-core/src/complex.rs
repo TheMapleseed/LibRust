@@ -206,44 +206,198 @@ pub fn c64_exp(z: C64) -> C64 {
     if y.is_nan() {
         return C64::new(f64::NAN, f64::NAN);
     }
-    let s = math::sin(y);
-    let c = math::cos(y);
-    if x > 709.0 && x < 1420.0 {
+    // Tiny imag: avoid `sin(y)` so a subnormal `y` cannot spuriously set
+    // `FE_UNDERFLOW` when `exp(x)·y` stays normal (glibc `cexp(80 + tiny·i)`).
+    let ay = f64_abs(y);
+    let (s, c) = if ay < f64::from_bits((1023u64 - 27) << 52) {
+        (y, 1.0)
+    } else {
+        (math::sin(y), math::cos(y))
+    };
+    // `exp` may saturate to `±MAX` under directed rounding; `MAX·cos` then
+    // under-shoots a true overflow. Overflow each non-zero part when
+    // `x + log|trig|` exceeds `log(DBL_MAX)`. Otherwise scale via
+    // `exp(x + log|trig|)` so `Inf·tiny` / `MAX·tiny` cannot collapse.
+    const EXP_OVF: f64 = 709.782_712_893_384;
+    let part_overflows = |trig: f64| -> bool {
+        if trig == 0.0 {
+            return false;
+        }
+        let atr = f64_abs(trig);
+        let lim = if atr == 1.0 {
+            EXP_OVF
+        } else {
+            EXP_OVF - math::log(atr)
+        };
+        x > lim
+    };
+    // `exp(x)·trig` via binary128 so a huge `exp(x)` cannot wipe a tiny factor
+    // and `e·ln2` does not accumulate binary64 reduction error.
+    let scaled_exp_mul = |trig: f64| -> f64 {
+        if trig == 0.0 {
+            return 0.0;
+        }
+        if part_overflows(trig) {
+            return math::fp_overflow_f64(trig < 0.0);
+        }
+        let r = mathl::exp(mathl::add(
+            Fp128::from_f64(x),
+            mathl::log(Fp128::from_f64(f64_abs(trig))),
+        ));
+        f64_copysign(r.to_f64(), trig)
+    };
+    // Scaled path only when a factor would overflow (keeps mid-range ULPs).
+    if part_overflows(c) || part_overflows(s) {
+        let out = C64::new(scaled_exp_mul(c), scaled_exp_mul(s));
+        if out.re != 0.0 && out.re.is_finite() && !out.re.is_normal() {
+            let _ = fp_underflow_f64(out.re.is_sign_negative());
+        } else if out.im != 0.0 && out.im.is_finite() && !out.im.is_normal() {
+            let _ = fp_underflow_f64(out.im.is_sign_negative());
+        }
+        return out;
+    }
+    let out = if x > 709.0 && x < 1420.0 {
         let h = math::exp(0.5 * x);
         C64::new((h * c) * h, (h * s) * h)
     } else {
         let r = math::exp(x);
         C64::new(r * c, r * s)
+    };
+    // Force UF when a part underflows (skipped `sin` would not have flagged it).
+    if out.re != 0.0 && out.re.is_finite() && !out.re.is_normal() {
+        let _ = fp_underflow_f64(out.re.is_sign_negative());
+    } else if out.im != 0.0 && out.im.is_finite() && !out.im.is_normal() {
+        let _ = fp_underflow_f64(out.im.is_sign_negative());
+    }
+    out
+}
+
+/// Accurate `a² + b² − 1` for `|z|≈1` via binary128 (glibc `__x2y2m1`).
+#[inline]
+fn f64_x2y2m1(a: f64, b: f64) -> f64 {
+    mathl::sum_of_squares_m1(Fp128::from_f64(a), Fp128::from_f64(b)).to_f64()
+}
+
+/// Force `FE_UNDERFLOW`/`ERANGE` when a non-zero finite result is subnormal
+/// (glibc `math_check_force_underflow_nonneg`).
+#[inline]
+fn force_underflow_nonneg_f64(x: f64) {
+    if x != 0.0 && x.is_finite() && !x.is_normal() {
+        let _ = fp_underflow_f64(x.is_sign_negative());
     }
 }
 
+/// `y*y` only when `|y|` is large enough that the square cannot underflow.
+///
+/// Kept `#[inline(never)]` so LLVM cannot hoist a tiny `y*y` out of the
+/// `absy ≥ ε` guard (that hoist spuriously sets `FE_UNDERFLOW` for glibc
+/// `clog` inputs with `|x|≳1` and `|y|≈2^-1000`).
+#[inline(never)]
+fn f64_square_if_ge_eps(absy: f64) -> f64 {
+    if absy >= f64::EPSILON {
+        let y = core::hint::black_box(absy);
+        y * y
+    } else {
+        0.0
+    }
+}
+
+/// `y²` without spurious `FE_UNDERFLOW` for subnormals (scale, or flush to 0
+/// when the square is far below `DBL_MIN` and negligible beside `O(1)` terms).
+#[inline(never)]
+fn f64_square_no_spurious_uf(absy: f64) -> f64 {
+    if absy == 0.0 {
+        return 0.0;
+    }
+    // Below ~2^-530 a squared value underflows past zero even after a 512-bit
+    // scale; treat as a hard 0 with no exception (glibc `cacosh`/`cacos`).
+    if absy < f64::from_bits((1023u64 - 530) << 52) {
+        return 0.0;
+    }
+    if absy >= f64::from_bits((1023u64 - 511) << 52) {
+        let y = core::hint::black_box(absy);
+        return y * y;
+    }
+    let ys = scalbn(absy, 512);
+    scalbn(ys * ys, -1024)
+}
+
+/// `½·log1p(y²)` for the `|z|` larger-part-equals-1 case (glibc `clog`).
+///
+/// A tiny `y*y` that underflows is intentional here (result underflows too);
+/// `force_underflow_nonneg` covers the case where `log1p` returns a subnormal
+/// without the hardware multiply having flagged it.
+#[inline(never)]
+fn f64_clog_unit_real(absy: f64) -> f64 {
+    if absy == 0.0 {
+        return 0.0;
+    }
+    let y = core::hint::black_box(absy);
+    let r = 0.5 * math::log1p(y * y);
+    force_underflow_nonneg_f64(r);
+    r
+}
+
 /// Complex natural logarithm (`clog`).
+///
+/// Near-unit real-part paths follow glibc `s_clog_template.c`: `log1p` when the
+/// larger part is `1`, `(x−1)(x+1)+y²` when `1<|z|<√2`-ish, and `__x2y2m1` when
+/// both parts are in `[½,1)` with `|z|²≥½`. Spurious `y*y` underflow is skipped
+/// when `|y| < ε`.
 pub fn c64_log(z: C64) -> C64 {
     let x = z.re;
     let y = z.im;
+    if x.is_nan() || y.is_nan() {
+        if x.is_infinite() || y.is_infinite() {
+            return C64::new(f64::INFINITY, f64::NAN);
+        }
+        return C64::new(f64::NAN, f64::NAN);
+    }
     if x.is_infinite() || y.is_infinite() {
         return C64::new(f64::INFINITY, math::atan2(y, x));
-    }
-    if x.is_nan() || y.is_nan() {
-        return C64::new(f64::NAN, f64::NAN);
     }
     if x == 0.0 && y == 0.0 {
         let _ = fp_divbyzero_f64(true);
         return C64::new(f64::NEG_INFINITY, math::atan2(y, x));
     }
-    let ax = f64_abs(x);
-    let ay = f64_abs(y);
-    let m = if ax >= ay { ax } else { ay };
-    // Near `|z|≈1`, prefer `½·log1p(x²+y²−1)` to keep digits (matches `c128_log`).
-    let re = if (0.5..=1.5).contains(&ax) && ay <= 0.5 {
-        let r2m1 = (x - 1.0) * (x + 1.0) + y * y;
-        0.5 * math::log1p(r2m1)
-    } else if m > P2_500 {
-        math::log(math::hypot(scalbn(x, -512), scalbn(y, -512))) + 512.0 * core::f64::consts::LN_2
-    } else if m < P2_M500 {
-        math::log(math::hypot(scalbn(x, 512), scalbn(y, 512))) - 512.0 * core::f64::consts::LN_2
+
+    let mut absx = f64_abs(x);
+    let mut absy = f64_abs(y);
+    if absx < absy {
+        core::mem::swap(&mut absx, &mut absy);
+    }
+
+    let mut scale = 0_i32;
+    if absx > f64::MAX / 2.0 {
+        scale = -1;
+        absx = scalbn(absx, scale);
+        // Compare without forming `MIN*2` in a way that could soft-flag UF.
+        absy = if absy >= f64::from_bits((1023u64 - 1021) << 52) {
+            scalbn(absy, scale)
+        } else {
+            0.0
+        };
+    } else if absx < f64::MIN_POSITIVE && absy < f64::MIN_POSITIVE {
+        scale = 53;
+        absx = scalbn(absx, scale);
+        absy = scalbn(absy, scale);
+    }
+
+    let re = if absx == 1.0 && scale == 0 {
+        f64_clog_unit_real(absy)
+    } else if absx > 1.0 && absx < 2.0 && absy < 1.0 && scale == 0 {
+        // Avoid spurious UF from a negligible `y²` (glibc: only add if `|y|≥ε`).
+        let d2m1 = (absx - 1.0) * (absx + 1.0) + f64_square_if_ge_eps(absy);
+        0.5 * math::log1p(d2m1)
+    } else if absx < 1.0 && absx >= 0.5 && absy < f64::EPSILON / 2.0 && scale == 0 {
+        0.5 * math::log1p((absx - 1.0) * (absx + 1.0))
+    } else if absx < 1.0 && absx >= 0.5 && scale == 0 && absx * absx + absy * absy >= 0.5 {
+        // Threshold uses `x²+y²`; both parts are ≥0.5 in magnitude context so the
+        // squares stay normal (no spurious UF).
+        0.5 * math::log1p(f64_x2y2m1(absx, absy))
     } else {
-        math::log(math::hypot(x, y))
+        let d = math::hypot(absx, absy);
+        math::log(d) - f64::from(scale) * core::f64::consts::LN_2
     };
     C64::new(re, math::atan2(y, x))
 }
@@ -279,6 +433,29 @@ pub fn c64_sqrt(z: C64) -> C64 {
     }
     let ax = f64_abs(x);
     let ay = f64_abs(y);
+    // Extreme imbalance: uniform −512 scale flushes the small part and can
+    // raise spurious `FE_UNDERFLOW`. Use the `|z|`-dominant closed form.
+    let rel_tiny = f64::from_bits((1023u64 - 52) << 52);
+    if ax > P2_500 && ay < ax * rel_tiny {
+        let s = math::f64_sqrt(ax);
+        let out = if x >= 0.0 {
+            C64::new(s, y / (2.0 * s))
+        } else {
+            C64::new(ay / (2.0 * s), f64_copysign(s, y))
+        };
+        if out.re != 0.0 && out.re.is_finite() && !out.re.is_normal() {
+            let _ = fp_underflow_f64(out.re.is_sign_negative());
+        } else if out.im != 0.0 && out.im.is_finite() && !out.im.is_normal() {
+            let _ = fp_underflow_f64(out.im.is_sign_negative());
+        }
+        return out;
+    }
+    if ay > P2_500 && ax < ay * rel_tiny {
+        // `|y|≫|x|`: correction `x/(2√(|y|/2))` is <½ulp of `s` and would
+        // spuriously underflow — omit it (glibc expects no UF).
+        let s = math::f64_sqrt(0.5 * ay);
+        return C64::new(s, f64_copysign(s, y));
+    }
     let m = if ax >= ay { ax } else { ay };
     let (shift, sx, sy) = if m > P2_500 {
         (256, scalbn(x, -512), scalbn(y, -512))
@@ -294,17 +471,84 @@ pub fn c64_sqrt(z: C64) -> C64 {
     } else {
         (f64_abs(sy) / (2.0 * t), f64_copysign(t, y))
     };
-    if shift != 0 {
+    let out = if shift != 0 {
         C64::new(scalbn(u, shift), scalbn(v, shift))
     } else {
         C64::new(u, v)
+    };
+    if out.re != 0.0 && out.re.is_finite() && !out.re.is_normal() {
+        let _ = fp_underflow_f64(out.re.is_sign_negative());
+    } else if out.im != 0.0 && out.im.is_finite() && !out.im.is_normal() {
+        let _ = fp_underflow_f64(out.im.is_sign_negative());
     }
+    out
 }
 
 /// Complex power `x^y` (`cpow`).
 #[inline]
 pub fn c64_pow(x: C64, y: C64) -> C64 {
     c64_exp(c64_mul(y, c64_log(x)))
+}
+
+/// glibc `s_csinh`/`s_ccosh`: `t = (int)((DBL_MAX_EXP - 1) * ln2)`.
+const CSINH_T: f64 = 709.0;
+
+/// `log(DBL_MAX)` — `½·e^ax·trig` overflows when `ax + log|trig| − ln2` exceeds this.
+const LOG_DBL_MAX: f64 = 709.782_712_893_384;
+
+/// `sin`/`cos` of a real, skipping subnormal trig (avoids spurious `FE_UNDERFLOW`).
+#[inline]
+fn c64_sincos_imag(y: f64) -> (f64, f64) {
+    if f64_abs(y) > f64::MIN_POSITIVE {
+        (math::sin(y), math::cos(y))
+    } else {
+        (y, 1.0)
+    }
+}
+
+/// `½ · exp(ax) · trig` with binary128 intermediates (no spurious `FE_OVERFLOW`).
+///
+/// Mode-aware overflow via [`math::fp_overflow_f64`] when the product exceeds
+/// the binary64 range (glibc `|x| > t` csinh/ccosh/csin/ccos scaling).
+#[inline]
+fn c64_half_exp_mul(ax: f64, trig: f64) -> f64 {
+    if trig == 0.0 || trig.is_nan() {
+        return trig;
+    }
+    let atr = f64_abs(trig);
+    let log_mag = if atr == 1.0 {
+        ax - core::f64::consts::LN_2
+    } else {
+        ax + math::log(atr) - core::f64::consts::LN_2
+    };
+    if log_mag > LOG_DBL_MAX {
+        return math::fp_overflow_f64(trig.is_sign_negative());
+    }
+    let r = mathl::mul(
+        mathl::mul(mathl::exp(Fp128::from_f64(ax)), Fp128::from_f64(0.5)),
+        Fp128::from_f64(atr),
+    );
+    let out = r.to_f64();
+    if !out.is_finite() {
+        return math::fp_overflow_f64(trig.is_sign_negative());
+    }
+    f64_copysign(out, trig)
+}
+
+/// glibc `math_check_force_underflow_complex`.
+///
+/// Only raise when a part is a non-zero **subnormal** (not merely non-normal:
+/// zeros/inf/NaN are already excluded, but keep the subnormal check explicit so
+/// a future change to `is_normal` semantics cannot spuriously signal).
+#[inline]
+fn force_underflow_complex_f64(z: C64) -> C64 {
+    if z.re.is_subnormal() {
+        let _ = fp_underflow_f64(z.re.is_sign_negative());
+    }
+    if z.im.is_subnormal() {
+        let _ = fp_underflow_f64(z.im.is_sign_negative());
+    }
+    z
 }
 
 /// Complex hyperbolic sine (`csinh`).
@@ -322,10 +566,9 @@ pub fn c64_sinh(z: C64) -> C64 {
         if y.is_nan() {
             return C64::new(x, f64::NAN);
         }
-        let s = math::sin(y);
-        let c = math::cos(y);
+        let (s, c) = c64_sincos_imag(y);
         return C64::new(
-            f64_copysign(f64::INFINITY, x * c),
+            f64_copysign(f64::INFINITY, x) * f64_copysign(1.0, c),
             f64_copysign(f64::INFINITY, s),
         );
     }
@@ -342,16 +585,25 @@ pub fn c64_sinh(z: C64) -> C64 {
     if y.is_nan() {
         return C64::new(if x == 0.0 { x } else { f64::NAN }, f64::NAN);
     }
-    let ax = f64_abs(x);
-    if ax > 709.0 && ax < 1420.0 {
-        let h = 0.5 * math::exp(0.5 * ax);
-        let s = math::sin(y);
-        let c = math::cos(y);
-        let sh = f64_copysign(h, x);
-        C64::new((sh * c) * (2.0 * h), (h * s) * (2.0 * h))
-    } else {
-        C64::new(math::sinh(x) * math::cos(y), math::cosh(x) * math::sin(y))
+    // Avoid Inf·0 invalid when a trig factor is ±0.
+    if y == 0.0 {
+        return C64::new(math::sinh(x), y);
     }
+    if x == 0.0 {
+        return C64::new(x, math::sin(y));
+    }
+    let ax = f64_abs(x);
+    let (s, mut c) = c64_sincos_imag(y);
+    // Sign of real(csinh) follows sign(x)·cos(y).
+    if x.is_sign_negative() {
+        c = -c;
+    }
+    let out = if ax > CSINH_T {
+        C64::new(c64_half_exp_mul(ax, c), c64_half_exp_mul(ax, s))
+    } else {
+        C64::new(math::sinh(ax) * c, math::cosh(ax) * s)
+    };
+    force_underflow_complex_f64(out)
 }
 
 /// Complex hyperbolic cosine (`ccosh`).
@@ -360,7 +612,8 @@ pub fn c64_cosh(z: C64) -> C64 {
     let y = z.im;
     if x.is_infinite() {
         if y == 0.0 {
-            return C64::new(f64::INFINITY, f64_copysign(0.0, x * y));
+            // ISO/glibc: imag = y * copysign(1, x) (not `x*y`, which is NaN).
+            return C64::new(f64::INFINITY, y * f64_copysign(1.0, x));
         }
         if y.is_infinite() {
             let _ = fp_invalid_f64(y);
@@ -369,11 +622,10 @@ pub fn c64_cosh(z: C64) -> C64 {
         if y.is_nan() {
             return C64::new(f64::INFINITY, f64::NAN);
         }
-        let s = math::sin(y);
-        let c = math::cos(y);
+        let (s, c) = c64_sincos_imag(y);
         return C64::new(
             f64_copysign(f64::INFINITY, c),
-            f64_copysign(f64::INFINITY, x * s),
+            f64_copysign(f64::INFINITY, s) * f64_copysign(1.0, x),
         );
     }
     if x.is_nan() {
@@ -403,85 +655,245 @@ pub fn c64_cosh(z: C64) -> C64 {
             },
         );
     }
+    if y == 0.0 {
+        // imag = sinh(x)·sin(0) → signed zero with sign(x)⊕sign(y).
+        return C64::new(math::cosh(x), y * f64_copysign(1.0, x));
+    }
+    if x == 0.0 {
+        // imag = sinh(±0)·sin(y) keeps sign(x) on a zero magnitude.
+        return C64::new(math::cos(y), x * math::sin(y));
+    }
     let ax = f64_abs(x);
-    if ax > 709.0 && ax < 1420.0 {
-        let h = 0.5 * math::exp(0.5 * ax);
-        let s = math::sin(y);
-        let c = math::cos(y);
-        let sh = f64_copysign(h, x);
-        C64::new((h * c) * (2.0 * h), (sh * s) * (2.0 * h))
+    let (mut s, c) = c64_sincos_imag(y);
+    // Sign of imag(ccosh) follows sign(x)·sin(y).
+    if x.is_sign_negative() {
+        s = -s;
+    }
+    let out = if ax > CSINH_T {
+        C64::new(c64_half_exp_mul(ax, c), c64_half_exp_mul(ax, s))
     } else {
-        C64::new(math::cosh(x) * math::cos(y), math::sinh(x) * math::sin(y))
+        C64::new(math::cosh(ax) * c, math::sinh(ax) * s)
+    };
+    force_underflow_complex_f64(out)
+}
+
+/// glibc `s_ctanh`/`s_ctan`: `t = (int)((DBL_MAX_EXP - 1) * ln2 / 2)`.
+const CTANH_T: f64 = 354.0;
+
+/// `sinh`/`cosh` for ctan/ctanh without spurious tiny-path `FE_UNDERFLOW`.
+///
+/// For `|x| ≤ 2^-28`, `sinh(x)≈x` and `cosh(x)≈1` to <0.5 ULP; skip `math::sinh`
+/// which raises underflow for normals via `tiny_step`.
+#[inline]
+fn c64_sinh_cosh_for_ctan(x: f64) -> (f64, f64) {
+    let ax = f64_abs(x);
+    if ax <= f64::from_bits((1023u64 - 28) << 52) {
+        (x, 1.0)
+    } else {
+        (math::sinh(x), math::cosh(x))
     }
 }
 
-/// Complex hyperbolic tangent (`ctanh`).
+/// Denominator `sinh² + cos²` without speculative `sinh²` (LLVM `select` would
+/// still evaluate `sh*sh` and raise `FE_UNDERFLOW` for tiny `sh`).
+#[inline(never)]
+fn c64_ctan_den(sh: f64, c: f64) -> f64 {
+    let c2 = c * c;
+    if f64_abs(sh) > f64_abs(c) * f64::EPSILON {
+        // `inline(never)` keeps this mul behind a real call/branch.
+        let sh2 = core::hint::black_box(sh) * core::hint::black_box(sh);
+        sh2 + c2
+    } else {
+        c2
+    }
+}
+
+/// Complex hyperbolic tangent (`ctanh`) — glibc `s_ctanh`.
 pub fn c64_tanh(z: C64) -> C64 {
     let x = z.re;
     let y = z.im;
-    if x.is_infinite() {
-        let im = if y.is_finite() {
-            f64_copysign(0.0, math::sin(2.0 * y))
-        } else {
-            f64_copysign(0.0, y)
-        };
-        return C64::new(f64_copysign(1.0, x), im);
-    }
-    if x.is_nan() {
+    if !x.is_finite() || !y.is_finite() {
+        if x.is_infinite() {
+            let im = if y.is_finite() && f64_abs(y) > 1.0 {
+                let (s, c) = c64_sincos_imag(y);
+                f64_copysign(0.0, s * c)
+            } else {
+                f64_copysign(0.0, y)
+            };
+            return C64::new(f64_copysign(1.0, x), im);
+        }
         if y == 0.0 {
-            return C64::new(f64::NAN, y);
+            // NaN + i0 → (NaN, ±0)
+            return C64::new(x, y);
+        }
+        // Finite/NaN real with Inf/NaN imag (or NaN real with nonzero imag).
+        if y.is_infinite() {
+            let _ = fp_invalid_f64(y);
+        }
+        return C64::new(if x == 0.0 { x } else { f64::NAN }, f64::NAN);
+    }
+    let (s, c) = c64_sincos_imag(y);
+    let ax = f64_abs(x);
+    let out = if ax > CTANH_T {
+        // re = ±1, im = 4·sin·cos / exp(2|x|) without intermediate overflow.
+        let exp_2t = math::exp(2.0 * CTANH_T);
+        let mut im = 4.0 * s * c;
+        let rx = ax - CTANH_T;
+        im /= exp_2t;
+        if rx > CTANH_T {
+            im /= exp_2t;
+        } else {
+            im /= math::exp(2.0 * rx);
+        }
+        C64::new(f64_copysign(1.0, x), im)
+    } else {
+        // Avoid `sinh`/`cosh` tiny paths that raise spurious `FE_UNDERFLOW`
+        // for normals well above `DBL_MIN` (glibc substitutes only below `MIN`).
+        let (sh, ch) = c64_sinh_cosh_for_ctan(x);
+        let den = c64_ctan_den(sh, c);
+        C64::new((sh * ch) / den, (s * c) / den)
+    };
+    force_underflow_complex_f64(out)
+}
+
+/// Complex sine (`csin`) — direct glibc `s_csin` (avoids negating directed overflows).
+pub fn c64_sin(z: C64) -> C64 {
+    let x = z.re;
+    let y = z.im;
+    if y.is_infinite() {
+        if x == 0.0 {
+            return C64::new(x, y);
+        }
+        if x.is_infinite() {
+            // glibc: `x - x` raises `FE_INVALID`; imag stays ±∞.
+            let _ = fp_invalid_f64(x);
+            return C64::new(f64::NAN, f64::INFINITY);
+        }
+        if x.is_nan() {
+            return C64::new(f64::NAN, f64::INFINITY);
+        }
+        let (s, c) = c64_sincos_imag(x);
+        return C64::new(
+            f64_copysign(f64::INFINITY, s),
+            f64_copysign(f64::INFINITY, c) * f64_copysign(1.0, y),
+        );
+    }
+    if y.is_nan() {
+        if x == 0.0 {
+            return C64::new(x, f64::NAN);
         }
         return C64::new(f64::NAN, f64::NAN);
     }
-    if y.is_infinite() {
-        let _ = fp_invalid_f64(y);
-        return C64::new(f64::NAN, f64::NAN);
+    if x.is_infinite() {
+        let _ = fp_invalid_f64(x);
+        return C64::new(f64::NAN, if y == 0.0 { y } else { f64::NAN });
     }
-    if y.is_nan() {
-        return C64::new(f64::NAN, f64::NAN);
+    if x.is_nan() {
+        return C64::new(f64::NAN, if y == 0.0 { y } else { f64::NAN });
+    }
+    if x == 0.0 {
+        // csin(±0 + iy) = ±0 + i·sinh(y)
+        return C64::new(x, math::sinh(y));
+    }
+    if y == 0.0 {
+        return C64::new(math::sin(x), y);
     }
     let ax = f64_abs(x);
-    if ax > 22.0 {
-        let s = math::sin(y);
-        let c = math::cos(y);
-        let exp2 = math::exp(-2.0 * ax);
-        return C64::new(f64_copysign(1.0, x), 4.0 * exp2 * s * c);
+    let (mut s, mut c) = c64_sincos_imag(ax);
+    if x.is_sign_negative() {
+        s = -s;
     }
-    let sh = math::sinh(x);
-    let ch = math::cosh(x);
-    let s = math::sin(y);
-    let c = math::cos(y);
-    let denom = sh * sh + c * c;
-    C64::new((sh * ch) / denom, (s * c) / denom)
-}
-
-/// Complex sine (`csin`).
-#[inline]
-pub fn c64_sin(z: C64) -> C64 {
-    let w = c64_sinh(C64::new(-z.im, z.re));
-    C64::new(w.im, -w.re)
+    let ay = f64_abs(y);
+    let out = if ay > CSINH_T {
+        if y.is_sign_negative() {
+            c = -c;
+        }
+        C64::new(c64_half_exp_mul(ay, s), c64_half_exp_mul(ay, c))
+    } else {
+        C64::new(math::cosh(y) * s, math::sinh(y) * c)
+    };
+    force_underflow_complex_f64(out)
 }
 
 /// Complex cosine (`ccos`).
 #[inline]
 pub fn c64_cos(z: C64) -> C64 {
+    // ccos(z) = ccosh(i·z); no result negation, so directed overflow stays correct.
     c64_cosh(C64::new(-z.im, z.re))
 }
 
-/// Complex tangent (`ctan`).
-#[inline]
+/// Complex tangent (`ctan`) — glibc `s_ctan` (direct; no identity negation).
 pub fn c64_tan(z: C64) -> C64 {
-    let w = c64_tanh(C64::new(-z.im, z.re));
-    C64::new(w.im, -w.re)
+    let x = z.re;
+    let y = z.im;
+    if !x.is_finite() || !y.is_finite() {
+        if y.is_infinite() {
+            let re = if x.is_finite() && f64_abs(x) > 1.0 {
+                let (s, c) = c64_sincos_imag(x);
+                f64_copysign(0.0, s * c)
+            } else {
+                f64_copysign(0.0, x)
+            };
+            return C64::new(re, f64_copysign(1.0, y));
+        }
+        if x == 0.0 {
+            return C64::new(x, y);
+        }
+        if x.is_infinite() {
+            let _ = fp_invalid_f64(x);
+        }
+        return C64::new(f64::NAN, if y == 0.0 { y } else { f64::NAN });
+    }
+    let (s, c) = c64_sincos_imag(x);
+    let ay = f64_abs(y);
+    let out = if ay > CTANH_T {
+        let exp_2t = math::exp(2.0 * CTANH_T);
+        let mut re = 4.0 * s * c;
+        let iy = ay - CTANH_T;
+        re /= exp_2t;
+        if iy > CTANH_T {
+            re /= exp_2t;
+        } else {
+            re /= math::exp(2.0 * iy);
+        }
+        C64::new(re, f64_copysign(1.0, y))
+    } else {
+        let (sh, ch) = c64_sinh_cosh_for_ctan(y);
+        let den = c64_ctan_den(sh, c);
+        C64::new((s * c) / den, (sh * ch) / den)
+    };
+    force_underflow_complex_f64(out)
 }
 
 #[inline]
 fn hull_acosh_mag(ax: f64, ay: f64, r: f64, s: f64, a: f64) -> f64 {
     if a <= 1.5 {
+        // Hull: `A−1 = ½·(y²/(R+x+1) + (S+(x−1)))` for `x≥1`. Using `S−(x−1)`
+        // cancels to 0 when `y=0`, so `acosh(1+ε)` collapses to 0 (breaks `cacos`).
+        let y2 = f64_square_no_spurious_uf(ay);
+        if ax < 1.0 && y2 == 0.0 && ay != 0.0 {
+            // `y²` flushed: `Re(acosh(x+iy)) ≈ |y|/√(1−x²)` for `|x|<1` (so
+            // `cacos` imag is that scale). Pure-imag `asinh(y)` is only the `x=0`
+            // limit and under-scales near `|x|→1`.
+            let scale = math::f64_sqrt((1.0 - ax) * (1.0 + ax));
+            if scale == 0.0 {
+                return math::f64_sqrt(ay);
+            }
+            let r = ay / scale;
+            if r != 0.0 && r.is_finite() && !r.is_normal() {
+                let _ = fp_underflow_f64(false);
+            }
+            return r;
+        }
+        if ax == 1.0 && y2 == 0.0 && ay != 0.0 {
+            // `am1 = |y|/2` underflows for deep subnormals; `Re ≈ √|y|` stays normal
+            // (`cacos(−1 + 0x1p-1074·i)` expects `≈0x1p-537` with no spurious UF).
+            return math::f64_sqrt(ay);
+        }
         let am1 = if ax < 1.0 {
-            0.5 * (ay * ay / (r + (1.0 + ax)) + ay * ay / (s + (1.0 - ax)))
+            0.5 * (y2 / (r + (1.0 + ax)) + y2 / (s + (1.0 - ax)))
         } else {
-            0.5 * (ay * ay / (r + (ax + 1.0)) + (s - (ax - 1.0)))
+            0.5 * (y2 / (r + (ax + 1.0)) + (s + (ax - 1.0)))
         };
         math::log1p(am1 + math::f64_sqrt(am1 * (a + 1.0)))
     } else if a > P2_500 {
@@ -495,18 +907,34 @@ fn hull_acosh_mag(ax: f64, ay: f64, r: f64, s: f64, a: f64) -> f64 {
 
 #[inline]
 fn hull_asin_mag(ax: f64, ay: f64, r: f64, s: f64) -> f64 {
-    let b = (2.0 * ay) / (r + s);
+    let denom = r + s;
+    // Subnormal `ay`: `2·ay/denom` can underflow to 0. Near the origin `b≈ay`,
+    // but for `|x| ≳ 1` Hull needs `b ≈ ay/√(1+x²)` — never replace with bare `ay`.
+    let b = if ay == 0.0 {
+        0.0
+    } else {
+        let t = scalbn(ay, 1) / denom;
+        if t != 0.0 {
+            t
+        } else if ax < f64::MIN_POSITIVE && denom >= 1.0 {
+            ay
+        } else {
+            // Recover `ay/(denom/2)` when the doubled quotient flushed.
+            ay / (0.5 * denom)
+        }
+    };
     if b <= 0.6417 {
         math::asin(b)
     } else {
+        let x2 = f64_square_no_spurious_uf(ax);
         let one_minus_b = if ay >= 1.0 {
-            if ax == 0.0 {
+            if x2 == 0.0 {
                 0.0
             } else {
-                0.5 * ax * ax * ((r - s) + 2.0) / ((s + (ay - 1.0)) * (r + (ay + 1.0)))
+                0.5 * x2 * ((r - s) + 2.0) / ((s + (ay - 1.0)) * (r + (ay + 1.0)))
             }
         } else {
-            ((1.0 - ay) + s + (ax * ax) / (r + (1.0 + ay))) / (r + s)
+            ((1.0 - ay) + s + x2 / (r + (1.0 + ay))) / denom
         };
         math::atan2(b, math::f64_sqrt(one_minus_b * (1.0 + b)))
     }
@@ -517,14 +945,15 @@ pub fn c64_asinh(z: C64) -> C64 {
     let x = z.re;
     let y = z.im;
     if y.is_infinite() {
-        return C64::new(
-            if x.is_nan() {
-                f64::NAN
-            } else {
-                f64_copysign(f64::INFINITY, x)
-            },
-            f64_copysign(core::f64::consts::FRAC_PI_2, y),
-        );
+        // glibc: `±∞ + i·∞ → ±∞ + i·copysign(π/4, y)`; finite real → `π/2`.
+        let im = if x.is_nan() {
+            f64::NAN
+        } else if x.is_infinite() {
+            f64_copysign(core::f64::consts::FRAC_PI_4, y)
+        } else {
+            f64_copysign(core::f64::consts::FRAC_PI_2, y)
+        };
+        return C64::new(f64_copysign(f64::INFINITY, x), im);
     }
     if x.is_infinite() {
         return C64::new(
@@ -542,12 +971,23 @@ pub fn c64_asinh(z: C64) -> C64 {
         }
         return C64::new(f64::NAN, f64::NAN);
     }
+    if x == 0.0 && y == 0.0 {
+        return z;
+    }
     let ax = f64_abs(x);
     let ay = f64_abs(y);
     let m = if ax >= ay { ax } else { ay };
-    if m > P2_500 {
-        let re = math::log(math::hypot(scalbn(ax, -512), scalbn(ay, -512)))
-            + 513.0 * core::f64::consts::LN_2;
+    // Hull `asin` loses `r−s` cancellation once `|z|` is large; imag → `atan2(y,|x|)`.
+    // Match `cacosh`'s `2^40` cutoff (also covers `0xf.8p+124` float-vector cases).
+    const ASINH_HUGE: f64 = f64::from_bits((1023u64 + 40) << 52);
+    if m >= ASINH_HUGE {
+        let re = if m > P2_500 {
+            math::log(math::hypot(scalbn(ax, -512), scalbn(ay, -512)))
+                + 513.0 * core::f64::consts::LN_2
+        } else {
+            // `asinh(z) ≈ log(2|z|)` for large `|z|`.
+            math::log(math::hypot(ax, ay)) + core::f64::consts::LN_2
+        };
         return C64::new(f64_copysign(re, x), math::atan2(y, ax));
     }
     let r = math::hypot(ax, ay + 1.0);
@@ -555,7 +995,14 @@ pub fn c64_asinh(z: C64) -> C64 {
     let a = 0.5 * (r + s);
     let re = hull_acosh_mag(ay, ax, r, s, a);
     let im = hull_asin_mag(ax, ay, r, s);
-    C64::new(f64_copysign(re, x), f64_copysign(im, y))
+    let out = C64::new(f64_copysign(re, x), f64_copysign(im, y));
+    // Tiny inputs: force UF when a part underflows (Hull may skip flagged ops).
+    if out.re != 0.0 && out.re.is_finite() && !out.re.is_normal() {
+        let _ = fp_underflow_f64(out.re.is_sign_negative());
+    } else if out.im != 0.0 && out.im.is_finite() && !out.im.is_normal() {
+        let _ = fp_underflow_f64(out.im.is_sign_negative());
+    }
+    out
 }
 
 /// Complex inverse hyperbolic cosine (`cacosh`).
@@ -592,37 +1039,92 @@ pub fn c64_acosh(z: C64) -> C64 {
         );
     }
     if x.is_nan() || y.is_nan() {
+        // glibc: `cacosh(±0 + NaN·i) → NaN + i·copysign(π/2, y)`; else NaN+i·NaN.
+        if !x.is_nan() && x == 0.0 {
+            return C64::new(f64::NAN, f64_copysign(core::f64::consts::FRAC_PI_2, y));
+        }
         return C64::new(f64::NAN, f64::NAN);
     }
     let ax = f64_abs(x);
     let ay = f64_abs(y);
     let m = if ax >= ay { ax } else { ay };
-    if m > P2_500 {
+    // Scaled path from ~2^120: Hull/`hypot(ax±1,·)` loses the angle for
+    // mid-huge args (glibc `cacos(0xf.fffffp+124 + i)` expects `≈1/x`).
+    const ACOSH_HUGE: f64 = f64::from_bits((1023u64 + 40) << 52);
+    if m >= ACOSH_HUGE {
         let re = math::log(math::hypot(scalbn(ax, -512), scalbn(ay, -512)))
             + 513.0 * core::f64::consts::LN_2;
-        return C64::new(re, math::atan2(y, x));
+        // Small-angle `y/x` only when `|y|≪|x|` (equal magnitudes need `π/4`).
+        let small_angle = ay < ax * f64::from_bits((1023u64 - 10) << 52);
+        let theta = if ax > 0.0 && small_angle {
+            if x > 0.0 {
+                y / x
+            } else {
+                // Do not form `y/x` when it would underflow (spurious UF).
+                f64_copysign(core::f64::consts::PI, y)
+            }
+        } else {
+            math::atan2(y, x)
+        };
+        return C64::new(re, theta);
     }
     let r = math::hypot(ax + 1.0, ay);
     let s = math::hypot(ax - 1.0, ay);
     let a = 0.5 * (r + s);
     let re = hull_acosh_mag(ax, ay, r, s, a);
-    let ab = (2.0 * ax) / (r + s);
-    let cos_part = if ab <= 0.6417 {
-        math::f64_sqrt((1.0 - ab) * (1.0 + ab))
+    // `2·ax/(r+s)` underflows when `ax` is subnormal and `r+s=O(1)`.
+    let denom = r + s;
+    let ab = if ax == 0.0 || (ax < f64::MIN_POSITIVE && denom >= 0.5) {
+        0.0
     } else {
-        let one_minus_ab = if ax >= 1.0 {
-            if ay == 0.0 {
+        scalbn(ax, 1) / denom
+    };
+    let y2 = f64_square_no_spurious_uf(ay);
+    // Clamp: rounding can push `2·ax/(r+s)` slightly above 1 when `y=0`.
+    let ab = if ab > 1.0 { 1.0 } else { ab };
+    // When `y²` flushes and `ax>1`, `cos_part ≈ |y|/√(x²−1)` (first order) so
+    // `cacos` real is a subnormal rather than exact 0 for `x>1` (glibc).
+    let cos_part = if ax >= 1.0 && y2 == 0.0 && ay != 0.0 && ab > 0.6417 {
+        // Left of −1: θ≈±π; skip a subnormal `ay/√(x²−1)` (spurious UF).
+        // At `x=1`: θ≈√|y| (= `cacos` real); for `x>1`: θ≈|y|/√(x²−1)`.
+        if x < 0.0 {
+            0.0
+        } else if ax == 1.0 {
+            math::f64_sqrt(ay)
+        } else {
+            let sp = math::f64_sqrt((ax - 1.0) * (ax + 1.0));
+            if sp == 0.0 {
                 0.0
             } else {
-                0.5 * ay * ay * ((r - s) + 2.0) / ((s + (ax - 1.0)) * (r + (ax + 1.0)))
+                ay / sp
+            }
+        }
+    } else if ab <= 0.6417 {
+        let u = (1.0 - ab) * (1.0 + ab);
+        math::f64_sqrt(if u <= 0.0 { 0.0 } else { u })
+    } else {
+        let one_minus_ab = if ax >= 1.0 {
+            if y2 == 0.0 {
+                0.0
+            } else {
+                0.5 * y2 * ((r - s) + 2.0) / ((s + (ax - 1.0)) * (r + (ax + 1.0)))
             }
         } else {
-            ((1.0 - ax) + s + (ay * ay) / (r + (1.0 + ax))) / (r + s)
+            ((1.0 - ax) + s + y2 / (r + (1.0 + ax))) / denom
         };
         math::f64_sqrt(one_minus_ab * (1.0 + ab))
     };
     let theta = math::atan2(cos_part, f64_copysign(ab, x));
-    C64::new(re, f64_copysign(theta, y))
+    // `cacosh(±1 + 0i)` real is `+0` even under FE_DOWNWARD (not `-0`).
+    let re = if re == 0.0 { 0.0 } else { re };
+    let out = C64::new(re, f64_copysign(theta, y));
+    // Raise UF only when a result part underflows (not on intermediate `ay/sp`).
+    if out.re != 0.0 && out.re.is_finite() && !out.re.is_normal() {
+        let _ = fp_underflow_f64(out.re.is_sign_negative());
+    } else if out.im != 0.0 && out.im.is_finite() && !out.im.is_normal() {
+        let _ = fp_underflow_f64(out.im.is_sign_negative());
+    }
+    out
 }
 
 /// Complex inverse hyperbolic tangent (`catanh`).
@@ -645,7 +1147,15 @@ pub fn c64_atanh(z: C64) -> C64 {
             f64_copysign(core::f64::consts::FRAC_PI_2, y),
         );
     }
+    // Pure-imaginary: `atanh(iy)=i·atan(y)` (also `±0+NaN·i → ±0+NaN·i`).
+    if x == 0.0 {
+        return C64::new(x, math::atan(y));
+    }
     if x.is_nan() || y.is_nan() {
+        // `NaN±0·i`: imag is also NaN (glibc `catanh`).
+        if y == 0.0 {
+            return C64::new(x, f64::NAN);
+        }
         return C64::new(f64::NAN, f64::NAN);
     }
     let ax = f64_abs(x);
@@ -654,19 +1164,80 @@ pub fn c64_atanh(z: C64) -> C64 {
         let _ = fp_divbyzero_f64(f64_is_neg(x));
         return C64::new(f64_copysign(f64::INFINITY, x), y);
     }
-    if ax > P2_500 || ay > P2_500 {
-        let sx = scalbn(x, -512);
-        let sy = scalbn(y, -512);
-        let d = sx * sx + sy * sy;
+    // Pure real `|x|>1`: continue onto the cut without a spurious `FE_DIVBYZERO`.
+    if ay == 0.0 && ax > 1.0 {
+        let re = if ax > P2_500 {
+            1.0 / ax
+        } else {
+            0.5 * math::log1p(2.0 / (ax - 1.0))
+        };
         return C64::new(
-            scalbn(sx / d, -512),
+            f64_copysign(re, x),
             f64_copysign(core::f64::consts::FRAC_PI_2, y),
         );
     }
-    let d = (1.0 - ax) * (1.0 - ax) + ay * ay;
-    let re = 0.25 * math::log1p((4.0 * ax) / d);
-    let im = 0.5 * math::atan2(2.0 * y, (1.0 - ax) * (1.0 + ax) - ay * ay);
-    C64::new(f64_copysign(re, x), im)
+    if ax > P2_500 || ay > P2_500 {
+        // `x/(x²+y²)`: divide by the large part first so LLVM cannot reassociate
+        // into `(1+t²)·ax` (that product overflows and sets FE_OVERFLOW).
+        let re = if ax >= ay {
+            let t = ay / ax;
+            let inv = core::hint::black_box(1.0) / core::hint::black_box(ax);
+            f64_copysign(inv * (1.0 / (1.0 + t * t)), x)
+        } else {
+            let t = ax / ay;
+            let inv = core::hint::black_box(1.0) / core::hint::black_box(ay);
+            f64_copysign(inv * (t / (1.0 + t * t)), x)
+        };
+        let out = C64::new(re, f64_copysign(core::f64::consts::FRAC_PI_2, y));
+        // Huge-|z| `1/|z|` subnormals must raise FE_UNDERFLOW (glibc).
+        if out.re != 0.0 && out.re.is_finite() && !out.re.is_normal() {
+            let _ = fp_underflow_f64(out.re.is_sign_negative());
+        }
+        return out;
+    }
+    // `d = (1−|x|)² + y²`; near the branch cuts `|x|≈1` this is tiny and
+    // `4|x|/d` overflows — use log-space (never form the overflowing ratio).
+    // When `y²` flushes at `|x|=1`, `Re = ¼log4 − ½log|y|`.
+    let y2 = f64_square_no_spurious_uf(ay);
+    let d = (1.0 - ax) * (1.0 - ax) + y2;
+    // Tiny real, O(1) imag: evaluate `Re≈ax/d` in binary128 and build imag
+    // without squaring `ax` in binary64 (glibc wants no FE_UNDERFLOW for
+    // `catanh(±0x1p-1020 ± i)`).
+    if ax > 0.0 && ax < f64::from_bits((1023u64 - 700) << 52) && d >= 0.5 {
+        let re = mathl::div(Fp128::from_f64(ax), Fp128::from_f64(d)).to_f64();
+        let one_m_x2_m_y2 = (1.0 - ay) * (1.0 + ay); // `ax²` negligible, skip it
+        let im = 0.5 * math::atan2(2.0 * y, one_m_x2_m_y2);
+        let out = C64::new(f64_copysign(re, x), im);
+        // Tiny input real: result is subnormal or flushed 0 — raise UF except
+        // when the binary64 result stays normal (`±0x1p-1020 ± i`).
+        if !out.re.is_normal() {
+            let _ = fp_underflow_f64(x.is_sign_negative());
+        }
+        return out;
+    }
+    let re = if ax == 1.0 && ay != 0.0 && (d == 0.0 || y2 == 0.0) {
+        0.25 * math::log(4.0) - 0.5 * math::log(ay)
+    } else if d == 0.0 {
+        f64::INFINITY
+    } else if ax > 0.0 && d <= (4.0 * ax) * f64::from_bits((1023u64 - 500) << 52) {
+        // Would-be ratio ≥ 2^500: skip the overflowing division.
+        0.25 * (math::log(4.0 * ax) - math::log(d))
+    } else {
+        0.25 * math::log1p((4.0 * ax) / d)
+    };
+    // `1−x²−y²`: square the smaller part with the no-UF helper so a tiny
+    // `x²` cannot spuriously set FE_UNDERFLOW.
+    let one_m_x2_m_y2 = if ax <= ay {
+        (1.0 - ay) * (1.0 + ay) - f64_square_no_spurious_uf(ax)
+    } else {
+        (1.0 - ax) * (1.0 + ax) - y2
+    };
+    let im = 0.5 * math::atan2(2.0 * y, one_m_x2_m_y2);
+    let out = C64::new(f64_copysign(re, x), im);
+    if out.re != 0.0 && out.re.is_finite() && !out.re.is_normal() {
+        let _ = fp_underflow_f64(out.re.is_sign_negative());
+    }
+    out
 }
 
 /// Complex arc sine (`casin`).
@@ -708,6 +1279,10 @@ pub fn c64_acos(z: C64) -> C64 {
         );
     }
     if x.is_nan() || y.is_nan() {
+        // Via `cacosh`: `cacos(±0 + NaN·i) → π/2 + i·NaN`.
+        if !x.is_nan() && x == 0.0 {
+            return C64::new(core::f64::consts::FRAC_PI_2, f64::NAN);
+        }
         if y == 0.0 && x.is_nan() {
             return C64::new(f64::NAN, f64::NAN);
         }
@@ -720,6 +1295,10 @@ pub fn c64_acos(z: C64) -> C64 {
 /// Complex arc tangent (`catan`).
 #[inline]
 pub fn c64_atan(z: C64) -> C64 {
+    // `atan(x+±0i)=atan(x)±0i` (incl. NaN real); avoids atanh identity losing ±0.
+    if z.im == 0.0 {
+        return C64::new(math::atan(z.re), z.im);
+    }
     let w = c64_atanh(C64::new(-z.im, z.re));
     C64::new(w.im, -w.re)
 }
@@ -916,20 +1495,52 @@ pub fn c128_log(z: C128) -> C128 {
         let _ = fp_divbyzero_f64(true);
         return C128::new(Fp128::inf(true), mathl::atan2(y, x));
     }
-    // `log(hypot)` loses digits when `|z| ≈ 1` (e.g. `x ≈ -1` with tiny `y`).
-    // Prefer `½·log1p(x²+y²−1)` with an exact `(x−1)(x+1)+y²` residual.
-    let ax = x.abs();
-    let ay = y.abs();
-    let one = Fp128::from_i64(1);
-    let re = if mathl::cmp(ax, Fp128::from_f64(0.5)) == Some(core::cmp::Ordering::Greater)
-        && mathl::cmp(ax, Fp128::from_f64(1.5)) != Some(core::cmp::Ordering::Greater)
-        && mathl::cmp(ay, Fp128::from_f64(0.5)) != Some(core::cmp::Ordering::Greater)
+    // Deep-subnormal inputs: scale so `hypot` does not raise spurious
+    // `FE_UNDERFLOW`/`ERANGE` (glibc leaves errno unchanged; `log|z|` itself is
+    // a large normal). `log|z| = log|z·2^ℓ| − ℓ·ln2`.
+    let src_deep = (x.kind == Kind::Zero || (x.kind == Kind::Normal && x.exp < F128_MIN_NORMAL_EXP))
+        && (y.kind == Kind::Zero || (y.kind == Kind::Normal && y.exp < F128_MIN_NORMAL_EXP));
+    let (xs, ys, lift) = if src_deep {
+        let xe = if x.kind == Kind::Zero {
+            F128_MIN_NORMAL_EXP
+        } else {
+            x.exp
+        };
+        let ye = if y.kind == Kind::Zero {
+            F128_MIN_NORMAL_EXP
+        } else {
+            y.exp
+        };
+        let peak = if xe > ye { xe } else { ye };
+        let mut lift = (F128_MIN_NORMAL_EXP + 128) - peak;
+        if lift < 0 {
+            lift = 0;
+        }
+        (mathl::scalbn(x, lift), mathl::scalbn(y, lift), lift)
+    } else {
+        (x, y, 0)
+    };
+    // `log(hypot)` loses digits when `|z| ≈ 1`. Prefer `½·log1p(r²−1)` with a
+    // double-length residual so `(a−1)(a+1)+b²` single-width bias cannot leave
+    // a multi-ULP floor near the unit circle (glibc float64x-clog).
+    let ax = xs.abs();
+    let ay = ys.abs();
+    let (a, b) = if mathl::cmp(ax, ay) != Some(core::cmp::Ordering::Less) {
+        (ax, ay)
+    } else {
+        (ay, ax)
+    };
+    let r2m1 = mathl::sum_of_squares_m1(a, b);
+    let mut re = if mathl::cmp(r2m1.abs(), Fp128::from_f64(0.5))
+        != Some(core::cmp::Ordering::Greater)
     {
-        let r2m1 = mathl::add(mathl::mul(mathl::sub(x, one), mathl::add(x, one)), mathl::mul(y, y));
         mathl::scalbn(mathl::log1p(r2m1), -1)
     } else {
-        mathl::log(mathl::hypot(x, y))
+        mathl::log(mathl::hypot(xs, ys))
     };
+    if lift != 0 {
+        re = mathl::sub(re, mathl::mul(Fp128::from_i64(i64::from(lift)), mathl::log(Fp128::from_i64(2))));
+    }
     C128::new(re, mathl::atan2(y, x))
 }
 
@@ -966,15 +1577,56 @@ pub fn c128_sqrt(z: C128) -> C128 {
     if f128_is_zero(x) && f128_is_zero(y) {
         return C128::new(Fp128::zero(false), y);
     }
-    let ax = x.abs();
-    let t = mathl::sqrt(mathl::scalbn(mathl::add(ax, mathl::hypot(x, y)), -1));
-    let two_t = mathl::scalbn(t, 1);
-    let out = if !x.neg {
-        C128::new(t, mathl::div(y, two_t))
+    // Deep-subnormal inputs: scale up so `hypot` does not raise `FE_UNDERFLOW`
+    // (glibc leaves errno unchanged for these), then scale the root back down.
+    let src_deep = (x.kind == Kind::Zero || (x.kind == Kind::Normal && x.exp < F128_MIN_NORMAL_EXP))
+        && (y.kind == Kind::Zero || (y.kind == Kind::Normal && y.exp < F128_MIN_NORMAL_EXP));
+    let (xs, ys, down) = if src_deep {
+        let xe = if x.kind == Kind::Zero {
+            F128_MIN_NORMAL_EXP
+        } else {
+            x.exp
+        };
+        let ye = if y.kind == Kind::Zero {
+            F128_MIN_NORMAL_EXP
+        } else {
+            y.exp
+        };
+        let peak = if xe > ye { xe } else { ye };
+        // Even lift so the result scale is an integer power of two.
+        let mut lift = (F128_MIN_NORMAL_EXP + 128) - peak;
+        if lift < 0 {
+            lift = 0;
+        }
+        if (lift & 1) != 0 {
+            lift += 1;
+        }
+        (
+            mathl::scalbn(x, lift),
+            mathl::scalbn(y, lift),
+            lift / 2,
+        )
     } else {
-        C128::new(mathl::div(y.abs(), two_t), f128_copysign(t, y))
+        (x, y, 0)
     };
-    c128_signal_underflow(out)
+    let ax = xs.abs();
+    let t = mathl::sqrt(mathl::scalbn(mathl::add(ax, mathl::hypot(xs, ys)), -1));
+    let two_t = mathl::scalbn(t, 1);
+    let out = if !xs.neg {
+        C128::new(t, mathl::div(ys, two_t))
+    } else {
+        C128::new(mathl::div(ys.abs(), two_t), f128_copysign(t, ys))
+    };
+    let out = if down != 0 {
+        C128::new(mathl::scalbn(out.re, -down), mathl::scalbn(out.im, -down))
+    } else {
+        out
+    };
+    if src_deep {
+        out
+    } else {
+        c128_signal_underflow(out)
+    }
 }
 
 /// Complex power `x^y` (`cpowl`).
@@ -1107,27 +1759,42 @@ pub fn c128_tanh(z: C128) -> C128 {
         return C128::new(Fp128::nan(false), Fp128::nan(false));
     }
     if y.kind == Kind::Inf {
+        // `ctanh(±0 + ∞i)` is invalid; real stays ±0 (also feeds `ctan(±∞ + ±0i)`).
         let _ = fp_invalid_f64(1.0);
-        return C128::new(Fp128::nan(false), Fp128::nan(false));
+        return C128::new(
+            if f128_is_zero(x) {
+                x
+            } else {
+                Fp128::nan(false)
+            },
+            Fp128::nan(false),
+        );
     }
     if y.kind == Kind::Nan {
-        return C128::new(Fp128::nan(false), Fp128::nan(false));
+        return C128::new(
+            if f128_is_zero(x) {
+                x
+            } else {
+                Fp128::nan(false)
+            },
+            Fp128::nan(false),
+        );
     }
     let ax = x.abs();
     if ax.kind == Kind::Normal && ax.exp >= 6 {
         let (s, c) = mathl::sincos(y);
         let e2 = mathl::exp(mathl::scalbn(ax, 1).neg());
         let im = mathl::mul(mathl::scalbn(e2, 2), mathl::mul(s, c));
-        return C128::new(f128_copysign(Fp128::from_i64(1), x), im);
+        return c128_signal_underflow(C128::new(f128_copysign(Fp128::from_i64(1), x), im));
     }
     let sh = mathl::sinh(x);
     let ch = mathl::cosh(x);
     let (s, c) = mathl::sincos(y);
     let denom = mathl::add(mathl::mul(sh, sh), mathl::mul(c, c));
-    C128::new(
+    c128_signal_underflow(C128::new(
         mathl::div(mathl::mul(sh, ch), denom),
         mathl::div(mathl::mul(s, c), denom),
-    )
+    ))
 }
 
 /// Complex sine (`csinl`).
@@ -1155,19 +1822,27 @@ fn hull128_acosh_mag(ax: Fp128, ay: Fp128, r: Fp128, s: Fp128, a: Fp128) -> Fp12
     let half_three = Fp128::from_f64(1.5);
     if mathl::cmp(a, half_three) != Some(core::cmp::Ordering::Greater) {
         let ay2 = mathl::mul(ay, ay);
+        // Hull stable `a−1`: never drop the `ay²` limbs. For `ax≥1`,
+        // `a−1 = (ax−1) + ½(ay²/(r+ax+1) + ay²/(s+ax−1))` recovers the pure
+        // real cut when `ay=0` and the complex perturbation otherwise
+        // (critical for `cacos` just left of `−1` with tiny imag).
         let am1 = if mathl::cmp(ax, one) == Some(core::cmp::Ordering::Less) {
             let t1 = mathl::div(ay2, mathl::add(r, mathl::add(one, ax)));
             let t2 = mathl::div(ay2, mathl::add(s, mathl::sub(one, ax)));
             mathl::scalbn(mathl::add(t1, t2), -1)
         } else {
             let t1 = mathl::div(ay2, mathl::add(r, mathl::add(ax, one)));
-            let t2 = mathl::sub(s, mathl::sub(ax, one));
-            mathl::scalbn(mathl::add(t1, t2), -1)
+            // Rationalize `s−(ax−1) = ay²/(s+ax−1)` so the difference never
+            // cancels when `s ≈ ax−1`.
+            let t2 = if f128_is_zero(ay) {
+                Fp128::zero(false)
+            } else {
+                mathl::div(ay2, mathl::add(s, mathl::sub(ax, one)))
+            };
+            mathl::add(mathl::sub(ax, one), mathl::scalbn(mathl::add(t1, t2), -1))
         };
-        mathl::log1p(mathl::add(
-            am1,
-            mathl::sqrt(mathl::mul(am1, mathl::add(a, one))),
-        ))
+        let root = mathl::sqrt(mathl::mul(am1, mathl::add(a, one)));
+        mathl::log1p(mathl::add(am1, root))
     } else {
         mathl::log(mathl::add(
             a,
@@ -1212,14 +1887,16 @@ pub fn c128_asinh(z: C128) -> C128 {
     let y = z.im;
     let pi_2 = mathl::atan2(Fp128::from_i64(1), Fp128::zero(false));
     if f128_is_inf(y) {
-        return C128::new(
-            if f128_is_nan(x) {
-                Fp128::nan(false)
-            } else {
-                Fp128::inf(x.neg)
-            },
-            f128_copysign(pi_2, y),
-        );
+        // `asinh(NaN + ∞i) = ∞ + i·NaN`; `asinh(±∞ + ∞i)` imag is ±π/4.
+        if f128_is_nan(x) {
+            return C128::new(Fp128::inf(false), Fp128::nan(false));
+        }
+        let im = if f128_is_inf(x) {
+            f128_copysign(mathl::scalbn(pi_2, -1), y)
+        } else {
+            f128_copysign(pi_2, y)
+        };
+        return C128::new(Fp128::inf(x.neg), im);
     }
     if f128_is_inf(x) {
         return C128::new(
@@ -1235,10 +1912,31 @@ pub fn c128_asinh(z: C128) -> C128 {
         if f128_is_nan(x) && f128_is_zero(y) {
             return z;
         }
+        if f128_is_zero(x) && f128_is_nan(y) {
+            return C128::new(x, Fp128::nan(false));
+        }
         return C128::new(Fp128::nan(false), Fp128::nan(false));
     }
     let ax = x.abs();
     let ay = y.abs();
+    // `|z| ≫ 1`: `asinh(z) ≈ Log(2z)`. Hull's `hypot(ax, ay±1)` loses the
+    // `±1` (and may overflow) once both parts exceed ~2^60 — imag must stay
+    // `atan2(ay, ax)` (π/4 when `|x|≈|y|`, float64x casinh mid/huge).
+    let max_exp = if ax.exp > ay.exp { ax.exp } else { ay.exp };
+    if max_exp >= 60 {
+        let (mx, mn) = if mathl::cmp(ax, ay) != Some(core::cmp::Ordering::Less) {
+            (ax, ay)
+        } else {
+            (ay, ax)
+        };
+        let ratio = mathl::div(mn, mx);
+        let re = mathl::add(
+            mathl::add(mathl::log(Fp128::from_i64(2)), mathl::log(mx)),
+            mathl::scalbn(mathl::log1p(mathl::mul(ratio, ratio)), -1),
+        );
+        let im = mathl::atan2(ay, ax);
+        return C128::new(f128_copysign(re, x), f128_copysign(im, y));
+    }
     let one = Fp128::from_i64(1);
     let r = mathl::hypot(ax, mathl::add(ay, one));
     let s = mathl::hypot(ax, mathl::sub(ay, one));
@@ -1285,6 +1983,10 @@ pub fn c128_acosh(z: C128) -> C128 {
         );
     }
     if f128_is_nan(x) || f128_is_nan(y) {
+        // `cacosh(±0 + NaN i)` keeps imag = ±π/2 (glibc / C99 Annex G).
+        if f128_is_zero(x) && f128_is_nan(y) {
+            return C128::new(Fp128::nan(false), f128_copysign(pi_2, y));
+        }
         return C128::new(Fp128::nan(false), Fp128::nan(false));
     }
     let ax = x.abs();
@@ -1297,31 +1999,41 @@ pub fn c128_acosh(z: C128) -> C128 {
     let a = mathl::scalbn(rps, -1);
     let re = hull128_acosh_mag(ax, ay, r, s, a);
     let ab = mathl::div(mathl::scalbn(ax, 1), rps);
-    let cos_part = if mathl::cmp(ab, Fp128::from_f64(0.6417)) != Some(core::cmp::Ordering::Greater)
-    {
-        mathl::sqrt(mathl::mul(mathl::sub(one, ab), mathl::add(one, ab)))
+    // When `ax` eats `±1`, `r≈s≈hypot(ax,ay)` and Hull cannot recover; `arg` is
+    // the right leading asymptotic. Below that, never form `r−s` in floating
+    // point — use `r−s = 4·ax/(r+s)` (from `r²−s² = 4·ax`) so `cacos(2^50±i)`
+    // stays inside 9 ulp.
+    let ax_eats_one = mathl::cmp(mathl::add(ax, one), ax) == Some(core::cmp::Ordering::Equal);
+    let theta = if ax_eats_one {
+        mathl::atan2(ay, f128_copysign(ax, x)).abs()
     } else {
-        let one_minus_ab = if mathl::cmp(ax, one) != Some(core::cmp::Ordering::Less) {
-            if f128_is_zero(ay) {
-                Fp128::zero(false)
+        let cos_part =
+            if mathl::cmp(ab, Fp128::from_f64(0.6417)) != Some(core::cmp::Ordering::Greater) {
+                mathl::sqrt(mathl::mul(mathl::sub(one, ab), mathl::add(one, ab)))
             } else {
-                let num = mathl::mul(mathl::mul(ay, ay), mathl::add(mathl::sub(r, s), two));
-                let den = mathl::mul(
-                    mathl::add(s, mathl::sub(ax, one)),
-                    mathl::add(r, mathl::add(ax, one)),
-                );
-                mathl::scalbn(mathl::div(num, den), -1)
-            }
-        } else {
-            let num = mathl::add(
-                mathl::add(mathl::sub(one, ax), s),
-                mathl::div(mathl::mul(ay, ay), mathl::add(r, mathl::add(one, ax))),
-            );
-            mathl::div(num, rps)
-        };
-        mathl::sqrt(mathl::mul(one_minus_ab, mathl::add(one, ab)))
+                let one_minus_ab = if mathl::cmp(ax, one) != Some(core::cmp::Ordering::Less) {
+                    if f128_is_zero(ay) {
+                        Fp128::zero(false)
+                    } else {
+                        let r_minus_s = mathl::div(mathl::scalbn(ax, 2), rps);
+                        let num = mathl::mul(mathl::mul(ay, ay), mathl::add(r_minus_s, two));
+                        let den = mathl::mul(
+                            mathl::add(s, mathl::sub(ax, one)),
+                            mathl::add(r, mathl::add(ax, one)),
+                        );
+                        mathl::scalbn(mathl::div(num, den), -1)
+                    }
+                } else {
+                    let num = mathl::add(
+                        mathl::add(mathl::sub(one, ax), s),
+                        mathl::div(mathl::mul(ay, ay), mathl::add(r, mathl::add(one, ax))),
+                    );
+                    mathl::div(num, rps)
+                };
+                mathl::sqrt(mathl::mul(one_minus_ab, mathl::add(one, ab)))
+            };
+        mathl::atan2(cos_part, f128_copysign(ab, x))
     };
-    let theta = mathl::atan2(cos_part, f128_copysign(ab, x));
     C128::new(re, f128_copysign(theta, y))
 }
 
@@ -1344,6 +2056,11 @@ pub fn c128_atanh(z: C128) -> C128 {
         return C128::new(Fp128::zero(x.neg), f128_copysign(pi_2, y));
     }
     if f128_is_nan(x) || f128_is_nan(y) {
+        // `catanh(±0 + NaN i)` keeps real ±0; `catanh(NaN + ±0 i)` is NaN+NaN
+        // (so `catan(±0 + NaN i)` does not leak a spurious zero real).
+        if f128_is_zero(x) && f128_is_nan(y) {
+            return C128::new(x, Fp128::nan(false));
+        }
         return C128::new(Fp128::nan(false), Fp128::nan(false));
     }
     let ax = x.abs();
@@ -1369,6 +2086,10 @@ pub fn c128_atanh(z: C128) -> C128 {
 /// Complex arc sine (`casinl`).
 #[inline]
 pub fn c128_asin(z: C128) -> C128 {
+    // `casin(±∞ + NaN i) = NaN + i·(±∞)` (sign of imag follows the infinite real).
+    if f128_is_inf(z.re) && f128_is_nan(z.im) {
+        return C128::new(Fp128::nan(false), Fp128::inf(z.re.neg));
+    }
     let w = c128_asinh(C128::new(z.im.neg(), z.re));
     C128::new(w.im, w.re.neg())
 }
@@ -1402,6 +2123,10 @@ pub fn c128_acos(z: C128) -> C128 {
             if x.neg { pi } else { Fp128::zero(false) },
             Fp128::inf(!y.neg),
         );
+    }
+    // C99/glibc: `cacos(±0 + i·qNaN)` keeps a finite real part `π/2`.
+    if f128_is_nan(y) && f128_is_zero(x) {
+        return C128::new(pi_2, Fp128::nan(false));
     }
     if f128_is_nan(x) || f128_is_nan(y) {
         return C128::new(Fp128::nan(false), Fp128::nan(false));
@@ -1497,5 +2222,26 @@ mod tests {
         assert_eq!(lg.re.kind, Kind::Normal);
         // log|z| should be small (near 0), not O(1).
         assert!(lg.re.exp < 0, "clog real part exp={}", lg.re.exp);
+    }
+
+    #[test]
+    fn c128_acos_left_of_minus_one_picks_up_tiny_imag() {
+        // z = -(1 + 2^-112) + i·2^-113: imag(cacos) must exceed the pure-real
+        // acosh(|x|) once the Hull `ay²` limbs are kept (glibc float64x-cacos).
+        let ax = mathl::add(
+            Fp128::from_i64(1),
+            Fp128::from_parts(false, -112, 1u128 << 126),
+        );
+        let ay = Fp128::from_parts(false, -113, 1u128 << 126);
+        let z = C128::new(ax.neg(), ay);
+        let w = c128_acos(z);
+        let pure = mathl::acosh(ax);
+        assert_eq!(w.im.kind, Kind::Normal);
+        assert!(
+            mathl::cmp(w.im.abs(), pure) == Some(core::cmp::Ordering::Greater),
+            "imag {:?} should exceed pure-real acosh {:?}",
+            w.im.abs(),
+            pure
+        );
     }
 }

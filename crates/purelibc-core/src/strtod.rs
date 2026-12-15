@@ -86,8 +86,13 @@ impl NumFormat<'static> {
 enum Class {
     /// No valid subject sequence.
     None,
-    /// `nan` / `nan(...)`.
-    Nan(bool),
+    /// `nan` / `nan(...)` with optional IEEE payload (quiet NaN).
+    Nan {
+        /// Sign bit of the NaN.
+        neg: bool,
+        /// Payload bits to install (already masked by the caller format).
+        payload: u64,
+    },
     /// `inf` / `infinity`.
     Inf(bool),
     /// A number, converted.
@@ -362,17 +367,26 @@ fn convert(
 
     if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"nan") {
         let mut adv = 3usize;
+        let mut payload = 0u64;
         if rest.get(3) == Some(&b'(') {
             let mut j = 4usize;
             while j < rest.len() && (rest[j].is_ascii_alphanumeric() || rest[j] == b'_') {
                 j += 1;
             }
             if j < rest.len() && rest[j] == b')' {
+                let tag = &rest[4..j];
+                if !tag.is_empty() {
+                    let p = crate::strtol::parse_u64_slice(tag, 0, false);
+                    // Whole `n-char-sequence` must be a valid integer (glibc).
+                    if p.consumed == tag.len() {
+                        payload = p.value;
+                    }
+                }
                 adv = j + 1;
             }
         }
         return Converted {
-            class: Class::Nan(neg),
+            class: Class::Nan { neg, payload },
             consumed: i + adv,
         };
     }
@@ -489,7 +503,11 @@ pub fn parse_f64_with(bytes: &[u8], mode: RoundMode, nf: &NumFormat<'_>, group: 
     let c = convert(bytes, &F64, mode, nf, group);
     let (value, status) = match &c.class {
         Class::None => (0.0, FpStatus::NONE),
-        Class::Nan(neg) => (if *neg { -f64::NAN } else { f64::NAN }, FpStatus::NONE),
+        Class::Nan { neg, payload } => {
+            let bits = 0x7ff8_0000_0000_0000u64 | (*payload & 0x0007_ffff_ffff_ffff);
+            let v = f64::from_bits(if *neg { bits | (1u64 << 63) } else { bits });
+            (v, FpStatus::NONE)
+        }
         Class::Inf(neg) => (
             if *neg {
                 f64::NEG_INFINITY
@@ -531,7 +549,11 @@ pub fn parse_f32_with(bytes: &[u8], mode: RoundMode, nf: &NumFormat<'_>, group: 
     let c = convert(bytes, &F32, mode, nf, group);
     let (value, status) = match &c.class {
         Class::None => (0.0, FpStatus::NONE),
-        Class::Nan(neg) => (if *neg { -f32::NAN } else { f32::NAN }, FpStatus::NONE),
+        Class::Nan { neg, payload } => {
+            let bits = 0x7fc0_0000u32 | (*payload as u32 & 0x003f_ffff);
+            let v = f32::from_bits(if *neg { bits | (1u32 << 31) } else { bits });
+            (v, FpStatus::NONE)
+        }
         Class::Inf(neg) => (
             if *neg {
                 f32::NEG_INFINITY
@@ -578,7 +600,20 @@ pub fn parse_ldbl_with(
     let c = convert(bytes, &LDBL, mode, nf, group);
     let (value, status) = match &c.class {
         Class::None => (LongDouble::zero(false), FpStatus::NONE),
-        Class::Nan(neg) => (LongDouble::nan(*neg), FpStatus::NONE),
+        Class::Nan { neg, payload } => {
+            // Quiet binary128 NaN: bit 111 is quiet; lower bits are payload.
+            (
+                LongDouble {
+                    neg: *neg,
+                    is_zero: false,
+                    is_inf: false,
+                    is_nan: true,
+                    sig: (1u128 << 111) | (u128::from(*payload) & ((1u128 << 111) - 1)),
+                    exp2: 0,
+                },
+                FpStatus::NONE,
+            )
+        }
         Class::Inf(neg) => (LongDouble::infinity(*neg), FpStatus::NONE),
         Class::Number(o) => (ldbl_from_outcome(o), FpStatus::of(o)),
     };

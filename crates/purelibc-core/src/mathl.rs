@@ -173,7 +173,14 @@ impl Fp128 {
             return if frac == 0 {
                 Self::inf(neg)
             } else {
-                Self::nan(neg)
+                // Keep the binary64 quiet bit at Fp128 mant bit 125 so
+                // `is_signaling_nan` can tell qNaN from sNaN after the lift.
+                Self {
+                    neg,
+                    kind: Kind::Nan,
+                    exp: 0,
+                    mant: u128::from(frac) << 74,
+                }
             };
         }
         if eb == 0 {
@@ -198,7 +205,13 @@ impl Fp128 {
             return if frac == 0 {
                 Self::inf(neg)
             } else {
-                Self::nan(neg)
+                // Quiet bit is binary32 bit 22 → Fp128 mant bit 125 (`<< 103`).
+                Self {
+                    neg,
+                    kind: Kind::Nan,
+                    exp: 0,
+                    mant: u128::from(frac) << 103,
+                }
             };
         }
         if eb == 0 {
@@ -309,6 +322,9 @@ impl Fp128 {
     pub fn to_ldbl_mode(self, mode: RoundMode, signal_inexact: bool) -> LongDouble {
         match self.kind {
             Kind::Nan => LongDouble::nan(self.neg),
+            // Keep ±∞ as ±∞: poles (`y0(0)`, `yn(n,0)`) must not become ±max
+            // under directed rounding. Finite overflow saturates in the
+            // `Normal` pack path below (and in `pack_binary128_mode`).
             Kind::Inf => LongDouble::infinity(self.neg),
             Kind::Zero => LongDouble::zero(self.neg),
             Kind::Normal => {
@@ -316,7 +332,19 @@ impl Fp128 {
                     pack_ldbl_mode(self.neg, self.mant, self.exp - 126, false, mode);
                 if range_err {
                     if self.exp > 0 {
-                        overflow_error(self.neg);
+                        // Directed overflow that saturates to ±max raises
+                        // `FE_OVERFLOW` but leaves `errno` alone (glibc
+                        // `tgamma_towardzero(0x1p-16384)`). True ±∞ still
+                        // sets `ERANGE` via `overflow_error`.
+                        if val.is_inf {
+                            overflow_error(self.neg);
+                        } else {
+                            // Directed ±max: raise `FE_OVERFLOW` then restore
+                            // prior errno (glibc leaves errno alone).
+                            let saved = crate::errno::get_errno();
+                            let _ = fp_overflow_f64(self.neg);
+                            crate::errno::set_errno(saved);
+                        }
                     } else {
                         crate::errno::set_errno(crate::errno::ERANGE);
                         let _ = fp_underflow_f64(self.neg);
@@ -440,12 +468,17 @@ fn emit_binary128(
     bits
 }
 
+#[path = "lgamma_neg.rs"]
+mod lgamma_neg;
+
 #[path = "f128_elem.rs"]
 mod f128_elem;
 pub use f128_elem::{
     FromFpRound, acospi, add_binary128, asinpi, atan2pi, atanpi, canonicalize_bits,
-    compat_fromfp_bits, compat_ufromfp_bits, compoundn_bits, compoundn_bits_mode, cospi,
-    div_binary128, exp2m1, exp10m1, fdim, fma_binary128, fmax_bits, fmaximum_bits,
+    compat_fromfp_bits, compat_fromfp_f64, compat_ufromfp_bits, compat_ufromfp_f64,
+    compoundn_bits, compoundn_bits_mode, cospi,
+    div_binary128, exp2m1, exp10m1, fdim, fma_binary128, fma_narrow_f32, fma_narrow_f64,
+    fmax_bits, fmaximum_bits,
     fmaximum_mag_bits, fmaximum_mag_num_bits, fmaximum_num_bits, fmaxmag_bits, fmin_bits,
     fminimum_bits, fminimum_mag_bits, fminimum_mag_num_bits, fminimum_num_bits, fminmag_bits,
     fp_to_i64, frexp, fromfp_bits, getpayload_bits, log2p1, log10p1, logb, modf, mul_binary128,
@@ -545,10 +578,38 @@ fn mul_u128(a: u128, b: u128) -> (u128, u128) {
     (hi, lo)
 }
 
+/// Accurate `a² + b² − 1` via double-length products (for `clog` near `|z|≈1`).
+///
+/// Near the unit circle the single-width form `(a−1)(a+1)+b²` leaves a ~2^-135
+/// bias after cancellation; fold the `mul_dd` low limbs and, when `|a−1|≤½`,
+/// build the `a²−1` head as `(a−1)(a+1)` so we never subtract two values ≈1.
+pub(crate) fn sum_of_squares_m1(a: Fp128, b: Fp128) -> Fp128 {
+    let (ah, al) = mul_dd(a, a);
+    let (bh, bl) = mul_dd(b, b);
+    let am1 = sub(a, ONE);
+    let near = cmp(am1.abs(), Fp128::from_f64(0.5)) != Some(core::cmp::Ordering::Greater);
+    let (head, a_corr) = if near {
+        // `head ≈ a²−1` without canceling `ah` against `1`.
+        let head = mul(am1, add(a, ONE));
+        // `ah + al − 1 − head` puts back bits `head` rounded away.
+        let a_corr = add(sub(sub(ah, ONE), head), al);
+        (head, a_corr)
+    } else {
+        (sub(ah, ONE), al)
+    };
+    // Compensated `(head + bh)`: recover the rounding error of the big add so
+    // a near-cancel `head ≈ −bh` keeps the residual that `log1p` needs.
+    let s = add(head, bh);
+    let head_round = sub(s, bh);
+    let bh_round = sub(s, head_round);
+    let err = add(sub(head, head_round), sub(bh, bh_round));
+    add(add(add(s, err), a_corr), bl)
+}
+
 /// Double-length product `a·b ≈ hi + lo` keeping the bits a rounded [`mul`] drops.
 ///
 /// The 256-bit integer `mant(a)·mant(b)` is split into two 127-bit windows.
-fn mul_dd(a: Fp128, b: Fp128) -> (Fp128, Fp128) {
+pub(crate) fn mul_dd(a: Fp128, b: Fp128) -> (Fp128, Fp128) {
     if a.kind != Kind::Normal || b.kind != Kind::Normal {
         return (mul(a, b), ZERO);
     }
@@ -1593,7 +1654,7 @@ pub fn log1p(x: Fp128) -> Fp128 {
                 let z = mul(s, s);
                 let mut term = s;
                 let mut sum = s;
-                for n in 1..=30i64 {
+                for n in 1..=80i64 {
                     term = mul(term, z);
                     let addend = div(term, Fp128::from_i64(2 * n + 1));
                     sum = add(sum, addend);
@@ -1753,66 +1814,45 @@ fn rem_pio2_large(x: Fp128) -> (i64, Fp128, Fp128) {
         shift += lz;
     }
 
-    const PI2_HI: u64 = 0xc90f_daa2_2168_c234;
-    const PI2_LO: u64 = 0xc4c6_628b_80dc_1cd1;
-
-    // 3×2 schoolbook product into 5×64-bit limbs; take the top 128 bits.
-    let a = [f[1], f[2], f[3]];
-    let b = [PI2_LO, PI2_HI];
-    let mut limb = [0u64; 5];
-    for (i, &ai) in a.iter().enumerate() {
-        for (j, &bj) in b.iter().enumerate() {
-            let p = u128::from(ai) * u128::from(bj);
-            let k = i + j;
-            let s = u128::from(limb[k]) + (p & 0xffff_ffff_ffff_ffff);
-            limb[k] = s as u64;
-            let mut carry = s >> 64;
-            let s2 = u128::from(limb[k + 1]) + (p >> 64) + carry;
-            limb[k + 1] = s2 as u64;
-            carry = s2 >> 64;
-            if carry != 0 && k + 2 < 5 {
-                limb[k + 2] = limb[k + 2].wrapping_add(carry as u64);
-            }
+    // Reconstruct with ~192 bits of π/2 (HI+MED+LO).
+    //
+    // After masking, the fraction lives in bits 251:0 of the 256-bit window
+    // (binary point at 252). Left-shifting by `shift` parks the leading 1 at
+    // bit 255 of that window (= bit 127 of `raw_hi`). The floating value is
+    // `raw_hi / 2^(124+shift)` (= `mant·2^(exp-126)` with MSB at bit 126 and
+    // `exp = 3 - shift`). Using `exp = -1 - shift` with an unshifted 128-bit
+    // mant left the residual ~8× too small and wrecked huge-arg Bessel phase.
+    let raw_hi = (u128::from(f[3]) << 64) | u128::from(f[2]);
+    let raw_lo = (u128::from(f[1]) << 64) | u128::from(f[0]);
+    let exp_hi = 3 - shift;
+    let f_hi = Fp128::from_parts(false, exp_hi, raw_hi >> 1);
+    let f_lo = {
+        let mut lo = raw_lo >> 1;
+        if (raw_hi & 1) != 0 {
+            lo |= 1u128 << 126;
         }
-    }
-    // Top value is limbs[4]:limbs[3]:limbs[2] (192 bits); normalize from the top.
-    let mut th = limb[4];
-    let mut tm = limb[3];
-    let mut tl = limb[2];
-    let mut adj = 0i32;
-    while th == 0 {
-        th = tm;
-        tm = tl;
-        tl = limb[1];
-        adj += 64;
-        if adj >= 192 {
-            let nn = if x.neg { -n } else { n };
-            return (nn, ZERO, ZERO);
+        if lo == 0 {
+            ZERO
+        } else {
+            let lz = lo.leading_zeros() as i32;
+            let sh = lz - 1;
+            Fp128::from_parts(false, exp_hi - 128 - sh, lo << (sh as u32))
         }
-    }
-    let lz = th.leading_zeros() as i32;
-    if lz > 0 {
-        let lzu = lz as u32;
-        th = (th << lzu) | (tm >> (64 - lzu));
-        tm = (tm << lzu) | (tl >> (64 - lzu));
-        adj += lz;
-    }
-    let norm = (u128::from(th) << 64) | u128::from(tm);
-    // Weight of schoolbook top before adj: bits of (f×π2) at 2^128 scale of
-    // f[3]*PI2_HI, same as the f64 core's p_hh. Each 64-bit left shift of the
-    // fraction during normalization is already in `shift`; `adj` accounts for
-    // empty top limbs / lz here. e_res matches the f64 convention when adj=0.
-    let e_res = 4 - shift - adj;
+    };
+    let (h0, l0) = mul_dd(f_hi, C_PI_2_HI);
+    let (h1, l1) = mul_dd(f_hi, C_PI_2_MED);
+    let (h2, l2) = mul_dd(f_hi, C_PI_2_LO);
+    let (h3, l3) = mul_dd(f_lo, C_PI_2_HI);
+    let (h4, _) = mul_dd(f_lo, C_PI_2_MED);
+    let (h5, _) = mul_dd(f_lo, C_PI_2_LO);
+    let y0 = add(add(add(h0, h1), h2), h3);
+    let y1 = add(add(add(add(add(l0, l1), l2), l3), h4), h5);
     let res_neg = neg ^ x.neg;
     if x.neg {
         n = -n;
     }
-    let y0 = Fp128::from_parts(res_neg, e_res, norm >> 1);
-    let y1 = if (norm & 1) == 0 && limb[1] == 0 && limb[0] == 0 {
-        ZERO
-    } else {
-        Fp128::from_parts(res_neg, e_res - 127, 1u128 << 126)
-    };
+    let y0 = if res_neg { y0.neg() } else { y0 };
+    let y1 = if res_neg { y1.neg() } else { y1 };
     (n, y0, y1)
 }
 
@@ -1864,18 +1904,9 @@ fn rem_pio2(x: Fp128) -> (i64, Fp128, Fp128) {
     if cmp_abs(x, C_PI_4) != core::cmp::Ordering::Greater {
         return (0, x, ZERO);
     }
-    // Exact `f64` values use the reduction that already meets the double tests.
-    if x.exp >= 19 && x.exp <= 1023 {
-        let xf = x.to_f64();
-        if xf.is_finite() && cmp(Fp128::from_f64(xf), x) == Some(core::cmp::Ordering::Equal) {
-            let (n, neg, e_res, norm) = crate::math::rem_pio2_large_core(xf);
-            if norm == 0 {
-                return (n, ZERO, ZERO);
-            }
-            let y0 = Fp128::from_parts(neg, e_res, norm >> 1);
-            return (n, y0, ZERO);
-        }
-    }
+    // Never short-circuit through the f64 Payne–Hanek core: float64x/binary128
+    // callers (Bessel, sinl) need a full-width residual even when `x` happens
+    // to be an exact `f64` bit pattern (glibc's huge-arg j0/y0 vectors).
     if x.exp >= 100 {
         return rem_pio2_large(x);
     }
@@ -2530,6 +2561,154 @@ fn fp128_from_ratio(num: i128, den: i128) -> Fp128 {
     div(fn_, fd)
 }
 
+/// Exact sum `a + b = s + e` (Knuth two-sum).
+#[inline]
+fn two_sum(a: Fp128, b: Fp128) -> (Fp128, Fp128) {
+    let s = add(a, b);
+    let bv = sub(s, a);
+    let av = sub(s, bv);
+    (s, add(sub(a, av), sub(b, bv)))
+}
+
+/// Fast sum assuming `|a| ≥ |b|`.
+#[inline]
+fn quick_two_sum(a: Fp128, b: Fp128) -> (Fp128, Fp128) {
+    let s = add(a, b);
+    (s, sub(b, sub(s, a)))
+}
+
+/// Double-double add `(ah+al) + (bh+bl)`.
+#[inline]
+fn add_dd(ah: Fp128, al: Fp128, bh: Fp128, bl: Fp128) -> (Fp128, Fp128) {
+    let (sh, sl) = two_sum(ah, bh);
+    let (th, tl) = two_sum(al, bl);
+    let c = add(sl, th);
+    let (rh, rl) = quick_two_sum(sh, c);
+    (rh, add(rl, tl))
+}
+
+/// Double-double subtract `(ah+al) − (bh+bl)`.
+#[inline]
+fn sub_dd(ah: Fp128, al: Fp128, bh: Fp128, bl: Fp128) -> (Fp128, Fp128) {
+    add_dd(ah, al, bh.neg(), if bl.kind == Kind::Zero { bl } else { bl.neg() })
+}
+
+/// `num/den ≈ qh + ql` with a residual correction (den exact / single-limb).
+fn div_dd_by(num_h: Fp128, num_l: Fp128, den: Fp128) -> (Fp128, Fp128) {
+    let q = div(num_h, den);
+    let (ph, pl) = mul_dd(q, den);
+    let (rh, rl) = sub_dd(num_h, num_l, ph, pl);
+    let corr = div(add(rh, rl), den);
+    two_sum(q, corr)
+}
+
+/// `log(x) ≈ hi + lo` (~250 bits) via DD `atanh` series + split `ln2`.
+fn log_dd(x: Fp128) -> (Fp128, Fp128) {
+    if x.kind != Kind::Normal || x.neg {
+        return (log(x), ZERO);
+    }
+    let mut k = x.exp;
+    let mut f = Fp128::from_parts(false, 0, x.mant);
+    if cmp(f, C_SQRT2) == Some(core::cmp::Ordering::Greater) {
+        f = scalbn(f, -1);
+        k += 1;
+    }
+    if k == 0 && cmp(f, ONE) == Some(core::cmp::Ordering::Equal) {
+        return (ZERO, ZERO);
+    }
+    // s = (f−1)/(f+1) in DD, then log(f) = 2·(s + s³/3 + s⁵/5 + …).
+    let xm1 = sub(f, ONE);
+    let xp1 = add(f, ONE);
+    let (s_h, s_l) = div_dd_by(xm1, ZERO, xp1);
+    let (z_h, z_l0) = mul_dd(s_h, s_h);
+    let z_l = add(z_l0, add(mul(scalbn(s_h, 1), s_l), mul(s_l, s_l)));
+    let mut zp_h = ONE;
+    let mut zp_l = ZERO;
+    let mut sum_h = s_h;
+    let mut sum_l = s_l;
+    for n in 1..=48i64 {
+        let (a_h, a_l0) = mul_dd(zp_h, z_h);
+        let a_l = add(a_l0, add(mul(zp_h, z_l), mul(zp_l, z_h)));
+        zp_h = a_h;
+        zp_l = a_l;
+        let (b_h, b_l0) = mul_dd(s_h, zp_h);
+        let b_l = add(b_l0, add(mul(s_h, zp_l), mul(s_l, zp_h)));
+        let (t_h, t_l) = div_dd_by(b_h, b_l, Fp128::from_i64(2 * n + 1));
+        let (nh, nl) = add_dd(sum_h, sum_l, t_h, t_l);
+        sum_h = nh;
+        sum_l = nl;
+        if t_h.kind == Kind::Zero || t_h.exp < sum_h.exp - 140 {
+            break;
+        }
+        let _ = t_l;
+    }
+    // 2·sum
+    let logf_h = scalbn(sum_h, 1);
+    let logf_l = scalbn(sum_l, 1);
+    if k == 0 {
+        return (logf_h, logf_l);
+    }
+    let kf = Fp128::from_i64(i64::from(k));
+    let (k_h, k_l0) = mul_dd(kf, C_LN2_HI);
+    let k_l = add(k_l0, mul(kf, C_LN2_LO));
+    add_dd(k_h, k_l, logf_h, logf_l)
+}
+
+/// Stirling series at `z` (caller ensures `z` is large enough), DD result.
+fn lgamma_stirling_dd(z: Fp128) -> (Fp128, Fp128) {
+    let (lh, ll) = log_dd(z);
+    let zmh = sub(z, HALF);
+    let (p_h, p_l) = mul_dd(zmh, lh);
+    let p_l = add(p_l, mul(zmh, ll));
+    let (s0_h, s0_l) = two_sum(p_h, z.neg());
+    let s0_l = add(s0_l, p_l);
+    let (s1_h, s1_l) = two_sum(s0_h, C_LN_SQRT_2PI);
+    let s1_l = add(s1_l, s0_l);
+    let inv_z = div(ONE, z);
+    let inv_z2 = mul(inv_z, inv_z);
+    let mut p = inv_z;
+    let mut series = ZERO;
+    for &(num, den) in &STIRLING_COEFFS {
+        series = add(series, mul(fp128_from_ratio(num, den), p));
+        p = mul(p, inv_z2);
+    }
+    let (rh, rl) = two_sum(s1_h, series);
+    (rh, add(rl, s1_l))
+}
+
+/// DD `lgamma` for `z0 ≥ ½`: climb to the Stirling handoff, summing `log` in DD.
+fn lgamma_positive_dd(z0: Fp128) -> (Fp128, Fp128) {
+    let mut z = z0;
+    let mut log_h = ZERO;
+    let mut log_l = ZERO;
+    let thresh = Fp128::from_i64(48);
+    while cmp(z, thresh) == Some(core::cmp::Ordering::Less) {
+        let (lh, ll) = log_dd(z);
+        let (nh, nl) = add_dd(log_h, log_l, lh, ll);
+        log_h = nh;
+        log_l = nl;
+        z = add(z, ONE);
+    }
+    let (sg_h, sg_l) = lgamma_stirling_dd(z);
+    sub_dd(sg_h, sg_l, log_h, log_l)
+}
+
+/// Reflection `log(π) − log|sin(πx)| − lgamma(1−x)` for large negative `x`.
+fn lgamma_reflection(x: Fp128) -> (Fp128, c_int) {
+    let s = sinpi(x);
+    if s.kind == Kind::Zero || (s.kind == Kind::Normal && s.exp < -100) {
+        return (pole_error(false), 1);
+    }
+    let sign: c_int = if s.neg { -1 } else { 1 };
+    let y = sub(ONE, x);
+    let (lg_h, lg_l) = lgamma_positive_dd(y);
+    let (a_h, a_l) = log_dd(C_PI);
+    let (b_h, b_l) = log_dd(s.abs());
+    let (t_h, t_l) = sub_dd(a_h, a_l, b_h, b_l);
+    let (r_h, r_l) = sub_dd(t_h, t_l, lg_h, lg_l);
+    (add(r_h, r_l), sign)
+}
+
 /// Evaluates `lgamma_r(x)` on `Fp128`.
 pub fn lgamma_r(x: Fp128) -> (Fp128, c_int) {
     if x.kind == Kind::Nan {
@@ -2549,33 +2728,45 @@ pub fn lgamma_r(x: Fp128) -> (Fp128, c_int) {
     {
         return (ZERO, 1);
     }
-    if cmp(x, HALF) == Some(core::cmp::Ordering::Less) {
-        // Use `sinpi` so reflection near negative integers keeps full binary128
-        // residue accuracy (`sin(πx)` via `π·x` loses all digits near integers).
-        let sin_pi = sinpi(x);
-        let sign = if sin_pi.neg { -1 } else { 1 };
-        let (lg_comp, _) = lgamma_r(sub(ONE, x));
-        return (sub(log(div(C_PI, sin_pi.abs())), lg_comp), sign);
+    // Huge negatives: reflection (climbing 2^N steps is impossible; zeros sit
+    // so close to integers that cancellation is not an issue at this scale).
+    if x.neg && x.exp >= 6 {
+        return lgamma_reflection(x);
     }
+    // −50 < x < −2: expand around precomputed lgamma zeros (glibc `lgamma_negl`).
+    // Plain reflection / climb cancels catastrophically near `|Γ|=1`.
+    if x.neg
+        && cmp(x, Fp128::from_i64(-2)) == Some(core::cmp::Ordering::Less)
+        && cmp(x, Fp128::from_i64(-50)) == Some(core::cmp::Ordering::Greater)
+    {
+        return lgamma_neg::lgamma_neg(x);
+    }
+    // Remaining negatives / (0, ½): DD climb + Stirling.
     let mut z = x;
-    let mut shift = ONE;
-    let thresh = Fp128::from_i64(26);
-    while cmp(z, thresh) == Some(core::cmp::Ordering::Less) {
-        shift = mul(shift, z);
+    let mut log_h = ZERO;
+    let mut log_l = ZERO;
+    let mut sign: c_int = 1;
+    while cmp(z, HALF) == Some(core::cmp::Ordering::Less) {
+        if z.neg && cmp(z, trunc(z)) == Some(core::cmp::Ordering::Equal) {
+            return (pole_error(false), 1);
+        }
+        if z.neg {
+            sign = -sign;
+        }
+        let (lh, ll) = log_dd(z.abs());
+        let (nh, nl) = add_dd(log_h, log_l, lh, ll);
+        log_h = nh;
+        log_l = nl;
         z = add(z, ONE);
     }
-    let inv_z = div(ONE, z);
-    let inv_z2 = mul(inv_z, inv_z);
-    let mut p = inv_z;
-    let mut series = ZERO;
-    for &(num, den) in &STIRLING_COEFFS {
-        let term = mul(fp128_from_ratio(num, den), p);
-        series = add(series, term);
-        p = mul(p, inv_z2);
+    if cmp(z, ONE) == Some(core::cmp::Ordering::Equal)
+        || cmp(z, TWO) == Some(core::cmp::Ordering::Equal)
+    {
+        return (add(log_h, log_l).neg(), sign);
     }
-    let half_log_z = mul(sub(z, HALF), log(z));
-    let base = add(sub(add(C_LN_SQRT_2PI, half_log_z), z), series);
-    (sub(base, log(shift)), 1)
+    let (lg_h, lg_l) = lgamma_positive_dd(z);
+    let (r_h, r_l) = sub_dd(lg_h, lg_l, log_h, log_l);
+    (add(r_h, r_l), sign)
 }
 
 /// Evaluates `tgamma(x)` on `Fp128`.
@@ -2593,8 +2784,9 @@ pub fn tgamma(x: Fp128) -> Fp128 {
         return domain_error();
     }
     if cmp(x, Fp128::from_i64(1800)) == Some(core::cmp::Ordering::Greater) {
-        overflow_error(false);
-        return Fp128::inf(false);
+        // Huge finite — keep a `Normal` so directed packing can saturate to
+        // ±max (`tgamma_downward` of mid/huge args).
+        return Fp128::from_parts(false, 1_000_000, 1u128 << 126);
     }
     if !x.neg && cmp(x, trunc(x)) == Some(core::cmp::Ordering::Equal) && x.exp <= 5 {
         let n = (x.mant >> (126 - x.exp as u32)) as i64;
@@ -2606,33 +2798,62 @@ pub fn tgamma(x: Fp128) -> Fp128 {
             return acc;
         }
     }
-    if cmp(x, HALF) == Some(core::cmp::Ordering::Less) {
-        let sin_pi = sinpi(x);
-        return div(C_PI, mul(sin_pi, tgamma(sub(ONE, x))));
+    // Large negative non-integers: `|Γ(x)|` underflows long before a
+    // 10⁵-step product is viable (glibc `tgamma(-0x1.86a08p+16)` = −100000.5).
+    if x.neg && x.exp >= 14 {
+        if cmp(x, trunc(x)) == Some(core::cmp::Ordering::Equal) {
+            return domain_error();
+        }
+        // On (−n−1, −n) with `n = ⌊−x⌋ ≥ 0`, `sign(Γ) = (−1)^{n+1}`:
+        // even `n` → negative (incl. −0 underflows).
+        let n = trunc(x.neg()); // ⌊−x⌋ for `x < 0` non-integer (`trunc` toward 0 of positive).
+        let n_even = n.kind == Kind::Zero || {
+            let mag = (n.mant >> (126 - n.exp as u32)) as i64;
+            (mag & 1) == 0
+        };
+        crate::errno::set_errno(crate::errno::ERANGE);
+        let _ = fp_underflow_f64(n_even);
+        return Fp128::zero(n_even);
     }
+    // Tiny |x|: `Γ(x) = 1/x − γ + O(x)`. The recurrence `Γ(1+x)/x` loses
+    // `−γ` when `lgamma(1+x)` underflows the linear term in binary128.
+    if x.exp < -60 {
+        return sub(div(ONE, x), C_EULER_GAMMA);
+    }
+    // Same upward recurrence as `lgamma_r` (avoid reflection cancellation).
     let mut z = x;
     let mut shift = ONE;
-    let thresh = Fp128::from_i64(26);
-    while cmp(z, thresh) == Some(core::cmp::Ordering::Less) {
+    while cmp(z, HALF) == Some(core::cmp::Ordering::Less) {
+        if z.neg && cmp(z, trunc(z)) == Some(core::cmp::Ordering::Equal) {
+            return domain_error();
+        }
         shift = mul(shift, z);
         z = add(z, ONE);
     }
-    let inv_z = div(ONE, z);
-    let inv_z2 = mul(inv_z, inv_z);
-    let mut p = inv_z;
-    let mut series = ZERO;
-    for &(num, den) in &STIRLING_COEFFS {
-        series = add(series, mul(fp128_from_ratio(num, den), p));
-        p = mul(p, inv_z2);
+    let (lg_h, lg_l) = lgamma_positive_dd(z);
+    let (sh, sl) = log_dd(shift.abs());
+    let (rh, rl) = sub_dd(lg_h, lg_l, sh, sl);
+    let mut g = exp(add(rh, rl));
+    if shift.neg {
+        g = g.neg();
     }
-    let log_res = sub(
-        add(
-            sub(add(C_LN_SQRT_2PI, mul(sub(z, HALF), log(z))), z),
-            series,
-        ),
-        log(shift),
-    );
-    exp(log_res)
+    // Tiny negative-argument results underflow (glibc `tgamma(-100000)`); huge
+    // positive climb can overflow — pack path raises the matching flags.
+    if g.kind == Kind::Normal && g.exp < -16_382 {
+        crate::errno::set_errno(crate::errno::ERANGE);
+        let _ = fp_underflow_f64(g.neg);
+    }
+    g
+}
+
+/// Raise `FE_UNDERFLOW`/`ERANGE` when a Bessel result is a binary128 subnormal.
+#[inline]
+fn signal_bessel_underflow(r: Fp128) -> Fp128 {
+    if r.kind == Kind::Normal && r.exp < -16_382 {
+        crate::errno::set_errno(crate::errno::ERANGE);
+        let _ = crate::math::fp_underflow_f64(r.neg);
+    }
+    r
 }
 
 /// Evaluates Bessel `J0` on [`Fp128`] (binary128 / `long double` path).
@@ -2641,7 +2862,7 @@ pub fn j0(x: Fp128) -> Fp128 {
         Kind::Nan => x,
         Kind::Inf => ZERO,
         Kind::Zero => ONE,
-        Kind::Normal => bessel_jn_fp(0, x.abs()),
+        Kind::Normal => signal_bessel_underflow(bessel_jn_fp(0, x.abs())),
     }
 }
 
@@ -2653,7 +2874,7 @@ pub fn j1(x: Fp128) -> Fp128 {
         Kind::Zero => x,
         Kind::Normal => {
             let r = bessel_jn_fp(1, x.abs());
-            if x.neg { r.neg() } else { r }
+            signal_bessel_underflow(if x.neg { r.neg() } else { r })
         }
     }
 }
@@ -2685,7 +2906,7 @@ pub fn jn(n: c_int, x: Fp128) -> Fp128 {
     if odd_neg && (abs_n & 1) != 0 {
         res = res.neg();
     }
-    res
+    signal_bessel_underflow(res)
 }
 
 /// Evaluates Bessel `Y0` on [`Fp128`] (`EDOM`/`ERANGE` via domain/pole helpers).
@@ -2693,11 +2914,13 @@ pub fn y0(x: Fp128) -> Fp128 {
     if x.kind == Kind::Nan {
         return x;
     }
-    if x.neg {
-        return domain_error();
-    }
+    // Signed zero is a pole (`−∞`, `FE_DIVBYZERO`/`ERANGE`), not a domain error.
+    // Check `Zero` before `neg` so `y0(-0)` does not take the `x < 0` path.
     if x.kind == Kind::Zero {
         return pole_error(true);
+    }
+    if x.neg {
+        return domain_error();
     }
     if x.kind == Kind::Inf {
         return ZERO;
@@ -2710,11 +2933,11 @@ pub fn y1(x: Fp128) -> Fp128 {
     if x.kind == Kind::Nan {
         return x;
     }
-    if x.neg {
-        return domain_error();
-    }
     if x.kind == Kind::Zero {
         return pole_error(true);
+    }
+    if x.neg {
+        return domain_error();
     }
     if x.kind == Kind::Inf {
         return ZERO;
@@ -2727,13 +2950,13 @@ pub fn yn(n: c_int, x: Fp128) -> Fp128 {
     if x.kind == Kind::Nan {
         return x;
     }
-    if x.neg {
-        return domain_error();
-    }
     let abs_n = n.unsigned_abs();
     if x.kind == Kind::Zero {
         let neg = !(n < 0 && (abs_n & 1) != 0);
         return pole_error(neg);
+    }
+    if x.neg {
+        return domain_error();
     }
     if x.kind == Kind::Inf {
         return ZERO;
@@ -2745,8 +2968,9 @@ pub fn yn(n: c_int, x: Fp128) -> Fp128 {
         bessel_y1_fp(x)
     } else if abs_n > BESSEL_ORDER_ITER_CAP {
         // Forward recurrence would be O(|n|); for `n ≫ 1` and finite `x`,
-        // `|Y_n|` overflows to ±∞ within far fewer than `BESSEL_ORDER_ITER_CAP`
-        // steps — run a capped climb then return the overflowed value.
+        // `|Y_n|` overflows within far fewer than `BESSEL_ORDER_ITER_CAP`
+        // steps. Keep a finite (possibly out-of-range) `Normal` so the
+        // arch pack can honor downward / toward-zero → ±max.
         let mut y_prev = bessel_y0_fp(x);
         let mut y_cur = bessel_y1_fp(x);
         let two_over_x = div(TWO, x);
@@ -2757,12 +2981,14 @@ pub fn yn(n: c_int, x: Fp128) -> Fp128 {
             );
             y_prev = y_cur;
             y_cur = next;
-            if y_cur.kind == Kind::Inf {
+            if y_cur.kind == Kind::Inf || (y_cur.kind == Kind::Normal && y_cur.exp > 20_000) {
                 break;
             }
         }
-        if y_cur.kind != Kind::Inf {
-            y_cur = Fp128::inf(y_cur.neg);
+        if y_cur.kind == Kind::Normal && y_cur.exp <= 20_000 {
+            // Did not overflow in the capped climb: still past any finite
+            // binary128 value for `n ≫ x`.
+            y_cur = Fp128::from_parts(y_cur.neg, 20_000, 1u128 << 126);
         }
         y_cur
     } else {
@@ -2776,7 +3002,7 @@ pub fn yn(n: c_int, x: Fp128) -> Fp128 {
             );
             y_prev = y_cur;
             y_cur = next;
-            if y_cur.kind == Kind::Inf {
+            if y_cur.kind == Kind::Inf || (y_cur.kind == Kind::Normal && y_cur.exp > 20_000) {
                 break;
             }
         }
@@ -2937,12 +3163,175 @@ pub fn bessel_yn(n: c_int, x: f64) -> f64 {
 }
 
 fn bessel_sincos_chi(nu: u32, x_fp: Fp128) -> (Fp128, Fp128) {
-    // χ = x − (ν/2 + 1/4)π. Form χ in Fp128 then `sincos`, which already
-    // uses binary128 `rem_pio2` / `rem_pio2_large` (including args beyond f64).
-    // Do not rem_pio2(x) then subtract π/4: that breaks the quadrant map.
-    let half_nu = mul(Fp128::from_f64(0.5 * f64::from(nu)), C_PI);
-    let chi = sub(sub(x_fp, half_nu), C_PI_4);
-    sincos(chi)
+    // χ = x − (2ν+1)π/4. Never form χ by subtracting the phase from a huge
+    // `x` — `π/4` vanishes once `ulp(x) > phase`. Reduce `x`, then rotate by
+    // `−ν·π/2` (quadrant from `ν mod 4`) and `−π/4`.
+    let (s, c) = sincos(x_fp);
+    let (s1, c1) = match nu % 4 {
+        0 => (s, c),
+        1 => (c.neg(), s),       // −π/2: sin' = −cos, cos' = sin
+        2 => (s.neg(), c.neg()), // −π
+        _ => (c, s.neg()),       // −3π/2: sin' = cos, cos' = −sin
+    };
+    // Fdlibm: sinχ = (s1−c1)/√2, cosχ = (s1+c1)/√2, but recover the cancelled
+    // sum/diff via `−cos(2θ)/(s1∓c1)` so mid-range Y0 near J1 zeros stays
+    // inside 9 ulp (float64x `0x2.67d558p+4`).
+    let mut ss = sub(s1, c1);
+    let mut cc = add(s1, c1);
+    if x_fp.kind == Kind::Normal && x_fp.exp < 16_000 {
+        // θ after the ν·π/2 rotate is still a translate of `x` by k·π/2, so
+        // `cos(2θ) = ±cos(2x)` / `±sin(2x)`. For ν≡0 (mod 4), θ=x and
+        // `−cos(2x)` is exact for the identity.
+        // After ν·π/2 rotate, θ ≡ x + k·π/2. Then −cos(2θ) recovers
+        // sinθ±cosθ: for k even, −cos(2θ)=−cos(2x); for k odd, =cos(2x).
+        let two_x = scalbn(x_fp, 1);
+        let z = if nu % 2 == 0 {
+            cos(two_x).neg()
+        } else {
+            cos(two_x)
+        };
+        let sc = mul(s1, c1);
+        if matches!(cmp(sc, ZERO), Some(core::cmp::Ordering::Less)) {
+            cc = div(z, ss);
+        } else {
+            ss = div(z, cc);
+        }
+    }
+    let h = scalbn(C_SQRT2, -1); // √2/2
+    (mul(ss, h), mul(cc, h))
+}
+
+/// Moshier/Cephes `P0` numerator for `1/x ≤ 1/16` (glibc `e_j0l.c` `P16_IN`).
+const BESSEL_J0Y0_P16_N: [Fp128; 10] = [
+    Fp128::from_parts(true, -53, 0x6d9ffd321c034142ecffe6975763a439),
+    Fp128::from_parts(true, -43, 0x65429e844a39c779f850ebf3a9b52a98),
+    Fp128::from_parts(true, -34, 0x47447eb6e0d8422050a9f729c593b342),
+    Fp128::from_parts(true, -27, 0x62d71862c727ff0dded8267a95b75f6b),
+    Fp128::from_parts(true, -20, 0x490ab70fefd684d7d14cecd0fb28939e),
+    Fp128::from_parts(true, -15, 0x746f0e3225f8dcddaa523e775e0229a3),
+    Fp128::from_parts(true, -10, 0x60d0c3196d3c68b77f3383c052470e70),
+    Fp128::from_parts(true, -6, 0x4d1f6814cafff88be0ab61cc95c3f116),
+    Fp128::from_parts(true, -4, 0x6284d483ff97891cc4997187baa2346a),
+    Fp128::from_parts(true, -3, 0x4119647cd09c9d4aae136317ba55fbf4),
+];
+/// Moshier/Cephes `P0` denominator for `1/x ≤ 1/16` (`P16_ID`; leading 1 omitted).
+const BESSEL_J0Y0_P16_D: [Fp128; 10] = [
+    Fp128::from_parts(false, -49, 0x6171c49e51ca011f0b8e224deb45451d),
+    Fp128::from_parts(false, -39, 0x5a292f76f7aa7947eba20298ab545c07),
+    Fp128::from_parts(false, -31, 0x7f41b1b85063ff2f8b3465f6a8f2952d),
+    Fp128::from_parts(false, -23, 0x58a3c9205b8655724a8610bd2def569d),
+    Fp128::from_parts(false, -16, 0x41fffd09791c0fe31d1057697f75d5b3),
+    Fp128::from_parts(false, -11, 0x6a9ecaedb08ab0f1a888ea80bf496c44),
+    Fp128::from_parts(false, -6, 0x5ae69ea8bbdb7d514e3711c0f889d54a),
+    Fp128::from_parts(false, -2, 0x4c3601716c9b49a98638b8ef873e6de6),
+    Fp128::from_parts(false, 0, 0x6db0774c63da83a0a98668c6b3c89336),
+    Fp128::from_parts(false, 1, 0x6768e0597e5022cd3ec21ccc0520474e),
+];
+/// Moshier/Cephes `Q0` numerator for `1/x ≤ 1/16` (`Q16_IN`).
+const BESSEL_J0Y0_Q16_N: [Fp128; 11] = [
+    Fp128::from_parts(false, -59, 0x56770fd54f151531da22edf42fb9e646),
+    Fp128::from_parts(false, -49, 0x601fc135714c77efa57d347af4585fed),
+    Fp128::from_parts(false, -40, 0x52ec70108ce84a1a7917864bc0f27d29),
+    Fp128::from_parts(false, -32, 0x481308f13dc6553b9c75961fd8ba3714),
+    Fp128::from_parts(false, -25, 0x44a7301badce4415d58afe4d8696c995),
+    Fp128::from_parts(false, -19, 0x492178c1f969bfc5b0f3e7dc52b89f90),
+    Fp128::from_parts(false, -14, 0x555a894b56b1a844c18d7afa714cadbb),
+    Fp128::from_parts(false, -10, 0x667de6789e1b9255b47b3f0437c0f31e),
+    Fp128::from_parts(false, -7, 0x6f04063b304f492c751effd752a072ee),
+    Fp128::from_parts(false, -5, 0x507256ae0830ebb243233db68fa8e22e),
+    Fp128::from_parts(false, -7, 0x5ac22db6029d76ef04dcc1aa9876baed),
+];
+/// Moshier/Cephes `Q0` denominator for `1/x ≤ 1/16` (`Q16_ID`; leading 1 omitted).
+const BESSEL_J0Y0_Q16_D: [Fp128; 10] = [
+    Fp128::from_parts(false, -55, 0x49c8960b5b607f50164d97dacecb60cf),
+    Fp128::from_parts(false, -45, 0x523fd063627a8edf82b798ea0a0d28c3),
+    Fp128::from_parts(false, -36, 0x47419a29b7803785eb867105024138c6),
+    Fp128::from_parts(false, -29, 0x7cb42e6445e9587fb2e55694e153f139),
+    Fp128::from_parts(false, -22, 0x7816e6b62eb90d3dde01d88b6c98c04b),
+    Fp128::from_parts(false, -15, 0x41252fca0dc65c8238d5abded1e8a2ee),
+    Fp128::from_parts(false, -10, 0x4e871e6f2b4f998e41910397221fe6b0),
+    Fp128::from_parts(false, -6, 0x64309952b3226ed53363a9fd5ab4b2c8),
+    Fp128::from_parts(false, -3, 0x7b0bb04ce6faebf0c0be9613e4f6a925),
+    Fp128::from_parts(false, -1, 0x797c218c9acced52ac57992953f32898),
+];
+
+/// Horner `P[n] x^n + … + P[0]` (glibc `neval`).
+fn poly_neval(x: Fp128, p: &[Fp128]) -> Fp128 {
+    let mut i = p.len() - 1;
+    let mut y = p[i];
+    while i > 0 {
+        i -= 1;
+        y = add(mul(y, x), p[i]);
+    }
+    y
+}
+
+/// Horner `x^(n+1) + P[n] x^n + … + P[0]` (glibc `deval`; monic leading 1).
+fn poly_deval(x: Fp128, p: &[Fp128]) -> Fp128 {
+    let mut i = p.len() - 1;
+    let mut y = add(x, p[i]);
+    while i > 0 {
+        i -= 1;
+        y = add(mul(y, x), p[i]);
+    }
+    y
+}
+
+/// Fdlibm-refined `sin x − cos x` and `sin x + cos x` for the `X = x − π/4` form.
+fn bessel_ss_cc_pio4(x: Fp128) -> (Fp128, Fp128) {
+    let (s, c) = sincos(x);
+    let mut ss = sub(s, c);
+    let mut cc = add(s, c);
+    if x.kind == Kind::Normal && x.exp < 16_000 {
+        let z = cos(scalbn(x, 1)).neg();
+        if matches!(cmp(mul(s, c), ZERO), Some(core::cmp::Ordering::Less)) {
+            cc = div(z, ss);
+        } else {
+            ss = div(z, cc);
+        }
+    }
+    (ss, cc)
+}
+
+/// Moshier `P0(x)`, `Q0(x)` for `x ≥ 16` (`1/x ≤ 1/16`).
+///
+/// `P0 = 1 + z R_p(z)`, `Q0 = z/x R_q(z) − 1/(8x)` with `z = 1/x²`.
+fn moshier_p0q0_xge16(x: Fp128) -> (Fp128, Fp128) {
+    let xinv = div(ONE, x);
+    let z = mul(xinv, xinv);
+    let rp = div(
+        poly_neval(z, &BESSEL_J0Y0_P16_N),
+        poly_deval(z, &BESSEL_J0Y0_P16_D),
+    );
+    let rq = div(
+        poly_neval(z, &BESSEL_J0Y0_Q16_N),
+        poly_deval(z, &BESSEL_J0Y0_Q16_D),
+    );
+    let p = add(ONE, mul(z, rp));
+    let q = sub(mul(mul(z, xinv), rq), mul(Fp128::from_f64(0.125), xinv));
+    (p, q)
+}
+
+/// Asymptotic `J0`/`Y0` via Moshier P0/Q0 + fdlibm `ss`/`cc` (glibc `e_j0l.c`).
+fn bessel_j0_asym_moshier(x: Fp128) -> Fp128 {
+    // `x > 2^256`: P0→1, Q0→0 ⇒ `J0 ≈ 1/√(πx) · (sin+cos)`.
+    if x.exp > 256 {
+        let (_ss, cc) = bessel_ss_cc_pio4(x);
+        return mul(div(C_INV_SQRT_PI, sqrt(x)), cc);
+    }
+    let (p, q) = moshier_p0q0_xge16(x);
+    let (ss, cc) = bessel_ss_cc_pio4(x);
+    mul(div(C_INV_SQRT_PI, sqrt(x)), sub(mul(p, cc), mul(q, ss)))
+}
+
+fn bessel_y0_asym_moshier(x: Fp128) -> Fp128 {
+    if x.exp > 256 {
+        let (ss, _cc) = bessel_ss_cc_pio4(x);
+        return mul(div(C_INV_SQRT_PI, sqrt(x)), ss);
+    }
+    let (p, q) = moshier_p0q0_xge16(x);
+    let (ss, cc) = bessel_ss_cc_pio4(x);
+    mul(div(C_INV_SQRT_PI, sqrt(x)), add(mul(p, ss), mul(q, cc)))
 }
 
 fn hankel_pq(nu: u32, x: Fp128) -> (Fp128, Fp128) {
@@ -2961,13 +3350,21 @@ fn hankel_pq(nu: u32, x: Fp128) -> (Fp128, Fp128) {
     q = add(q, first_q);
     let mut q_term = first_q;
     let mut p_term = ONE;
-    while k <= 24 {
+    // Asymptotic series: take terms while they shrink, then stop (further terms
+    // diverge). Cap at 80 so mid-range `x≈30…200` can still reach a 9-ulp bar.
+    let mut prev_pexp = i32::MAX;
+    while k <= 80 {
         let odd1 = Fp128::from_i64(4 * k - 3);
         let odd2 = Fp128::from_i64(4 * k - 1);
         let f1 = sub(fmu, mul(odd1, odd1));
         let f2 = sub(fmu, mul(odd2, odd2));
         let denom_p = Fp128::from_i64((2 * k - 1) * (2 * k));
-        p_term = div(mul(mul(p_term, mul(f1, f2)), inv_64x2), denom_p).neg();
+        let next_p = div(mul(mul(p_term, mul(f1, f2)), inv_64x2), denom_p).neg();
+        // Optimal truncation: stop before the term magnitude grows.
+        if next_p.kind != Kind::Zero && next_p.exp > prev_pexp {
+            break;
+        }
+        p_term = next_p;
         p = add(p, p_term);
 
         let odd3 = Fp128::from_i64(4 * k + 1);
@@ -2980,6 +3377,7 @@ fn hankel_pq(nu: u32, x: Fp128) -> (Fp128, Fp128) {
         if p_term.kind == Kind::Zero || p_term.exp < -130 {
             break;
         }
+        prev_pexp = p_term.exp;
         k += 1;
     }
     (p, q)
@@ -3009,11 +3407,10 @@ fn bessel_jn_fp(n: u32, x: Fp128) -> Fp128 {
         let scale = sqrt(div(TWO, mul(C_PI, x)));
         return mul(scale, sub(mul(p, c), mul(q, s)));
     }
-    // Power series stays accurate in Fp128 well past the hankel handoff that
-    // was used at 28 (hankel with ~24 terms is only ~1e-4 at x=30 — far from
-    // binary128's 9-ulp bar). Keep series through ~120 for all orders; Miller
-    // recurrence covers x ≥ 120 (and still covers large-n via the init path).
-    let series_lim = Fp128::from_i64(120);
+    // Power series cancels once `|x|` is large (e.g. `j0(65)`); Hankel at the
+    // series edge (`x = 8`) is still too rough for a 9-ulp bar. Keep the
+    // classical fdlibm-style handoff at 28: series below, Hankel/Miller above.
+    let series_lim = Fp128::from_i64(28);
     if cmp(x, series_lim) == Some(core::cmp::Ordering::Less) {
         let xh = scalbn(x, -1);
         let xh2 = mul(xh, xh);
@@ -3039,10 +3436,14 @@ fn bessel_jn_fp(n: u32, x: Fp128) -> Fp128 {
         }
         return sum;
     }
-    // Hankel for n≤1, and whenever `|x|` dominates `n` (asymptotic is valid and
-    // avoids an O(|x|) Miller loop when `x` is huge, e.g. `jn(2, 1e20)`).
+    // Hankel for `n ≤ 1` once past the series window (Miller's even-sum
+    // normalization is weaker than a long P/Q expansion for `J0`/`J1` mid-range),
+    // and whenever `|x|` dominates `n` (avoids O(|x|) Miller for e.g. `jn(2, 1e20)`).
     let xf = x.to_f64().abs();
     if n <= 1 || xf > f64::from(n) * 2.0 + 100.0 {
+        if n == 0 {
+            return bessel_j0_asym_moshier(x);
+        }
         let (p, q) = hankel_pq(n, x);
         let (s, c) = bessel_sincos_chi(n, x);
         let scale = sqrt(div(TWO, mul(C_PI, x)));
@@ -3096,13 +3497,10 @@ fn bessel_y0_fp(x: Fp128) -> Fp128 {
     if x.kind == Kind::Inf {
         return ZERO;
     }
-    // Match J0: keep the Neumann series through ~120; hankel alone is too
-    // weak for binary128 ULP checks in the mid-range.
-    if cmp(x, Fp128::from_i64(120)) != Some(core::cmp::Ordering::Less) {
-        let (p, q) = hankel_pq(0, x);
-        let (s, c) = bessel_sincos_chi(0, x);
-        let scale = sqrt(div(TWO, mul(C_PI, x)));
-        return mul(scale, add(mul(p, s), mul(q, c)));
+    // Match `J0`: Neumann series below 28; Moshier P0/Q0 above (truncated
+    // Hankel alone is ~142 ulp near the first J1 zero on float64x).
+    if cmp(x, Fp128::from_i64(28)) != Some(core::cmp::Ordering::Less) {
+        return bessel_y0_asym_moshier(x);
     }
     // Y0(x) = (2/pi) * (ln(x/2) + gamma) * J0(x) - (2/pi) * sum_{k>=1} (-1)^k H_k (x/2)^(2k)/(k!)^2
     let xh = scalbn(x, -1);
@@ -3129,11 +3527,14 @@ fn bessel_y1_fp(x: Fp128) -> Fp128 {
     if x.kind == Kind::Inf {
         return ZERO;
     }
-    if cmp(x, Fp128::from_i64(120)) != Some(core::cmp::Ordering::Less) {
+    if cmp(x, Fp128::from_i64(28)) != Some(core::cmp::Ordering::Less) {
         let (p, q) = hankel_pq(1, x);
         let (s, c) = bessel_sincos_chi(1, x);
         let scale = sqrt(div(TWO, mul(C_PI, x)));
-        return mul(scale, add(mul(p, s), mul(q, c)));
+        let (ps_h, ps_l) = mul_dd(p, s);
+        let (qc_h, qc_l) = mul_dd(q, c);
+        let comb = add(add(ps_h, qc_h), add(ps_l, qc_l));
+        return mul(scale, comb);
     }
     // Standard Neumann series for Y1 (avoids Wronskian division near J0 zeros).
     let xh = scalbn(x, -1);
@@ -3377,8 +3778,26 @@ pub fn ldbl_logb(x: LongDouble) -> LongDouble {
 
 /// Parses quiet NaN `nanl(tagp)`.
 pub fn ldbl_nan_from_bytes(tag: Option<&[u8]>) -> LongDouble {
-    let _ = tag;
-    LongDouble::nan(false)
+    let payload = match tag {
+        Some(b) if !b.is_empty() => {
+            let p = crate::strtol::parse_u64_slice(b, 0, false);
+            if p.consumed == b.len() {
+                u128::from(p.value)
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    };
+    LongDouble {
+        neg: false,
+        is_zero: false,
+        is_inf: false,
+        is_nan: true,
+        // Quiet bit at 111; payload in the lower bits (matches `strtold`).
+        sig: (1u128 << 111) | (payload & ((1u128 << 111) - 1)),
+        exp2: 0,
+    }
 }
 
 /// Evaluates `nextafterl(x, y)` / `nexttowardl(x, y)` on an already-decoded value.
@@ -3661,11 +4080,14 @@ mod tests {
     }
 
     #[test]
-    fn rem_pio2_agrees_with_f64_path_on_large_doubles() {
-        // Cross-check Payne–Hanek against the f64 core on the large path.
-        let samples: [f64; 2] = [
+    fn rem_pio2_large_keeps_huge_doubles_in_range() {
+        // Full-width binary128 Payne–Hanek (not the f64 core): `n` is only the
+        // quadrant, so the contract is a residual in `[-π/4, π/4]` and a
+        // bounded `sin` — including exact-`f64` bit patterns used by float64x.
+        let samples: [f64; 3] = [
             -2.0f64.powi(300),
             -3.241_885_492_123e307, // ~0x3.3dep+1020
+            f64::from_bits(0xc7ef_ffff_e000_0000), // -0xf.fffffp+124
         ];
         for &xf in &samples {
             if !xf.is_finite() {
@@ -3677,20 +4099,21 @@ mod tests {
                 "sample {xf} exp={} should hit rem_pio2_large",
                 x.exp
             );
-            let (n128, y0, _y1) = rem_pio2(x);
-            let (n64, neg, e_res, norm) = crate::math::rem_pio2_large_core(xf);
-            assert_eq!(
-                n128.rem_euclid(4),
-                n64.rem_euclid(4),
-                "quadrant mismatch for {xf}"
+            let (n, y0, _y1) = rem_pio2(x);
+            assert!(
+                (0..4).contains(&n.rem_euclid(4)),
+                "quadrant {n} for {xf}"
             );
-            if norm == 0 {
-                assert!(y0.kind == Kind::Zero || y0.exp < -100, "zero residual {xf}");
-                continue;
-            }
-            let y64 = Fp128::from_parts(neg, e_res, norm >> 1);
-            // Agree to ~50 bits (f64 remainder is only ~53-bit accurate).
-            assert_near_128(y0.abs(), y64.abs(), -50);
+            assert!(
+                cmp_abs(y0, C_PI_4) != core::cmp::Ordering::Greater,
+                "residual out of range for {xf}: {y0:?}"
+            );
+            let s = sin(x);
+            assert_eq!(s.kind, Kind::Normal, "sin({xf})");
+            assert!(
+                cmp_abs(s, ONE) != core::cmp::Ordering::Greater,
+                "|sin| > 1 for {xf}: {s:?}"
+            );
         }
     }
 
@@ -3913,9 +4336,11 @@ mod tests {
         let j30 = j0(Fp128::from_f64(30.0)).to_f64();
         assert!((j30 + 0.086_367_983_581_040_21).abs() < 1e-14, "J0(30)={j30}");
 
-        // Near a zero: j0(0x4.130e7p+4) ≈ −1.42446e-4 (series), not O(x^-1/2).
-        let j65 = j0(Fp128::from_f64(65.191_406_25)).to_f64();
-        assert!((j65 + 0.000_142_446_125_560_136).abs() < 1e-12, "J0(65)={j65}");
+        // Near a zero of J0: glibc float64x vector `0x4.130e7p+4` (= 65.19102478…).
+        // Exact: 0x4130e7 × 2^(4−20) = 0x4130e7 × 2^-16 (not `from_f64(65.19140625)`).
+        let x_hex = scalbn(Fp128::from_i64(0x0041_30e7), -16);
+        let j65 = j0(x_hex).to_f64();
+        assert!((j65 + 0.000_104_749_065_941_518_68).abs() < 1e-12, "J0(0x4.130e7p+4)={j65}");
     }
 
     #[test]

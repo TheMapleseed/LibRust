@@ -321,8 +321,19 @@ step_compile() {
         *) flags="$d/cflags" ;;
     esac
     # Expand `` `cd …; pwd` `` fragments with cwd = glibc subdir (make's cwd).
-    # Resolved (record-cc) flags are one argv per line already — do not shlex.
+    # record-cc writes one argv per line into cflags/asflags and touches
+    # `resolved`. probe.mk may later overwrite those files with space-separated
+    # Make text while leaving a stale marker — detect that and shlex anyway.
+    use_resolved=0
     if [ -f "$d/resolved" ]; then
+        # Trust the marker only when flags look like one-argv-per-line
+        # (no multi-flag single line such as `-std=gnu11 -O2 …`).
+        nlines="$(grep -c . "$flags" 2>/dev/null || true)"
+        if [ "${nlines:-0}" -gt 1 ] || ! grep -q ' -' "$flags" 2>/dev/null; then
+            use_resolved=1
+        fi
+    fi
+    if [ "$use_resolved" -eq 1 ]; then
         : >"$d/args"
         set --
         while IFS= read -r w || [ -n "$w" ]; do

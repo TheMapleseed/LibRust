@@ -5,8 +5,10 @@ use core::ffi::{c_double, c_float, c_int};
 use purelibc_core::classify::{self, SigEq};
 use purelibc_core::math as core_math;
 
-use crate::complex::{Complex32, Complex64, cimagf, clog, clogf, crealf};
-use crate::errno::{EDOM, set_errno};
+use purelibc_core::complex::c64_log;
+
+use crate::complex::{Complex32, Complex64, clog};
+use crate::errno::{EDOM, ERANGE, set_errno};
 use crate::fenv::{FE_INVALID, FE_UNDERFLOW, feraiseexcept};
 
 /// `FP_NAN`.
@@ -22,8 +24,10 @@ const FP_NORMAL: c_int = 4;
 
 c_data_object! {
     /// Global libm error-handling mode (`_LIB_VERSION`).
+    ///
+    /// Default `_POSIX_` (2), matching glibc `s_lib_version.c`. `_SVID_` is 0.
     #[allow(non_upper_case_globals)]
-    pub static mut _LIB_VERSION: c_int = zeroed(0);
+    pub static mut _LIB_VERSION: c_int = data(2) [".long 2"];
     strong = "_LIB_VERSION";
     weak = [];
 }
@@ -131,19 +135,27 @@ pub extern "C" fn __iseqsigf(x: c_float, y: c_float) -> c_int {
 /// Complex log base 10 (`clog10`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn clog10(z: Complex64) -> Complex64 {
+    // `log10(e) · clog(z)` keeps the near-unit `log1p` residual from `clog`.
     let ln = clog(z);
-    Complex64 {
-        re: ln.re / core::f64::consts::LN_10,
-        im: ln.im / core::f64::consts::LN_10,
+    let re = ln.re * core::f64::consts::LOG10_E;
+    let im = ln.im * core::f64::consts::LOG10_E;
+    // Scaling by `log10(e)` can push a normal `clog` real part into a subnormal
+    // (`clog10(tiny + I)`); glibc expects `FE_UNDERFLOW`/`ERANGE` then.
+    if re != 0.0 && re.is_finite() && !re.is_normal() {
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
     }
+    Complex64 { re, im }
 }
 
 /// Single-precision complex log base 10 (`clog10f`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn clog10f(z: Complex32) -> Complex32 {
-    let ln = clogf(z);
-    let ln10 = core::f64::consts::LN_10 as c_float;
-    Complex32::from_parts(crealf(ln) / ln10, cimagf(ln) / ln10)
+    let ln = c64_log(z.to_core64());
+    Complex32::from_parts(
+        crate::math::narrow_f32_complex_part(ln.re * core::f64::consts::LOG10_E),
+        crate::math::narrow_f32_complex_part(ln.im * core::f64::consts::LOG10_E),
+    )
 }
 
 c_function_alias! {
@@ -170,8 +182,9 @@ c_function_alias! {
     "iscanonical" => __iscanonical,
     "iscanonicalf" => __iscanonicalf,
     "__iscanonicall" => __iscanonical,
-    // `roundevenl`: real binary128 / x87 body in `purelibc-arch`.
-    "dreml" => crate::math::drem,
+    // TS 18661-1 / glibc: public names without the `__` prefix.
+    "issignaling" => __issignaling,
+    "issignalingf" => __issignalingf,
 }
 
 /// Canonicalize a floating value (`canonicalize`).
@@ -218,24 +231,84 @@ pub unsafe extern "C" fn canonicalizef(cx: *mut c_float, x: *const c_float) -> c
     0
 }
 
+#[inline]
+fn bits_is_nan_f64(x: c_double) -> bool {
+    let b = x.to_bits();
+    ((b >> 52) & 0x7ff) == 0x7ff && (b & ((1u64 << 52) - 1)) != 0
+}
+
+#[inline]
+fn quiet_nan_bits_f64(x: c_double) -> c_double {
+    f64::from_bits(x.to_bits() | (1u64 << 51))
+}
+
 fn max_num(a: c_double, b: c_double) -> c_double {
-    if a.is_nan() {
+    let a_nan = bits_is_nan_f64(a);
+    let b_nan = bits_is_nan_f64(b);
+    if a_nan && b_nan {
+        return quiet_nan_bits_f64(a);
+    }
+    if a_nan {
         return b;
     }
-    if b.is_nan() {
+    if b_nan {
         return a;
     }
-    a.max(b)
+    f64_maximum(a, b)
 }
 
 fn min_num(a: c_double, b: c_double) -> c_double {
-    if a.is_nan() {
+    let a_nan = bits_is_nan_f64(a);
+    let b_nan = bits_is_nan_f64(b);
+    if a_nan && b_nan {
+        return quiet_nan_bits_f64(a);
+    }
+    if a_nan {
         return b;
     }
-    if b.is_nan() {
+    if b_nan {
         return a;
     }
-    a.min(b)
+    f64_minimum(a, b)
+}
+
+/// IEEE 754-2019 `maximum` (+0 wins over −0; both −0 → −0). Avoid `f64::max`
+/// — on x86 it lowers to `MAXSD`, which returns the second source for ±0.
+#[inline]
+fn f64_maximum(x: c_double, y: c_double) -> c_double {
+    if x > y {
+        x
+    } else if y > x {
+        y
+    } else if x == 0.0 && y == 0.0 {
+        // `maximum(−0,−0)=−0`; otherwise +0.
+        if x.is_sign_negative() && y.is_sign_negative() {
+            -0.0
+        } else {
+            0.0
+        }
+    } else {
+        x
+    }
+}
+
+/// IEEE 754-2019 `minimum` (−0 wins over +0; both +0 → +0). Avoid `f64::min`.
+#[inline]
+fn f64_minimum(x: c_double, y: c_double) -> c_double {
+    if x < y {
+        x
+    } else if y < x {
+        y
+    } else if x == 0.0 && y == 0.0 {
+        // `minimum(+0,+0)=+0`; otherwise −0.
+        if x.is_sign_negative() || y.is_sign_negative() {
+            -0.0
+        } else {
+            0.0
+        }
+    } else {
+        x
+    }
 }
 
 /// IEEE maximum (`fmaximum`).
@@ -247,7 +320,7 @@ pub extern "C" fn fmaximum(x: c_double, y: c_double) -> c_double {
     if x.is_nan() || y.is_nan() {
         return x + y;
     }
-    x.max(y)
+    f64_maximum(x, y)
 }
 
 /// Single-precision IEEE maximum (`fmaximumf`).
@@ -259,7 +332,7 @@ pub extern "C" fn fmaximumf(x: c_float, y: c_float) -> c_float {
     if x.is_nan() || y.is_nan() {
         return x + y;
     }
-    x.max(y)
+    f64_maximum(f64::from(x), f64::from(y)) as c_float
 }
 
 /// Number-aware maximum (`fmaximum_num`).
@@ -280,6 +353,9 @@ pub extern "C" fn fmaximum_numf(x: c_float, y: c_float) -> c_float {
 /// Magnitude maximum (`fmaximum_mag`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fmaximum_mag(x: c_double, y: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) || core_math::is_signaling_f64(y) {
+        return core_math::fp_invalid_f64(if x.is_nan() { x } else { y });
+    }
     if x.is_nan() || y.is_nan() {
         return x + y;
     }
@@ -288,7 +364,7 @@ pub extern "C" fn fmaximum_mag(x: c_double, y: c_double) -> c_double {
     } else if y.abs() > x.abs() {
         y
     } else {
-        x.max(y)
+        f64_maximum(x, y)
     }
 }
 
@@ -301,10 +377,18 @@ pub extern "C" fn fmaximum_magf(x: c_float, y: c_float) -> c_float {
 /// Number-aware magnitude maximum (`fmaximum_mag_num`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fmaximum_mag_num(x: c_double, y: c_double) -> c_double {
-    if x.is_nan() {
+    if core_math::is_signaling_f64(x) || core_math::is_signaling_f64(y) {
+        let _ = core_math::fp_invalid_f64(1.0);
+    }
+    let x_nan = bits_is_nan_f64(x);
+    let y_nan = bits_is_nan_f64(y);
+    if x_nan && y_nan {
+        return quiet_nan_bits_f64(x);
+    }
+    if x_nan {
         return y;
     }
-    if y.is_nan() {
+    if y_nan {
         return x;
     }
     fmaximum_mag(x, y)
@@ -325,7 +409,7 @@ pub extern "C" fn fminimum(x: c_double, y: c_double) -> c_double {
     if x.is_nan() || y.is_nan() {
         return x + y;
     }
-    x.min(y)
+    f64_minimum(x, y)
 }
 
 /// Single-precision IEEE minimum (`fminimumf`).
@@ -337,7 +421,7 @@ pub extern "C" fn fminimumf(x: c_float, y: c_float) -> c_float {
     if x.is_nan() || y.is_nan() {
         return x + y;
     }
-    x.min(y)
+    f64_minimum(f64::from(x), f64::from(y)) as c_float
 }
 
 /// Number-aware minimum (`fminimum_num`).
@@ -358,6 +442,9 @@ pub extern "C" fn fminimum_numf(x: c_float, y: c_float) -> c_float {
 /// Magnitude minimum (`fminimum_mag`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fminimum_mag(x: c_double, y: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) || core_math::is_signaling_f64(y) {
+        return core_math::fp_invalid_f64(if x.is_nan() { x } else { y });
+    }
     if x.is_nan() || y.is_nan() {
         return x + y;
     }
@@ -366,7 +453,7 @@ pub extern "C" fn fminimum_mag(x: c_double, y: c_double) -> c_double {
     } else if y.abs() < x.abs() {
         y
     } else {
-        x.min(y)
+        f64_minimum(x, y)
     }
 }
 
@@ -379,10 +466,18 @@ pub extern "C" fn fminimum_magf(x: c_float, y: c_float) -> c_float {
 /// Number-aware magnitude minimum (`fminimum_mag_num`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn fminimum_mag_num(x: c_double, y: c_double) -> c_double {
-    if x.is_nan() {
+    if core_math::is_signaling_f64(x) || core_math::is_signaling_f64(y) {
+        let _ = core_math::fp_invalid_f64(1.0);
+    }
+    let x_nan = bits_is_nan_f64(x);
+    let y_nan = bits_is_nan_f64(y);
+    if x_nan && y_nan {
+        return quiet_nan_bits_f64(x);
+    }
+    if x_nan {
         return y;
     }
-    if y.is_nan() {
+    if y_nan {
         return x;
     }
     fminimum_mag(x, y)
@@ -430,6 +525,11 @@ pub extern "C" fn cospi(x: c_double) -> c_double {
         crate::math::math_domain_error();
         return c_double::NAN;
     }
+    // Before reduction: `|π·x| ≲ 2^-53` → result is 1. Skipping `x*0.5` also
+    // avoids a spurious `FE_UNDERFLOW` on deep-subnormal inputs.
+    if x.abs() < f64::from_bits(0x3ca0_0000_0000_0000) {
+        return 1.0;
+    }
     let r = reduce_half_turns(x);
     if r == 0.0 {
         return 1.0;
@@ -439,6 +539,15 @@ pub extern "C" fn cospi(x: c_double) -> c_double {
     }
     if r == 0.5 || r == -0.5 {
         return 0.0;
+    }
+    let ar = r.abs();
+    if ar < f64::from_bits(0x3ca0_0000_0000_0000) {
+        return 1.0;
+    }
+    // Near ±½, `cos(π·r)` is tiny and `cos(π·r)` ULP-blows; use the
+    // complementary `sin(π·(½−|r|))` which is well-conditioned there.
+    if ar > 0.25 {
+        return crate::math::sin(pi_times(0.5 - ar));
     }
     crate::math::cos(pi_times(r))
 }
@@ -509,12 +618,22 @@ pub extern "C" fn tanpi(x: c_double) -> c_double {
     if r == 1.0 || r == -1.0 {
         return 0.0_f64.copysign(-x);
     }
-    // Half-integers are poles: keep a live zero divisor for `FE_DIVBYZERO`.
+    // Half-integers are poles: live zero divisor for `FE_DIVBYZERO`, plus
+    // `ERANGE` (glibc `tanpi(±0.5)` / `tanpi(±n+½)`).
     if r == 0.5 {
+        set_errno(ERANGE);
         return 1.0 / core::hint::black_box(0.0_f64);
     }
     if r == -0.5 {
+        set_errno(ERANGE);
         return -1.0 / core::hint::black_box(0.0_f64);
+    }
+    let ar = r.abs();
+    // Near ±½, `tan(π·r)` is huge; evaluate as `±cot(π·(½−|r|))`.
+    if ar > 0.25 {
+        let t = crate::math::tan(pi_times(0.5 - ar));
+        let cot = 1.0 / t;
+        return if r > 0.0 { cot } else { -cot };
     }
     crate::math::tan(pi_times(r))
 }
@@ -537,46 +656,108 @@ pub extern "C" fn acospif(x: c_float) -> c_float {
     crate::math::acosf(x) / core::f32::consts::PI
 }
 
+/// Raise `ERANGE`/`FE_UNDERFLOW` when `y` is a non-zero subnormal (glibc `*pi`).
+#[inline]
+fn signal_subnormal_erange(y: c_double) -> c_double {
+    if y != 0.0 && !y.is_normal() && y.is_finite() {
+        // Subnormal (and not zero): glibc wants errno ERANGE + FE_UNDERFLOW.
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
+    }
+    y
+}
+
 /// `asin(x)/π` (`asinpi`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn asinpi(x: c_double) -> c_double {
-    crate::math::asin(x) / core::f64::consts::PI
+    // Tiny inputs: `asin(x)/π` underflows; set ERANGE even if the quotient
+    // flushes (glibc `asinpi(min_subnorm)`).
+    if x != 0.0 && !x.is_normal() && x.is_finite() {
+        let y = crate::math::asin(x) / core::f64::consts::PI;
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
+        return y;
+    }
+    signal_subnormal_erange(crate::math::asin(x) / core::f64::consts::PI)
 }
 
 /// Single-precision `asinpif`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn asinpif(x: c_float) -> c_float {
-    crate::math::asinf(x) / core::f32::consts::PI
+    let y = crate::math::asinf(x) / core::f32::consts::PI;
+    if x != 0.0 && !x.is_normal() && x.is_finite() {
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
+    } else if y != 0.0 && !y.is_normal() && y.is_finite() {
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
+    }
+    y
 }
 
 /// `atan(x)/π` (`atanpi`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn atanpi(x: c_double) -> c_double {
-    crate::math::atan(x) / core::f64::consts::PI
+    if x != 0.0 && !x.is_normal() && x.is_finite() {
+        let y = crate::math::atan(x) / core::f64::consts::PI;
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
+        return y;
+    }
+    signal_subnormal_erange(crate::math::atan(x) / core::f64::consts::PI)
 }
 
 /// Single-precision `atanpif`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn atanpif(x: c_float) -> c_float {
-    crate::math::atanf(x) / core::f32::consts::PI
+    let y = crate::math::atanf(x) / core::f32::consts::PI;
+    if x != 0.0 && !x.is_normal() && x.is_finite() {
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
+    } else if y != 0.0 && !y.is_normal() && y.is_finite() {
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
+    }
+    y
 }
 
 /// `atan2(y,x)/π` (`atan2pi`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn atan2pi(y: c_double, x: c_double) -> c_double {
-    crate::math::atan2(y, x) / core::f64::consts::PI
+    let z = crate::math::atan2(y, x) / core::f64::consts::PI;
+    // Tiny `y` / huge `x` can flush `atan2` itself to ±0; glibc still wants
+    // `ERANGE`/`FE_UNDERFLOW` for the vanished quotient.
+    if y != 0.0 && y.is_finite() && x.is_finite() && z == 0.0 {
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
+        return z;
+    }
+    signal_subnormal_erange(z)
 }
 
 /// Single-precision `atan2pif`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn atan2pif(y: c_float, x: c_float) -> c_float {
-    crate::math::atan2f(y, x) / core::f32::consts::PI
+    let z = crate::math::atan2f(y, x) / core::f32::consts::PI;
+    if y != 0.0 && y.is_finite() && x.is_finite() && z == 0.0 {
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
+        return z;
+    }
+    if z != 0.0 && !z.is_normal() && z.is_finite() {
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
+    }
+    z
 }
 
 /// Next representable value toward +∞ (`nextup`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn nextup(x: c_double) -> c_double {
-    if x.is_nan() {
+    if core_math::is_signaling_f64(x) {
+        return core_math::fp_invalid_f64(x);
+    }
+    if bits_is_nan_f64(x) {
         return x;
     }
     if x == f64::INFINITY {
@@ -595,6 +776,9 @@ pub extern "C" fn nextup(x: c_double) -> c_double {
 /// Single-precision `nextupf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn nextupf(x: c_float) -> c_float {
+    if core_math::is_signaling_f32(x) {
+        return core_math::fp_invalid_f32(x);
+    }
     if x.is_nan() {
         return x;
     }
@@ -614,7 +798,10 @@ pub extern "C" fn nextupf(x: c_float) -> c_float {
 /// Next representable value toward −∞ (`nextdown`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn nextdown(x: c_double) -> c_double {
-    if x.is_nan() {
+    if core_math::is_signaling_f64(x) {
+        return core_math::fp_invalid_f64(x);
+    }
+    if bits_is_nan_f64(x) {
         return x;
     }
     if x == f64::NEG_INFINITY {
@@ -633,6 +820,9 @@ pub extern "C" fn nextdown(x: c_double) -> c_double {
 /// Single-precision `nextdownf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn nextdownf(x: c_float) -> c_float {
+    if core_math::is_signaling_f32(x) {
+        return core_math::fp_invalid_f32(x);
+    }
     if x.is_nan() {
         return x;
     }

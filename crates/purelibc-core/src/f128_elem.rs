@@ -48,7 +48,70 @@ pub fn fma_binary128(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> u128 {
     if let Some(bits) = fma_special(a, b, c, mode) {
         return bits;
     }
-    fma_finite(a, b, c, mode)
+    match fma_wide(a, b, c, mode) {
+        FmaWide::Zero { neg } => Fp128::zero(neg).to_binary128(mode),
+        FmaWide::Finite {
+            neg,
+            exp,
+            mant,
+            sticky,
+        } => emit_binary128(exp, neg, mant, exp - 126, sticky, mode, true),
+    }
+}
+
+/// IEC 60559 narrowing FMA: exact `a*b+c`, rounded once to binary64.
+pub fn fma_narrow_f64(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> f64 {
+    if let Some(bits) = fma_special(a, b, c, mode) {
+        return crate::math::fp128_narrow_f64_mode(Fp128::from_binary128(bits), false, mode);
+    }
+    match fma_wide(a, b, c, mode) {
+        FmaWide::Zero { neg } => {
+            crate::math::fp128_narrow_f64_mode(Fp128::zero(neg), false, mode)
+        }
+        FmaWide::Finite {
+            neg,
+            exp,
+            mant,
+            sticky,
+        } => crate::math::fp128_narrow_f64_mode(
+            Fp128::from_parts(neg, exp, mant),
+            sticky,
+            mode,
+        ),
+    }
+}
+
+/// IEC 60559 narrowing FMA: exact `a*b+c`, rounded once to binary32.
+pub fn fma_narrow_f32(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> f32 {
+    if let Some(bits) = fma_special(a, b, c, mode) {
+        return crate::math::fp128_narrow_f32_mode(Fp128::from_binary128(bits), false, mode);
+    }
+    match fma_wide(a, b, c, mode) {
+        FmaWide::Zero { neg } => {
+            crate::math::fp128_narrow_f32_mode(Fp128::zero(neg), false, mode)
+        }
+        FmaWide::Finite {
+            neg,
+            exp,
+            mant,
+            sticky,
+        } => crate::math::fp128_narrow_f32_mode(
+            Fp128::from_parts(neg, exp, mant),
+            sticky,
+            mode,
+        ),
+    }
+}
+
+/// Unrounded wide FMA significand (MSB at bit 126) plus sticky below.
+enum FmaWide {
+    Zero { neg: bool },
+    Finite {
+        neg: bool,
+        exp: i32,
+        mant: u128,
+        sticky: bool,
+    },
 }
 
 /// Addition rounded directly to binary128 under `mode` (sticky preserved for
@@ -301,7 +364,7 @@ fn fma_special(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> Option<u128> {
     None
 }
 
-fn fma_finite(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> u128 {
+fn fma_wide(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> FmaWide {
     let (mut p_hi, mut p_lo) = super::mul_u128(a.mant, b.mant);
     let mut p_exp = a.exp + b.exp;
     let p_neg = a.neg ^ b.neg;
@@ -314,7 +377,12 @@ fn fma_finite(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> u128 {
         p_lo <<= 2;
     }
     if c.kind == Kind::Zero {
-        return emit_binary128(p_exp, p_neg, p_hi, p_exp - 126, p_lo != 0, mode, true);
+        return FmaWide::Finite {
+            neg: p_neg,
+            exp: p_exp,
+            mant: p_hi,
+            sticky: p_lo != 0,
+        };
     }
 
     let top_exp = if p_exp >= c.exp { p_exp } else { c.exp };
@@ -330,7 +398,9 @@ fn fma_finite(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> u128 {
     } else {
         match cmp_256(ap_hi, ap_lo, ap_stk, ac_hi, ac_lo, ac_stk) {
             Ordering::Equal => {
-                return Fp128::zero(mode == RoundMode::Downward).to_binary128(mode);
+                return FmaWide::Zero {
+                    neg: mode == RoundMode::Downward,
+                };
             }
             Ordering::Greater => {
                 let (dl, b1) = ap_lo.overflowing_sub(ac_lo);
@@ -351,9 +421,16 @@ fn fma_finite(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> u128 {
     if r_hi == 0 && r_lo == 0 {
         if r_stk {
             let exp2 = r_exp - 384;
-            return emit_binary128(exp2 + 126, r_neg, 1u128 << 126, exp2, true, mode, true);
+            return FmaWide::Finite {
+                neg: r_neg,
+                exp: exp2 + 126,
+                mant: 1u128 << 126,
+                sticky: true,
+            };
         }
-        return Fp128::zero(mode == RoundMode::Downward).to_binary128(mode);
+        return FmaWide::Zero {
+            neg: mode == RoundMode::Downward,
+        };
     }
     if r_hi == 0 {
         r_hi = r_lo;
@@ -374,8 +451,12 @@ fn fma_finite(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> u128 {
         r_lo <<= sh;
         r_exp -= sh as i32;
     }
-    let sticky = r_stk || r_lo != 0;
-    emit_binary128(r_exp, r_neg, r_hi, r_exp - 126, sticky, mode, true)
+    FmaWide::Finite {
+        neg: r_neg,
+        exp: r_exp,
+        mant: r_hi,
+        sticky: r_stk || r_lo != 0,
+    }
 }
 
 fn shr_256(hi: u128, lo: u128, sh: u32) -> (u128, u128, bool) {
@@ -568,6 +649,28 @@ pub fn fromfp_bits(bits: u128, round: FromFpRound, width: u32, raise_inexact: bo
     r.to_binary128(RoundMode::ToNearest)
 }
 
+/// Pre-C23 `compat_fromfp` for binary64 (`double`) → `intmax_t`.
+#[inline]
+pub fn compat_fromfp_f64(x: f64, round: FromFpRound, width: u32, raise_inexact: bool) -> i64 {
+    compat_fromfp_bits(
+        Fp128::from_f64(x).to_binary128(RoundMode::ToNearest),
+        round,
+        width,
+        raise_inexact,
+    )
+}
+
+/// Pre-C23 `compat_ufromfp` for binary64 → `uintmax_t`.
+#[inline]
+pub fn compat_ufromfp_f64(x: f64, round: FromFpRound, width: u32, raise_inexact: bool) -> u64 {
+    compat_ufromfp_bits(
+        Fp128::from_f64(x).to_binary128(RoundMode::ToNearest),
+        round,
+        width,
+        raise_inexact,
+    )
+}
+
 /// Pre-C23 / `compat_fromfp`: signed conversion capped at `intmax_t` width (64).
 ///
 /// Returns the integer (`i64`); domain errors raise `FE_INVALID` / `EDOM` and
@@ -611,7 +714,12 @@ pub fn compat_fromfp_bits(bits: u128, round: FromFpRound, width: u32, raise_inex
     }
     let mag = r.mant >> (126 - r.exp as u32);
     if r.neg {
-        -(mag as i64)
+        // Exact `-2^63`: `mag as i64` is `i64::MIN`; do not negate (overflow/panic).
+        if r.exp == 63 {
+            i64::MIN
+        } else {
+            -(mag as i64)
+        }
     } else {
         mag as i64
     }
@@ -1258,7 +1366,7 @@ pub fn sinpi(x: Fp128) -> Fp128 {
         Kind::Nan | Kind::Zero => x,
         Kind::Inf => domain_error(),
         Kind::Normal => {
-            let r = half_turn_residue(x);
+            let mut r = half_turn_residue(x);
             if r.kind == Kind::Zero || is_pm(r, ONE) {
                 return Fp128::zero(x.neg);
             }
@@ -1267,6 +1375,15 @@ pub fn sinpi(x: Fp128) -> Fp128 {
             }
             if cmp(r, HALF.neg()) == Some(Ordering::Equal) {
                 return ONE.neg();
+            }
+            // Fold into (−½, ½] so `sin(π·r)` is never evaluated near ±π
+            // (residue `1−δ` after reducing past an odd integer would lose all
+            // digits of tiny `δ` — critical for `lgamma` reflection).
+            // Identities: `sin(π(1−r')) = sin(π r')`, `sin(π(−1−r')) = sin(π r')`.
+            if matches!(cmp(r, HALF), Some(Ordering::Greater)) {
+                r = sub(ONE, r);
+            } else if matches!(cmp(r, HALF.neg()), Some(Ordering::Less)) {
+                r = sub(ONE.neg(), r);
             }
             super::sin(mul(r, C_PI))
         }

@@ -143,10 +143,14 @@ unsafe extern "C" {
     fn exp2(x: c_double) -> c_double;
     fn exp10(x: c_double) -> c_double;
     fn expm1(x: c_double) -> c_double;
+    fn exp2m1(x: c_double) -> c_double;
+    fn exp10m1(x: c_double) -> c_double;
     fn log(x: c_double) -> c_double;
     fn log2(x: c_double) -> c_double;
     fn log10(x: c_double) -> c_double;
     fn log1p(x: c_double) -> c_double;
+    fn log2p1(x: c_double) -> c_double;
+    fn log10p1(x: c_double) -> c_double;
     fn cbrt(x: c_double) -> c_double;
     fn hypot(x: c_double, y: c_double) -> c_double;
     fn pow(x: c_double, y: c_double) -> c_double;
@@ -565,20 +569,25 @@ fn atan2pi(y: c_double, x: c_double) -> c_double {
     s_atan2(y, x) / core::f64::consts::PI
 }
 #[inline]
-fn exp2m1(x: c_double) -> c_double {
-    s_expm1(x * core::f64::consts::LN_2)
+fn s_exp2m1(x: c_double) -> c_double {
+    // SAFETY: Annex F `exp2m1` from purelibc (not `expm1(x·ln2)`, which loses
+    // digits for large |x| — glibc `test-double-advsimd-exp2m1`).
+    unsafe { exp2m1(x) }
 }
 #[inline]
-fn exp10m1(x: c_double) -> c_double {
-    s_expm1(x * core::f64::consts::LN_10)
+fn s_exp10m1(x: c_double) -> c_double {
+    // SAFETY: Annex F `exp10m1` from purelibc (not `expm1(x·ln10)`).
+    unsafe { exp10m1(x) }
 }
 #[inline]
-fn log2p1(x: c_double) -> c_double {
-    s_log1p(x) * core::f64::consts::LOG2_E
+fn s_log2p1(x: c_double) -> c_double {
+    // SAFETY: Annex F `log2p1` from purelibc.
+    unsafe { log2p1(x) }
 }
 #[inline]
-fn log10p1(x: c_double) -> c_double {
-    s_log1p(x) * core::f64::consts::LOG10_E
+fn s_log10p1(x: c_double) -> c_double {
+    // SAFETY: Annex F `log10p1` from purelibc.
+    unsafe { log10p1(x) }
 }
 #[inline]
 fn s_powr(x: c_double, y: c_double) -> c_double {
@@ -616,10 +625,10 @@ vec2_unary!(_ZGVnN2v_tanpi, s_tanpi);
 vec2_unary!(_ZGVnN2v_asinpi, asinpi);
 vec2_unary!(_ZGVnN2v_acospi, acospi);
 vec2_unary!(_ZGVnN2v_atanpi, atanpi);
-vec2_unary!(_ZGVnN2v_exp2m1, exp2m1);
-vec2_unary!(_ZGVnN2v_exp10m1, exp10m1);
-vec2_unary!(_ZGVnN2v_log2p1, log2p1);
-vec2_unary!(_ZGVnN2v_log10p1, log10p1);
+vec2_unary!(_ZGVnN2v_exp2m1, s_exp2m1);
+vec2_unary!(_ZGVnN2v_exp10m1, s_exp10m1);
+vec2_unary!(_ZGVnN2v_log2p1, s_log2p1);
+vec2_unary!(_ZGVnN2v_log10p1, s_log10p1);
 
 vec2_binary!(_ZGVnN2vv_atan2, s_atan2);
 vec2_binary!(_ZGVnN2vv_atan2pi, atan2pi);

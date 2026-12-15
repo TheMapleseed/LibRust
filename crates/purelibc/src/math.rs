@@ -19,8 +19,8 @@ use purelibc_core::math::{self as core_math, RoundMode};
 
 use crate::errno::{EDOM, ERANGE, set_errno};
 use crate::fenv::{
-    FE_DIVBYZERO, FE_DOWNWARD, FE_INVALID, FE_OVERFLOW, FE_TOWARDZERO, FE_UNDERFLOW, FE_UPWARD,
-    fegetround, feraiseexcept,
+    FE_DIVBYZERO, FE_DOWNWARD, FE_INEXACT, FE_INVALID, FE_OVERFLOW, FE_TOWARDZERO, FE_UNDERFLOW,
+    FE_UPWARD, feclearexcept, fegetround, feraiseexcept, fetestexcept,
 };
 use crate::ffi::{cstr, write_out};
 
@@ -29,6 +29,22 @@ use crate::ffi::{cstr, write_out};
 pub(crate) fn math_domain_error() {
     set_errno(EDOM);
     let _ = feraiseexcept(FE_INVALID);
+    // SVID `matherr` only for binaries that reference the pre-2.27 compat
+    // symbols (`purelibc_enable_svid_matherr` via the test shim) and set
+    // `_LIB_VERSION == _SVID_` (0). Modern binaries (glibc `test-matherr-3`)
+    // must not observe a callback even when they define `matherr` themselves.
+    // SAFETY: `_LIB_VERSION` is the process-global libm mode word.
+    if crate::math_c23::svid_matherr_enabled() && unsafe { crate::math_extra::_LIB_VERSION } == 0 {
+        let mut exc = crate::math_c23::MathException {
+            type_: crate::math_c23::DOMAIN,
+            name: core::ptr::null_mut(),
+            arg1: 0.0,
+            arg2: 0.0,
+            retval: f64::NAN,
+        };
+        // SAFETY: default/`matherr` interposers accept a writable exception.
+        let _ = unsafe { crate::math_c23::call_matherr(&mut exc) };
+    }
 }
 
 /// Range error: overflow (`FE_OVERFLOW`) or underflow (`FE_UNDERFLOW`).
@@ -114,7 +130,7 @@ fn quiet_signaling_f32(x: c_float, y: c_float) -> Option<c_float> {
 }
 
 #[inline]
-fn active_round_mode() -> RoundMode {
+pub(crate) fn active_round_mode() -> RoundMode {
     match fegetround() {
         FE_DOWNWARD => RoundMode::Downward,
         FE_UPWARD => RoundMode::Upward,
@@ -130,7 +146,7 @@ fn nudge_f32_subnormal(v: f64, factor: f64) -> c_float {
 }
 
 #[inline]
-fn narrow_f32_below(v: f64) -> c_float {
+pub(crate) fn narrow_f32_below(v: f64) -> c_float {
     const BELOW_ONE: f64 = f64::from_bits(0x3fef_ffff_ffff_ffff);
     if v != 0.0 && core_math::f64_abs(v) < f64::from(f32::MIN_POSITIVE) {
         let f = v as c_float;
@@ -143,7 +159,7 @@ fn narrow_f32_below(v: f64) -> c_float {
 }
 
 #[inline]
-fn narrow_f32_above(v: f64) -> c_float {
+pub(crate) fn narrow_f32_above(v: f64) -> c_float {
     const ABOVE_ONE: f64 = f64::from_bits(0x3ff0_0000_0000_0001);
     if v != 0.0 && core_math::f64_abs(v) < f64::from(f32::MIN_POSITIVE) {
         let f = v as c_float;
@@ -153,6 +169,57 @@ fn narrow_f32_above(v: f64) -> c_float {
         return f;
     }
     v as c_float
+}
+
+/// Narrow `f64 → f32` for complex float results that may underflow.
+///
+/// Rust `as f32` ignores the active rounding mode, so tinies that should become
+/// a directed min-subnormal (glibc `clogf` / `clog10f`) are adjusted here and
+/// `FE_UNDERFLOW`/`ERANGE` are raised when the binary32 result underflows.
+#[inline]
+pub(crate) fn narrow_f32_complex_part(v: f64) -> c_float {
+    if !v.is_finite() || v == 0.0 {
+        return v as c_float;
+    }
+    let av = core_math::f64_abs(v);
+    if av >= f64::from(f32::MIN_POSITIVE) {
+        return v as c_float;
+    }
+    // Below the binary32 min normal: result is subnormal or flushes to zero.
+    let mode = active_round_mode();
+    let f = match mode {
+        RoundMode::Upward => {
+            if v > 0.0 {
+                let u = narrow_f32_above(v);
+                if u == 0.0 {
+                    f32::from_bits(1)
+                } else {
+                    u
+                }
+            } else {
+                narrow_f32_above(v)
+            }
+        }
+        RoundMode::Downward => {
+            if v < 0.0 {
+                let u = narrow_f32_below(v);
+                if u == 0.0 {
+                    f32::from_bits(0x8000_0001)
+                } else {
+                    u
+                }
+            } else {
+                narrow_f32_below(v)
+            }
+        }
+        RoundMode::TowardZero => narrow_f32_below(v),
+        RoundMode::ToNearest => v as c_float,
+    };
+    if f == 0.0 || !f.is_normal() {
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
+    }
+    f
 }
 
 /// Absolute value (`fabs`).
@@ -534,66 +601,99 @@ pub extern "C" fn fmodf(x: c_float, y: c_float) -> c_float {
 /// Truncate toward `-infinity` (`floor`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn floor(x: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) {
+        return core_math::fp_invalid_f64(x);
+    }
     core_math::f64_floor(x)
 }
 
 /// Single-precision `floorf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn floorf(x: c_float) -> c_float {
+    if core_math::is_signaling_f32(x) {
+        return core_math::fp_invalid_f32(x);
+    }
     core_math::f32_floor(x)
 }
 
 /// Truncate toward `+infinity` (`ceil`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ceil(x: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) {
+        return core_math::fp_invalid_f64(x);
+    }
     core_math::f64_ceil(x)
 }
 
 /// Single-precision `ceilf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ceilf(x: c_float) -> c_float {
+    if core_math::is_signaling_f32(x) {
+        return core_math::fp_invalid_f32(x);
+    }
     core_math::f32_ceil(x)
 }
 
 /// Truncate toward zero (`trunc`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn trunc(x: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) {
+        return core_math::fp_invalid_f64(x);
+    }
     core_math::f64_trunc(x)
 }
 
 /// Single-precision `truncf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn truncf(x: c_float) -> c_float {
+    if core_math::is_signaling_f32(x) {
+        return core_math::fp_invalid_f32(x);
+    }
     core_math::f32_trunc(x)
 }
 
 /// Round to nearest integer, ties away from zero (`round`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn round(x: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) {
+        return core_math::fp_invalid_f64(x);
+    }
     core_math::f64_round(x)
 }
 
 /// Single-precision `roundf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn roundf(x: c_float) -> c_float {
+    if core_math::is_signaling_f32(x) {
+        return core_math::fp_invalid_f32(x);
+    }
     core_math::f32_round(x)
 }
 
 /// Round to nearest integer, ties to even (`roundeven`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn roundeven(x: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) {
+        return core_math::fp_invalid_f64(x);
+    }
     core_math::f64_round_even(x)
 }
 
 /// Single-precision `roundevenf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn roundevenf(x: c_float) -> c_float {
+    if core_math::is_signaling_f32(x) {
+        return core_math::fp_invalid_f32(x);
+    }
     core_math::f32_round_even(x)
 }
 
 /// Round according to active rounding direction (`rint`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn rint(x: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) {
+        return core_math::fp_invalid_f64(x);
+    }
     let r = core_math::f64_rint_mode(x, active_round_mode());
     if x.is_finite() && r != x {
         core_math::raise_inexact_f64();
@@ -604,6 +704,9 @@ pub extern "C" fn rint(x: c_double) -> c_double {
 /// Single-precision `rintf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn rintf(x: c_float) -> c_float {
+    if core_math::is_signaling_f32(x) {
+        return core_math::fp_invalid_f32(x);
+    }
     let r = core_math::f32_rint_mode(x, active_round_mode());
     if x.is_finite() && r != x {
         core_math::raise_inexact_f32();
@@ -614,12 +717,18 @@ pub extern "C" fn rintf(x: c_float) -> c_float {
 /// Round according to active rounding direction without raising `FE_INEXACT` (`nearbyint`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn nearbyint(x: c_double) -> c_double {
+    if core_math::is_signaling_f64(x) {
+        return core_math::fp_invalid_f64(x);
+    }
     core_math::f64_rint_mode(x, active_round_mode())
 }
 
 /// Single-precision `nearbyintf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn nearbyintf(x: c_float) -> c_float {
+    if core_math::is_signaling_f32(x) {
+        return core_math::fp_invalid_f32(x);
+    }
     core_math::f32_rint_mode(x, active_round_mode())
 }
 
@@ -722,13 +831,23 @@ pub extern "C" fn fmaf(x: c_float, y: c_float, z: c_float) -> c_float {
 /// IEEE-754 remainder (`remainder`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn remainder(x: c_double, y: c_double) -> c_double {
-    core_math::f64_remquo(x, y).0
+    let had_inexact = fetestexcept(FE_INEXACT) != 0;
+    let r = core_math::f64_remquo(x, y).0;
+    if !had_inexact {
+        let _ = feclearexcept(FE_INEXACT);
+    }
+    r
 }
 
 /// Single-precision IEEE-754 remainder (`remainderf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn remainderf(x: c_float, y: c_float) -> c_float {
-    core_math::f32_remquo(x, y).0
+    let had_inexact = fetestexcept(FE_INEXACT) != 0;
+    let r = core_math::f32_remquo(x, y).0;
+    if !had_inexact {
+        let _ = feclearexcept(FE_INEXACT);
+    }
+    r
 }
 
 /// Legacy alias for `remainder` (`drem`).
@@ -750,7 +869,13 @@ pub extern "C" fn dremf(x: c_float, y: c_float) -> c_float {
 /// `quo` must be null or writable for `c_int`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn remquo(x: c_double, y: c_double, quo: *mut c_int) -> c_double {
+    // IEEE remainder is always exact for finite y≠0; suppress spurious INEXACT
+    // from intermediate compares/multiplies in the algorithm.
+    let had_inexact = fetestexcept(FE_INEXACT) != 0;
     let (r, q) = core_math::f64_remquo(x, y);
+    if !had_inexact {
+        let _ = feclearexcept(FE_INEXACT);
+    }
     // SAFETY: `quo` is null or writable per caller contract.
     unsafe { write_out(quo, q) };
     r
@@ -763,48 +888,80 @@ pub unsafe extern "C" fn remquo(x: c_double, y: c_double, quo: *mut c_int) -> c_
 /// `quo` must be null or writable for `c_int`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn remquof(x: c_float, y: c_float, quo: *mut c_int) -> c_float {
+    let had_inexact = fetestexcept(FE_INEXACT) != 0;
     let (r, q) = core_math::f32_remquo(x, y);
+    if !had_inexact {
+        let _ = feclearexcept(FE_INEXACT);
+    }
     // SAFETY: `quo` is null or writable per caller contract.
     unsafe { write_out(quo, q) };
     r
 }
 
+/// Set `ERANGE` when `scalbn`/`ldexp` overflows to Inf or underflows to zero.
+///
+/// Gradual underflow to a non-zero subnormal does not set `errno` (glibc).
+#[inline]
+fn scalbn_range_errno(x: c_double, r: c_double) {
+    if !x.is_finite() || x == 0.0 || r.is_nan() {
+        return;
+    }
+    if r.is_infinite() || r == 0.0 {
+        set_errno(ERANGE);
+    }
+}
+
+/// Float variant of [`scalbn_range_errno`].
+#[inline]
+fn scalbnf_range_errno(x: c_float, r: c_float) {
+    if !x.is_finite() || x == 0.0 || r.is_nan() {
+        return;
+    }
+    if r.is_infinite() || r == 0.0 {
+        set_errno(ERANGE);
+    }
+}
+
 /// Scales `x` by `2^n` (`scalbn`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn scalbn(x: c_double, n: c_int) -> c_double {
-    core_math::scalbn(x, n)
+    let r = core_math::scalbn(x, n);
+    scalbn_range_errno(x, r);
+    r
 }
 
 /// Scales `x` by `2^n` (`scalbnf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn scalbnf(x: c_float, n: c_int) -> c_float {
-    core_math::scalbnf(x, n)
+    let r = core_math::scalbnf(x, n);
+    scalbnf_range_errno(x, r);
+    r
 }
 
 /// Scales `x` by `2^n` (`scalbln`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn scalbln(x: c_double, n: c_long) -> c_double {
     let clamped = n.clamp(i64::from(c_int::MIN), i64::from(c_int::MAX)) as c_int;
-    core_math::scalbn(x, clamped)
+    scalbn(x, clamped)
 }
 
 /// Scales `x` by `2^n` (`scalblnf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn scalblnf(x: c_float, n: c_long) -> c_float {
     let clamped = n.clamp(i64::from(c_int::MIN), i64::from(c_int::MAX)) as c_int;
-    core_math::scalbnf(x, clamped)
+    scalbnf(x, clamped)
 }
 
 /// Scales `x` by `2^exp` (`ldexp`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ldexp(x: c_double, exp: c_int) -> c_double {
-    core_math::scalbn(x, exp)
+    scalbn(x, exp)
 }
 
 /// Scales `x` by `2^exp` (`ldexpf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ldexpf(x: c_float, exp: c_int) -> c_float {
-    core_math::scalbnf(x, exp)
+    scalbnf(x, exp)
 }
 
 /// Legacy POSIX `scalb(x, exp)`.
@@ -1054,7 +1211,18 @@ pub extern "C" fn atan2(y: c_double, x: c_double) -> c_double {
 /// Single-precision two-argument arc tangent (`atan2f`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn atan2f(y: c_float, x: c_float) -> c_float {
-    narrow_f32_below(core_math::atan2(f64::from(y), f64::from(x)))
+    let r = narrow_f32_below(core_math::atan2(f64::from(y), f64::from(x)));
+    // `atan2` in binary64 may not underflow when the binary32 result does.
+    if y != 0.0
+        && y.is_finite()
+        && x.is_finite()
+        && r.is_finite()
+        && (r == 0.0 || !r.is_normal())
+    {
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
+    }
+    r
 }
 
 /// Arc sine (`asin`).
@@ -1356,10 +1524,15 @@ pub extern "C" fn sinh(x: c_double) -> c_double {
 /// Single-precision hyperbolic sine (`sinhf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn sinhf(x: c_float) -> c_float {
-    check_expf_range(
-        x,
-        narrow_f32_above(core_math::sinh_mode(f64::from(x), active_round_mode())),
-    )
+    let mode = active_round_mode();
+    // Evaluate in binary128 and narrow to binary32 under the active mode so
+    // mid-range values (glibc `sinhf(0x2.4a17fcp-12)`) stay within 0 ULP.
+    let r = core_math::fp128_narrow_f32_mode(
+        purelibc_core::mathl::sinh(purelibc_core::mathl::Fp128::from_f64(f64::from(x))),
+        false,
+        mode,
+    );
+    check_expf_range(x, r)
 }
 
 /// Hyperbolic cosine (`cosh`).
@@ -1380,13 +1553,13 @@ pub extern "C" fn coshf(x: c_float) -> c_float {
 /// Hyperbolic tangent (`tanh`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tanh(x: c_double) -> c_double {
-    core_math::tanh(x)
+    core_math::tanh_mode(x, active_round_mode())
 }
 
 /// Single-precision hyperbolic tangent (`tanhf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tanhf(x: c_float) -> c_float {
-    narrow_f32_below(core_math::tanh(f64::from(x)))
+    narrow_f32_below(core_math::tanh_mode(f64::from(x), active_round_mode()))
 }
 
 /// Inverse hyperbolic sine (`asinh`).
@@ -1432,7 +1605,7 @@ pub extern "C" fn atanh(x: c_double) -> c_double {
         math_range_divbyzero();
         return c_double::INFINITY.copysign(x);
     }
-    core_math::f64_atanh(x)
+    core_math::f64_atanh_mode(x, active_round_mode())
 }
 
 /// Single-precision `atanhf`.
@@ -1446,7 +1619,7 @@ pub extern "C" fn atanhf(x: c_float) -> c_float {
         math_range_divbyzero();
         return c_float::INFINITY.copysign(x);
     }
-    narrow_f32_above(core_math::f64_atanh(f64::from(x)))
+    narrow_f32_above(core_math::f64_atanh_mode(f64::from(x), active_round_mode()))
 }
 
 /// Euclidean norm `sqrt(x^2 + y^2)` without spurious overflow/underflow (`hypot`).
@@ -1480,25 +1653,33 @@ pub extern "C" fn hypotf(x: c_float, y: c_float) -> c_float {
 /// Error function (`erf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn erf(x: c_double) -> c_double {
-    core_math::f64_erf(x)
+    core_math::f64_erf_mode(x, active_round_mode())
 }
 
 /// Single-precision error function (`erff`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn erff(x: c_float) -> c_float {
-    narrow_f32_above(core_math::f64_erf(f64::from(x)))
+    narrow_f32_above(core_math::f64_erf_mode(f64::from(x), active_round_mode()))
 }
 
 /// Complementary error function (`erfc`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn erfc(x: c_double) -> c_double {
-    core_math::f64_erfc(x)
+    core_math::f64_erfc_mode(x, active_round_mode())
 }
 
 /// Single-precision complementary error function (`erfcf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn erfcf(x: c_float) -> c_float {
-    core_math::f64_erfc(f64::from(x)) as c_float
+    let mode = active_round_mode();
+    let r = core_math::f64_erfc_mode(f64::from(x), mode);
+    // Raise `ERANGE` when the binary32 result underflows (glibc `erfcf` large-x).
+    let f = r as c_float;
+    if r != 0.0 && r.is_finite() && (f == 0.0 || !f.is_normal()) {
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_UNDERFLOW);
+    }
+    f
 }
 
 /// Reentrant natural log of `|Gamma(x)|` (`lgamma_r`).
@@ -1508,7 +1689,7 @@ pub extern "C" fn erfcf(x: c_float) -> c_float {
 /// `signp` must be null or writable for `c_int`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn lgamma_r(x: c_double, signp: *mut c_int) -> c_double {
-    let (v, s) = core_math::f64_lgamma_r(x);
+    let (v, s) = core_math::f64_lgamma_r_mode(x, active_round_mode());
     // SAFETY: `signp` is null or writable per caller contract.
     unsafe { write_out(signp, s) };
     v
@@ -1521,16 +1702,22 @@ pub unsafe extern "C" fn lgamma_r(x: c_double, signp: *mut c_int) -> c_double {
 /// `signp` must be null or writable for `c_int`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub unsafe extern "C" fn lgammaf_r(x: c_float, signp: *mut c_int) -> c_float {
-    let (v, s) = core_math::f64_lgamma_r(f64::from(x));
+    let (v, s) = core_math::f64_lgamma_r_mode(f64::from(x), active_round_mode());
     // SAFETY: `signp` is null or writable per caller contract.
     unsafe { write_out(signp, s) };
-    v as c_float
+    let f = v as c_float;
+    // `lgammaf(±Inf)` keeps errno unchanged; only finite→Inf needs `ERANGE`.
+    if x.is_finite() && v.is_finite() && f.is_infinite() {
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_OVERFLOW);
+    }
+    f
 }
 
 /// Natural log of `|Gamma(x)|`, storing sign in global `signgam` (`lgamma`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn lgamma(x: c_double) -> c_double {
-    let (v, s) = core_math::f64_lgamma_r(x);
+    let (v, s) = core_math::f64_lgamma_r_mode(x, active_round_mode());
     // SAFETY: `signgam` is a single global integer required by POSIX `<math.h>`.
     unsafe { signgam = s };
     v
@@ -1539,22 +1726,44 @@ pub extern "C" fn lgamma(x: c_double) -> c_double {
 /// Single-precision `lgammaf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn lgammaf(x: c_float) -> c_float {
-    let (v, s) = core_math::f64_lgamma_r(f64::from(x));
+    let (v, s) = core_math::f64_lgamma_r_mode(f64::from(x), active_round_mode());
     // SAFETY: `signgam` is a single global integer required by POSIX `<math.h>`.
     unsafe { signgam = s };
-    v as c_float
+    let f = v as c_float;
+    if x.is_finite() && v.is_finite() && f.is_infinite() {
+        set_errno(ERANGE);
+        let _ = feraiseexcept(FE_OVERFLOW);
+    }
+    f
 }
 
 /// Gamma function (`tgamma`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tgamma(x: c_double) -> c_double {
-    core_math::f64_tgamma(x)
+    core_math::f64_tgamma_mode(x, active_round_mode())
 }
 
 /// Single-precision gamma function (`tgammaf`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn tgammaf(x: c_float) -> c_float {
-    core_math::f64_tgamma(f64::from(x)) as c_float
+    let mode = active_round_mode();
+    let r = core_math::f64_tgamma_mode(f64::from(x), mode);
+    // Narrow with the active mode so binary32 directed tests match glibc.
+    let f = match mode {
+        RoundMode::Upward => narrow_f32_above(r),
+        RoundMode::Downward | RoundMode::TowardZero => narrow_f32_below(r),
+        RoundMode::ToNearest => r as c_float,
+    };
+    // Binary64 may stay finite while binary32 overflows / underflows.
+    if x.is_finite()
+        && x != 0.0
+        && ((f.is_infinite() && r.is_finite())
+            || (f == 0.0 && r != 0.0)
+            || (f != 0.0 && f.is_finite() && !f.is_normal()))
+    {
+        set_errno(ERANGE);
+    }
+    f
 }
 
 /// Bessel function of the first kind of order 0 (`j0`).
@@ -1569,28 +1778,70 @@ pub extern "C" fn j0f(x: c_float) -> c_float {
     core_math::f64_j0(f64::from(x)) as c_float
 }
 
+/// Set `ERANGE` when a Bessel evaluation underflows a finite nonzero input.
+#[inline]
+fn bessel_underflow_errno(x: c_double, r: c_double) {
+    if x.is_finite()
+        && x != 0.0
+        && r.is_finite()
+        && r != 0.0
+        && !r.is_normal()
+    {
+        set_errno(ERANGE);
+    } else if x.is_finite() && x != 0.0 && r == 0.0 {
+        set_errno(ERANGE);
+    }
+}
+
 /// Bessel function of the first kind of order 1 (`j1`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn j1(x: c_double) -> c_double {
-    core_math::f64_j1(x)
+    let r = core_math::f64_j1(x);
+    bessel_underflow_errno(x, r);
+    r
 }
 
 /// Single-precision Bessel function `j1f`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn j1f(x: c_float) -> c_float {
-    narrow_f32_below(core_math::f64_j1(f64::from(x)))
+    let r = narrow_f32_below(core_math::f64_j1(f64::from(x)));
+    if x.is_finite() && x != 0.0 && (r == 0.0 || (r.is_finite() && !r.is_normal() && r != 0.0)) {
+        set_errno(ERANGE);
+    }
+    r
 }
 
 /// Bessel function of the first kind of order `n` (`jn`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn jn(n: c_int, x: c_double) -> c_double {
-    core_math::f64_jn(n, x)
+    let r = core_math::f64_jn(n, x);
+    bessel_underflow_errno(x, r);
+    r
+}
+
+/// Narrow a binary64 Bessel result to binary32, raising OF/UF + `ERANGE` when
+/// the delivery underflows or overflows the destination format.
+#[inline]
+fn narrow_bessel_f32(x: c_float, r64: c_double) -> c_float {
+    let r = r64 as c_float;
+    if !x.is_finite() {
+        return r;
+    }
+    if r64.is_finite() && !r.is_finite() {
+        set_errno(ERANGE);
+        return core_math::fp_overflow_f32(r64.is_sign_negative());
+    }
+    if x != 0.0 && r64 != 0.0 && (r == 0.0 || (r.is_finite() && !r.is_normal())) {
+        set_errno(ERANGE);
+        let _ = core_math::fp_underflow_f32(r.is_sign_negative());
+    }
+    r
 }
 
 /// Single-precision Bessel function `jnf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn jnf(n: c_int, x: c_float) -> c_float {
-    core_math::f64_jn(n, f64::from(x)) as c_float
+    narrow_bessel_f32(x, core_math::f64_jn(n, f64::from(x)))
 }
 
 /// Domain/pole handling for Bessel `Y` of the second kind (glibc `y0`/`y1`/`yn`).
@@ -1622,7 +1873,10 @@ pub extern "C" fn y0(x: c_double) -> c_double {
 /// Single-precision Bessel function `y0f`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn y0f(x: c_float) -> c_float {
-    y0(f64::from(x)) as c_float
+    if let Some(v) = bessel_y_special(f64::from(x)) {
+        return v as c_float;
+    }
+    narrow_bessel_f32(x, core_math::f64_y0(f64::from(x)))
 }
 
 /// Bessel function of the second kind of order 1 (`y1`).
@@ -1631,13 +1885,18 @@ pub extern "C" fn y1(x: c_double) -> c_double {
     if let Some(v) = bessel_y_special(x) {
         return v;
     }
-    core_math::f64_y1(x)
+    let r = core_math::f64_y1(x);
+    bessel_underflow_errno(x, r);
+    r
 }
 
 /// Single-precision Bessel function `y1f`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn y1f(x: c_float) -> c_float {
-    y1(f64::from(x)) as c_float
+    if let Some(v) = bessel_y_special(f64::from(x)) {
+        return v as c_float;
+    }
+    narrow_bessel_f32(x, core_math::f64_y1(f64::from(x)))
 }
 
 /// Bessel function of the second kind of order `n` (`yn`).
@@ -1661,13 +1920,33 @@ pub extern "C" fn yn(n: c_int, x: c_double) -> c_double {
             c_double::INFINITY
         };
     }
-    core_math::f64_yn(n, x)
+    let r = core_math::f64_yn(n, x);
+    bessel_underflow_errno(x, r);
+    r
 }
 
 /// Single-precision Bessel function `ynf`.
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]
 pub extern "C" fn ynf(n: c_int, x: c_float) -> c_float {
-    yn(n, f64::from(x)) as c_float
+    let xd = f64::from(x);
+    if xd.is_nan() {
+        return (xd + xd) as c_float;
+    }
+    if xd < 0.0 {
+        math_domain_error();
+        return c_float::NAN;
+    }
+    if xd == 0.0 {
+        let abs_n = n.unsigned_abs();
+        let neg = !(n < 0 && (abs_n & 1) != 0);
+        math_range_divbyzero();
+        return if neg {
+            c_float::NEG_INFINITY
+        } else {
+            c_float::INFINITY
+        };
+    }
+    narrow_bessel_f32(x, core_math::f64_yn(n, xd))
 }
 
 #[cfg(test)]
