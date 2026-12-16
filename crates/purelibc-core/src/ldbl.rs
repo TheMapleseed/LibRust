@@ -236,6 +236,7 @@ fn pack_mant_bits<const MB: u32>(
     let round_pos = (shift - 1) as u32;
     let round_mask = 1u128 << round_pos;
     let sticky_mask = round_mask - 1;
+    let rem_below = sig & (round_mask | sticky_mask);
     let dropped_low = (sig & sticky_mask) != 0;
     let round = (sig & round_mask) != 0;
     if dropped_low {
@@ -243,6 +244,11 @@ fn pack_mant_bits<const MB: u32>(
     }
     let inexact = sticky || round;
     let mut mant = sig >> (shift as u32);
+    // Soft-fp after-rounding helpers (`_FP_TININESS_AFTER_ROUNDING`).
+    let above_mid = rem_below > round_mask || (rem_below == round_mask && sticky);
+    // Inclusive: `…ep-16384` lands exactly on the ¾ boundary and must stay
+    // quiet under after-rounding tininess (glibc `underflow:before-rounding`).
+    let upper_quarter = rem_below >= round_mask + (round_mask >> 1);
 
     let round_up = match mode {
         crate::math::RoundMode::ToNearest => round && (sticky || (mant & 1) != 0),
@@ -288,14 +294,27 @@ fn pack_mant_bits<const MB: u32>(
         unbiased - (MB as i32 - 1)
     };
     let delivered_subnormal = unbiased < min_exp;
-    // AArch64: before-rounding tininess. x86_64: after-rounding — UF only when
-    // the delivered value is still subnormal (glibc `tininess.h` /
-    // `underflow:before-rounding` test vectors must not raise on x86 when
-    // rounding lifts a tiny value to `min_normal`, e.g. `f64xmulf128` of
-    // `0x3.fffffffffffffffep-16384 × 1` → `0x4p-16384`).
+    // AArch64: before-rounding. x86 after-rounding: always UF for a still-
+    // subnormal result; when rounding lifts to `min_normal`, match soft-fp —
+    // directed modes suppress above the mid-tie; nearest/toward-zero suppress
+    // from the inclusive upper-quarter boundary (`…ep-16384 × 1` is quiet,
+    // `…cp-16384 × 1` and `…cp × (1+ε)` still raise).
     let range_err = inexact
         && if cfg!(target_arch = "x86_64") {
-            delivered_subnormal
+            if delivered_subnormal {
+                true
+            } else if tiny_before_rounding {
+                let suppress = match mode {
+                    crate::math::RoundMode::Upward | crate::math::RoundMode::Downward => {
+                        above_mid
+                    }
+                    crate::math::RoundMode::ToNearest
+                    | crate::math::RoundMode::TowardZero => upper_quarter,
+                };
+                !suppress
+            } else {
+                false
+            }
         } else {
             tiny_before_rounding
         };

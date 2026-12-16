@@ -1,0 +1,10 @@
+    Finished `release` profile [optimized] target(s) in 0.16s
+==> probing glibc's test parameters (subdirs: 51)
+==> generating iconvdata charset headers
+==> generating as-const headers
+==> generating math libm-test headers
+==> generating intl msgs.h
+==> generating posix testcases headers
+==> generating as-const test sources
+==> probing compile parameters
+object probe failed in elf (see /cargo-target/glibc-test-run/probe/elf/.probe-objects.log)

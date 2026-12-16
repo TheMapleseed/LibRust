@@ -274,7 +274,9 @@ for s in $SUBDIRS; do
 done
 
 echo "==> probing compile parameters"
-printf '%s\n' $SUBDIRS | run_parallel 1 probe-objects
+# A single subdirectory probe failure (e.g. elf `Error 127` under load) must
+# not abort the suite: later compile/resolve steps still recover what they can.
+printf '%s\n' $SUBDIRS | run_parallel 1 probe-objects || true
 
 echo "==> compiling $(wc -l <"$OUT/lists/objects") objects"
 run_parallel 8 compile <"$OUT/lists/objects"

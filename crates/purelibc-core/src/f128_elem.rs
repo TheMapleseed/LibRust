@@ -6,7 +6,7 @@
 use core::cmp::Ordering;
 use core::ffi::c_int;
 
-use crate::math::{RoundMode, fp_invalid_f64, raise_inexact_f64};
+use crate::math::{RoundMode, fp_invalid_f64, raise_inexact_f32, raise_inexact_f64};
 
 use super::{
     C_LN2, C_LN10, C_LOG2E, C_LOG10E, C_PI, Fp128, HALF, Kind, ONE, ZERO, add, atan, atan2, cbrt,
@@ -55,7 +55,14 @@ pub fn fma_binary128(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> u128 {
             exp,
             mant,
             sticky,
-        } => emit_binary128(exp, neg, mant, exp - 126, sticky, mode, true),
+            force_inexact,
+        } => {
+            let bits = emit_binary128(exp, neg, mant, exp - 126, sticky, mode, true);
+            if force_inexact {
+                fma_signal_forced_inexact_f128(bits);
+            }
+            bits
+        }
     }
 }
 
@@ -120,7 +127,14 @@ pub fn fma_to_ldbl(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> crate::ldbl
             exp,
             mant,
             sticky,
-        } => emit_ldbl(exp, neg, mant, exp - 126, sticky, mode),
+            force_inexact,
+        } => {
+            let val = emit_ldbl(exp, neg, mant, exp - 126, sticky, mode);
+            if force_inexact {
+                fma_signal_forced_inexact_ldbl(&val);
+            }
+            val
+        }
     }
 }
 
@@ -331,11 +345,18 @@ pub fn fma_narrow_f64(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> f64 {
             exp,
             mant,
             sticky,
-        } => crate::math::fp128_narrow_f64_mode(
-            Fp128::from_parts(neg, exp, mant),
-            sticky,
-            mode,
-        ),
+            force_inexact,
+        } => {
+            let r = crate::math::fp128_narrow_f64_mode(
+                Fp128::from_parts(neg, exp, mant),
+                sticky,
+                mode,
+            );
+            if force_inexact {
+                fma_signal_forced_inexact_f64(r);
+            }
+            r
+        }
     }
 }
 
@@ -353,11 +374,18 @@ pub fn fma_narrow_f32(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> f32 {
             exp,
             mant,
             sticky,
-        } => crate::math::fp128_narrow_f32_mode(
-            Fp128::from_parts(neg, exp, mant),
-            sticky,
-            mode,
-        ),
+            force_inexact,
+        } => {
+            let r = crate::math::fp128_narrow_f32_mode(
+                Fp128::from_parts(neg, exp, mant),
+                sticky,
+                mode,
+            );
+            if force_inexact {
+                fma_signal_forced_inexact_f32(r);
+            }
+            r
+        }
     }
 }
 
@@ -369,7 +397,62 @@ enum FmaWide {
         exp: i32,
         mant: u128,
         sticky: bool,
+        /// Away-from-zero opposite-tiny: keep `mant` exact (sticky would round
+        /// away) but still signal inexact; UF only if the packed result stays
+        /// subnormal (x87 may graduate the same value to `min_normal`).
+        force_inexact: bool,
     },
+}
+
+/// Signal inexact for an away-mode sticky-only FMA whose significand was kept
+/// exact. Raise underflow only when the delivered value is still subnormal.
+fn fma_signal_forced_inexact_ldbl(val: &crate::ldbl::LongDouble) {
+    if val.is_nan || val.is_inf {
+        return;
+    }
+    let sub = !val.is_zero && val.sig < (1u128 << (crate::ldbl::MANT_BITS - 1));
+    if sub {
+        crate::errno::set_errno(crate::errno::ERANGE);
+        let _ = crate::math::fp_underflow_f64(val.neg);
+    } else {
+        raise_inexact_f64();
+    }
+}
+
+fn fma_signal_forced_inexact_f128(bits: u128) {
+    let neg = (bits >> 127) != 0;
+    let exp = (bits >> 112) & 0x7fff;
+    let frac = bits & ((1u128 << 112) - 1);
+    if exp == 0 && frac != 0 {
+        crate::errno::set_errno(crate::errno::ERANGE);
+        let _ = crate::math::fp_underflow_f64(neg);
+    } else {
+        raise_inexact_f64();
+    }
+}
+
+fn fma_signal_forced_inexact_f64(r: f64) {
+    if r.is_nan() || r.is_infinite() {
+        return;
+    }
+    if r.is_subnormal() {
+        crate::errno::set_errno(crate::errno::ERANGE);
+        let _ = crate::math::fp_underflow_f64(r.is_sign_negative());
+    } else {
+        raise_inexact_f64();
+    }
+}
+
+fn fma_signal_forced_inexact_f32(r: f32) {
+    if r.is_nan() || r.is_infinite() {
+        return;
+    }
+    if r.is_subnormal() {
+        crate::errno::set_errno(crate::errno::ERANGE);
+        let _ = crate::math::fp_underflow_f32(r.is_sign_negative());
+    } else {
+        raise_inexact_f32();
+    }
 }
 
 /// Addition rounded directly to binary128 under `mode` (sticky preserved for
@@ -640,6 +723,7 @@ fn fma_wide(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> FmaWide {
             exp: p_exp,
             mant: p_hi,
             sticky: p_lo != 0,
+            force_inexact: false,
         };
     }
 
@@ -693,6 +777,7 @@ fn fma_wide(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> FmaWide {
                 exp: exp2 + 126,
                 mant: 1u128 << 126,
                 sticky: true,
+                force_inexact: false,
             };
         }
         return FmaWide::Zero {
@@ -723,6 +808,7 @@ fn fma_wide(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> FmaWide {
         exp: r_exp,
         mant: r_hi,
         sticky: r_stk || r_lo != 0,
+        force_inexact: false,
     }
 }
 
@@ -758,6 +844,7 @@ fn fma_dominant_with_tiny_sticky(
             exp: hi_exp,
             mant: hi_mant,
             sticky: true,
+            force_inexact: false,
         };
     }
     // Opposite tiny: exact sum is strictly toward zero from the product-only
@@ -778,6 +865,7 @@ fn fma_dominant_with_tiny_sticky(
                 exp: r.exp,
                 mant: r.mant,
                 sticky: true,
+                force_inexact: false,
             };
         }
         return FmaWide::Finite {
@@ -785,6 +873,7 @@ fn fma_dominant_with_tiny_sticky(
             exp: hi_exp,
             mant: hi_mant,
             sticky: true,
+            force_inexact: false,
         };
     }
     if hi_sticky {
@@ -793,6 +882,7 @@ fn fma_dominant_with_tiny_sticky(
             exp: hi_exp,
             mant: hi_mant,
             sticky: true,
+            force_inexact: false,
         };
     }
     // Opposite signs: exact sum lies strictly between `hi` and `nexttoward(hi, 0)`.
@@ -814,23 +904,21 @@ fn fma_dominant_with_tiny_sticky(
             exp: r.exp,
             mant: r.mant,
             sticky: true,
+            force_inexact: false,
         };
     }
-    // ToNearest / away-from-zero directed: sticky on exact `hi` does not change
-    // the ToNearest value (round bit clear ⇒ no round-up) but does raise IX/UF.
-    // Away-from-zero directed modes must NOT sticky-pack (would overshoot) —
-    // raise IX here and let emit see a subnormal via a synthetic range path.
+    // Away-from-zero directed: sticky on `hi` would round away and overshoot.
+    // Keep the exact significand and let the emit path raise IX; UF only when
+    // the packed result remains subnormal (intel96 may graduate `…cp` to
+    // `min_normal`, which is `underflow:before-rounding` only).
     let away = matches!(mode, RoundMode::Upward | RoundMode::Downward);
     if away {
-        // Inexact only here; underflow is left to the packer's after-rounding
-        // rule (delivered subnormal), so a tiny opposite residue must not mark
-        // UF when the dominant value is already a normal.
-        raise_inexact_f64();
         return FmaWide::Finite {
             neg: hi_neg,
             exp: hi_exp,
             mant: hi_mant,
             sticky: false,
+            force_inexact: true,
         };
     }
     FmaWide::Finite {
@@ -838,6 +926,7 @@ fn fma_dominant_with_tiny_sticky(
         exp: hi_exp,
         mant: hi_mant,
         sticky: true,
+        force_inexact: false,
     }
 }
 

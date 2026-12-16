@@ -3458,7 +3458,8 @@ fn encode_f64_round_mode(
     } else if exp == -1023 {
         tiny_before
     } else if tiny_before && inexact {
-        let upper_quarter = rem > half + (half >> 1);
+        // Inclusive ¾ boundary (matches soft-fp after-rounding on x86).
+        let upper_quarter = rem >= half + (half >> 1);
         let suppress = match mode {
             RoundMode::Upward | RoundMode::Downward => above_mid,
             RoundMode::ToNearest | RoundMode::TowardZero => upper_quarter,
@@ -3660,7 +3661,7 @@ pub fn f32_fma_mode(a: f32, b: f32, c: f32, mode: RoundMode) -> f32 {
     } else if res_e == -127 {
         tiny_before
     } else if tiny_before && inexact {
-        let upper_quarter = rem > half + (half >> 1);
+        let upper_quarter = rem >= half + (half >> 1);
         let suppress = match mode {
             RoundMode::Upward | RoundMode::Downward => above_mid,
             RoundMode::ToNearest | RoundMode::TowardZero => upper_quarter,
