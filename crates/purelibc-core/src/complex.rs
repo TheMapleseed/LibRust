@@ -1943,7 +1943,7 @@ pub fn c128_asinh(z: C128) -> C128 {
     let a = mathl::scalbn(mathl::add(r, s), -1);
     let re = hull128_acosh_mag(ay, ax, r, s, a);
     let im = hull128_asin_mag(ax, ay, r, s);
-    C128::new(f128_copysign(re, x), f128_copysign(im, y))
+    c128_signal_underflow(C128::new(f128_copysign(re, x), f128_copysign(im, y)))
 }
 
 /// Complex inverse hyperbolic cosine (`cacoshl`).
@@ -2034,7 +2034,7 @@ pub fn c128_acosh(z: C128) -> C128 {
             };
         mathl::atan2(cos_part, f128_copysign(ab, x))
     };
-    C128::new(re, f128_copysign(theta, y))
+    c128_signal_underflow(C128::new(re, f128_copysign(theta, y)))
 }
 
 /// Complex inverse hyperbolic tangent (`catanhl`).
@@ -2132,7 +2132,9 @@ pub fn c128_acos(z: C128) -> C128 {
         return C128::new(Fp128::nan(false), Fp128::nan(false));
     }
     let w = c128_acosh(z);
-    C128::new(w.im.abs(), f128_copysign(w.re, y.neg()))
+    // Tiny imag inputs can yield a subnormal real part; glibc libm-test expects
+    // `FE_UNDERFLOW` even when Hull skipped a flagged multiply.
+    c128_signal_underflow(C128::new(w.im.abs(), f128_copysign(w.re, y.neg())))
 }
 
 /// Complex arc tangent (`catanl`).

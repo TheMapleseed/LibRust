@@ -1,0 +1,69 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+#4 resolve docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:3a650b92dab5f4973fc1b0aaef1e6c2b9e78604581c29512520a2b45c89a0376 done
+#7 exporting config sha256:43329352e69cedcb48e22710c3363d418f86aeca0b279fcc14b16138b941f346 done
+#7 exporting attestation manifest sha256:a891c7bb01d4d3065226a4c99b32d4f72c89e9d619a097ef9887a0d30e12260c
+#7 exporting attestation manifest sha256:a891c7bb01d4d3065226a4c99b32d4f72c89e9d619a097ef9887a0d30e12260c 0.0s done
+#7 exporting manifest list sha256:39d633e3e8500d73071a03ca909fca25d3203d0ca6c86f845e2c8220ef1626da done
+#7 naming to docker.io/library/purelibc-dev:linux-amd64 done
+#7 DONE 0.0s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/il0canoylpvklmu1e1bklly0f
+  fesetenv (FE_DFL_ENV);
+  result |= test_sse_mxcsr_bits ("fesetenv (FE_DFL_ENV) DM restoration",
+				 MXCSR_DM, MXCSR_DM);
+  /* Test DE bit.  */
+  set_sse_mxcsr_bits (MXCSR_DE, MXCSR_DE);
+  fegetenv (&env2);
+  fesetenv (&env1);
+  result |= test_sse_mxcsr_bits ("fesetenv DE restoration",
+				 MXCSR_DE, 0);
+  set_sse_mxcsr_bits (MXCSR_DE, 0);
+  fesetenv (&env2);
+  result |= test_sse_mxcsr_bits ("fesetenv DE restoration 2",
+				 MXCSR_DE, MXCSR_DE);
+  set_sse_mxcsr_bits (MXCSR_DE, MXCSR_DE);
+  fesetenv (FE_NOMASK_ENV);
+  result |= test_sse_mxcsr_bits ("fesetenv (FE_NOMASK_ENV) DE restoration",
+				 MXCSR_DE, 0);
+  set_sse_mxcsr_bits (MXCSR_DE, MXCSR_DE);
+  fesetenv (FE_DFL_ENV);
+  result |= test_sse_mxcsr_bits ("fesetenv (FE_DFL_ENV) DE restoration",
+				 MXCSR_DE, 0);
+  return result;
+}
+
+static int
+do_test (void)
+{
+  if (!CPU_FEATURE_USABLE (SSE2))
+    FAIL_UNSUPPORTED ("CPU does not support SSE2");
+  return sse_tests ();
+}
+
+#include <support/test-driver.c>
+====
+error: /cargo-target/glibc/sysdeps/x86/fpu/test-fenv-sse-2.c:148: CPU does not support SSE2

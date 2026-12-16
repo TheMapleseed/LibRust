@@ -1,0 +1,44 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+#4 resolve docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:3a650b92dab5f4973fc1b0aaef1e6c2b9e78604581c29512520a2b45c89a0376 done
+#7 exporting config sha256:43329352e69cedcb48e22710c3363d418f86aeca0b279fcc14b16138b941f346 done
+#7 exporting attestation manifest sha256:87dd3ee0905a32c442f245e3ca7066636742d775e87d16e8875383d1953ad532 0.0s done
+#7 exporting manifest list sha256:1798086632013530c3a09ac4d926effb88f34a1e5955a99f6ad5a5cdb195b674
+#7 exporting manifest list sha256:1798086632013530c3a09ac4d926effb88f34a1e5955a99f6ad5a5cdb195b674 done
+#7 naming to docker.io/library/purelibc-dev:linux-amd64 done
+#7 DONE 0.1s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/uv2r4mjoo84abem5qvhh6k80t
+   Compiling purelibc v0.1.0 (/work/crates/purelibc)
+   Compiling purelibc-archive v0.1.0 (/work/crates/purelibc-archive)
+    Finished `release` profile [optimized] target(s) in 12.03s
+   Compiling purelibc v0.1.0 (/work/crates/purelibc)
+   Compiling purelibc-archive v0.1.0 (/work/crates/purelibc-archive)
+    Finished `release` profile [optimized] target(s) in 11.51s
+kind=1 max=13 family=6 model=12
+leaf1 cpuid edx=0f8b8b15 active edx=0f8b8b15 SSE2=1
+via leaf API active edx=0f8b8b15
+exit:0

@@ -465,13 +465,20 @@ mod symbols {
                         } else {
                             purelibc_core::math::fp128_narrow_f64_mode(r, false, rm)
                         };
-                        // After-rounding: UF only for a delivered subnormal/zero
-                        // (not Inf/NaN from overflow of a huge opposite cancel).
+                        // After-rounding: UF for delivered subnormal/zero.
+                        // Before-rounding (AArch64): also UF when opposite sticky
+                        // kept a min_normal (exact |sum| is strictly tinier).
                         if out == 0.0 || out.is_subnormal() {
                             let _ = purelibc_core::math::fp_underflow_f64(out.is_sign_negative());
                             if out == 0.0 {
                                 purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
                             }
+                        } else if !cfg!(target_arch = "x86_64")
+                            && out.abs() == f64::MIN_POSITIVE
+                        {
+                            purelibc_core::math::raise_underflow_inexact_f64_no_errno(
+                                out.is_sign_negative(),
+                            );
                         }
                         return out;
                     }
@@ -559,13 +566,19 @@ mod symbols {
                         } else {
                             purelibc_core::math::fp128_narrow_f32_mode(r, false, rm)
                         };
-                        // After-rounding: UF only for delivered subnormal/zero
-                        // (not Inf/NaN from overflow of a huge opposite cancel).
+                        // After-rounding: UF for delivered subnormal/zero.
+                        // Before-rounding (AArch64): also UF at min_normal.
                         if out == 0.0 || out.is_subnormal() {
                             let _ = purelibc_core::math::fp_underflow_f32(out.is_sign_negative());
                             if out == 0.0 {
                                 purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
                             }
+                        } else if !cfg!(target_arch = "x86_64")
+                            && out.abs() == f32::MIN_POSITIVE
+                        {
+                            purelibc_core::math::raise_underflow_inexact_f32_no_errno(
+                                out.is_sign_negative(),
+                            );
                         }
                         return out;
                     }

@@ -28,13 +28,20 @@ static PROT_NONE_TRACK: [ProtNoneTrack; PROT_NONE_TRACK_SLOTS] =
 /// `PROT_NONE` maps are charged against this ceiling; once it is exhausted,
 /// RW anonymous growth is also refused so heap arenas cannot keep serving
 /// `malloc` after a VA-fill probe.
-pub const ANON_PROT_NONE_BUDGET: usize = 8 << 20; // 8 MiB
+///
+/// Sized for parallel glibc/libc-test runs on OrbStack (many small `PROT_NONE`
+/// maps plus occasional ~2 MiB signal stacks) without starving RW growth.
+pub const ANON_PROT_NONE_BUDGET: usize = 256 << 20; // 256 MiB
 
 /// Cap on a single anonymous `PROT_NONE` mapping when the soft budget is enabled.
-pub const ANON_PROT_NONE_MAX_LEN: usize = 1 << 20; // 1 MiB
+///
+/// Must clear `support/tst-xsigstack` (~2 MiB + 8 KiB guard) while still
+/// bounding Rosetta/OrbStack VA-fill probes to coarse chunks under the
+/// overall [`ANON_PROT_NONE_BUDGET`].
+pub const ANON_PROT_NONE_MAX_LEN: usize = 4 << 20; // 4 MiB
 
 /// Headroom never offered for further `PROT_NONE` fill once the soft budget is active.
-const ANON_PROT_NONE_HEADROOM: usize = 2 << 20; // 2 MiB
+const ANON_PROT_NONE_HEADROOM: usize = 16 << 20; // 16 MiB
 
 /// `0` = soft `PROT_NONE` budget off (default); non-zero = enforce it.
 static PROT_NONE_BUDGET_ENABLED: AtomicUsize = AtomicUsize::new(0);

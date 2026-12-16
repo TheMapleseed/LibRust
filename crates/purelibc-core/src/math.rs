@@ -3318,15 +3318,88 @@ pub fn f64_fma_mode(a: f64, b: f64, c: f64, mode: RoundMode) -> f64 {
 
     let diff = (hi_e - lo_e) as u32;
     // Completely shifted-out addend is sticky-only (no 1-ULP borrow from `hi`).
+    // Match the `c == 0` encode convention: significand top bit at 127 via `<< 1`,
+    // exponent = `hi_e` (using `hi_e + 1` with bit-126-top doubled the magnitude).
     if diff >= 256 {
         if hi_s == lo_s {
-            return encode_f64_round_mode(hi_s, hi_e + 1, hi_m, true, mode);
+            return encode_f64_round_mode(hi_s, hi_e, hi_m << 1, true, mode);
         }
-        // Opposite signs: exact sum is strictly between `hi` and next-toward-zero.
-        // Keep `hi` and raise inexact (directed toward-zero nudge deferred to
-        // the shared soft-fp encoder via a sticky bit would overshoot).
-        raise_inexact_f64();
-        return encode_f64_round_mode(hi_s, hi_e + 1, hi_m, false, mode);
+        // Opposite tiny sticky. After `<< 1` the f64 round bit is at bit 74 of the
+        // encode significand (= bit 73 of `hi_m`).
+        const HALF_ULP: u128 = 1u128 << 73;
+        const BELOW_HALF: u128 = HALF_ULP - 1;
+        const ROUND_ZONE: u128 = (1u128 << 74) - 1;
+        if matches!(mode, RoundMode::ToNearest) {
+            // Only tip at an exact f64 midpoint: a clear round-zone with opposite
+            // sticky is still nearer to `hi` than to its neighbor (keep `hi`).
+            let at_midpoint = (hi_m & HALF_ULP) != 0 && (hi_m & BELOW_HALF) == 0;
+            if at_midpoint {
+                let mut m = hi_m & !ROUND_ZONE;
+                if m == 0 {
+                    // Borrow into the exponent: max significand at `hi_e - 1`.
+                    return encode_f64_round_mode(
+                        hi_s,
+                        hi_e - 1,
+                        ((1u128 << 126) - 1) << 1,
+                        true,
+                        mode,
+                    );
+                }
+                m -= 1;
+                let lz = m.leading_zeros();
+                if lz > 1 {
+                    m <<= lz - 1;
+                    return encode_f64_round_mode(hi_s, hi_e - (lz as i32 - 1), m << 1, true, mode);
+                }
+                return encode_f64_round_mode(hi_s, hi_e, m << 1, true, mode);
+            }
+            let r = encode_f64_round_mode(hi_s, hi_e, hi_m << 1, true, mode);
+            // Exact |sum| < |hi|. Before-rounding (AArch64): min_normal − ε is
+            // tiny even when the delivered value stays min_normal.
+            fma_opposite_sticky_before_rounding_uf(r);
+            return r;
+        }
+        let toward_zero = matches!(mode, RoundMode::TowardZero)
+            || (mode == RoundMode::Downward && !hi_s)
+            || (mode == RoundMode::Upward && hi_s);
+        if toward_zero {
+            // Pack exact `hi`, then step 1 ULP toward zero when `hi` sits on an
+            // f64 grid point (clear round zone). Truncating rem already moved
+            // toward zero — do not tip again. Overflowing `hi` saturates to ±max.
+            let hi_val = encode_f64_round_mode(hi_s, hi_e, hi_m << 1, false, RoundMode::TowardZero);
+            if !hi_val.is_finite() {
+                // Magnitude overflows: toward-zero delivers ±max, not Inf.
+                raise_overflow_inexact_f64_no_errno(hi_s);
+                let max = f64::from_bits(0x7fefffffffffffff);
+                return if hi_s { -max } else { max };
+            }
+            if (hi_m & ROUND_ZONE) != 0 {
+                let r = encode_f64_round_mode(hi_s, hi_e, hi_m << 1, true, mode);
+                fma_opposite_sticky_before_rounding_uf(r);
+                return r;
+            }
+            let tipped = nextafter(hi_val, 0.0);
+            if tipped.is_subnormal() || tipped == 0.0 {
+                crate::errno::set_errno(crate::errno::ERANGE);
+                let _ = fp_underflow_f64(hi_s);
+            } else {
+                raise_inexact_f64();
+            }
+            return tipped;
+        }
+        // Away-from-zero directed: keep `hi` (sticky would overshoot). Signal IX,
+        // and UF when the delivered value is still subnormal — or, on
+        // before-rounding targets, when `hi` is min_normal (exact sum is tiny).
+        let r = encode_f64_round_mode(hi_s, hi_e, hi_m << 1, false, mode);
+        if r.is_subnormal() {
+            crate::errno::set_errno(crate::errno::ERANGE);
+            let _ = fp_underflow_f64(hi_s);
+        } else if !cfg!(target_arch = "x86_64") && r.abs() == f64::MIN_POSITIVE {
+            raise_underflow_inexact_f64_no_errno(hi_s);
+        } else if r != 0.0 {
+            raise_inexact_f64();
+        }
+        return r;
     }
     let (lo_hi, lo_lo, mut sticky) = shr_256(lo_m, 0, diff);
 
@@ -3395,6 +3468,18 @@ fn soft_fma_round_up(
         RoundMode::Downward => sign && inexact,
         RoundMode::Upward => !sign && inexact,
     }
+}
+
+/// Opposite sticky kept `|hi|` unchanged, so the exact sum is strictly smaller.
+/// On before-rounding targets that is tininess only when the delivered value is
+/// exactly min_normal (exact |sum| < min_normal). Other values in the min binade
+/// stay non-tiny — raising UF there fails libc-test `special/fma.h`.
+#[inline]
+fn fma_opposite_sticky_before_rounding_uf(r: f64) {
+    if cfg!(target_arch = "x86_64") || !r.is_finite() || r.abs() != f64::MIN_POSITIVE {
+        return;
+    }
+    raise_underflow_inexact_f64_no_errno(r.is_sign_negative());
 }
 
 fn encode_f64_round_mode(

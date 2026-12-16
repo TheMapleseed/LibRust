@@ -1,0 +1,43 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+#4 resolve docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:3a650b92dab5f4973fc1b0aaef1e6c2b9e78604581c29512520a2b45c89a0376 done
+#7 exporting config sha256:43329352e69cedcb48e22710c3363d418f86aeca0b279fcc14b16138b941f346 done
+#7 exporting attestation manifest sha256:370885eee88103e629f6e8427b46df17565c7a475f1e488aaab827be338ed47b
+#7 exporting attestation manifest sha256:370885eee88103e629f6e8427b46df17565c7a475f1e488aaab827be338ed47b 0.0s done
+#7 exporting manifest list sha256:9800af92f38886e192ac692d79f2d9f821e94c17e9936c02aa8a18a16c029f78 0.0s done
+#7 naming to docker.io/library/purelibc-dev:linux-amd64 done
+#7 DONE 0.1s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/382cmkvmet1pj1axg295nat7c
+   Compiling purelibc v0.1.0 (/work/crates/purelibc)
+    Finished `release` profile [optimized] target(s) in 15.90s
+     Running unittests src/lib.rs (/cargo-target/release/build/purelibc/c712aef43113dfea/out/purelibc-c712aef43113dfea)
+
+running 1 test
+error: test failed, to rerun pass `-p purelibc --lib`
+
+Caused by:
+  process didn't exit successfully: `/cargo-target/release/build/purelibc/c712aef43113dfea/out/purelibc-c712aef43113dfea sse2_is_usable --nocapture` (signal: 11, SIGSEGV: invalid memory reference)

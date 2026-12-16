@@ -146,6 +146,7 @@ fn raise_if_invalid_nan_f128(
     }
     purelibc_core::errno::set_errno(purelibc_core::errno::EDOM);
     let _ = core_math::fp_invalid_f64(1.0);
+    crate::fenv::trap_if_unmasked(crate::fenv::FE_INVALID);
 }
 
 /// Raise `FE_INVALID` for any binary64 signaling NaN operand; return quiet `f32`.
@@ -212,12 +213,17 @@ fn narrow_addsub_f64_to_f32(x: c_double, y: c_double, is_sub: bool) -> c_float {
         } else {
             fp128_narrow_f32_mode(r, false, mode)
         };
-        let tiny = r.kind == Kind::Zero || (r.kind == Kind::Normal && r.exp <= -126);
-        if tiny {
+        // After-rounding (x86): UF only for delivered subnormal/zero.
+        // Before-rounding (AArch64): also UF when opposite sticky kept min_normal.
+        if out == 0.0 || out.is_subnormal() {
             let _ = core_math::fp_underflow_f32(out.is_sign_negative());
             if out == 0.0 {
                 purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
             }
+        } else if !cfg!(target_arch = "x86_64") && out.abs() == f32::MIN_POSITIVE {
+            purelibc_core::math::raise_underflow_inexact_f32_no_errno(out.is_sign_negative());
+        } else {
+            purelibc_core::math::raise_inexact_f32();
         }
         return out;
     }
@@ -1754,7 +1760,7 @@ fn f64_addsub_mode(x: c_double, y: c_double, is_sub: bool) -> c_double {
         let toward_zero = matches!(mode, RoundMode::TowardZero)
             || (matches!(mode, RoundMode::Downward) && !r.neg)
             || (matches!(mode, RoundMode::Upward) && r.neg);
-        if toward_zero {
+        let out = if toward_zero {
             let truncated = fp128_narrow_f64_mode(r, false, mode);
             let back = Fp128::from_f64(truncated);
             let exact = r.kind == Kind::Normal
@@ -1763,11 +1769,24 @@ fn f64_addsub_mode(x: c_double, y: c_double, is_sub: bool) -> c_double {
                 && back.exp == r.exp
                 && back.mant == r.mant;
             if exact {
-                return core_math::nextafter(truncated, 0.0);
+                core_math::nextafter(truncated, 0.0)
+            } else {
+                truncated
             }
-            return truncated;
+        } else {
+            fp128_narrow_f64_mode(r, false, mode)
+        };
+        if out == 0.0 || out.is_subnormal() {
+            let _ = core_math::fp_underflow_f64(out.is_sign_negative());
+            if out == 0.0 {
+                purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
+            }
+        } else if !cfg!(target_arch = "x86_64") && out.abs() == f64::MIN_POSITIVE {
+            purelibc_core::math::raise_underflow_inexact_f64_no_errno(out.is_sign_negative());
+        } else if out != 0.0 && out.is_finite() {
+            purelibc_core::math::raise_inexact_f64();
         }
-        return fp128_narrow_f64_mode(r, false, mode);
+        return out;
     }
     fp128_narrow_f64_mode(r, sticky && ea.neg == eb.neg, mode)
 }

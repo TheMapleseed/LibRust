@@ -1,0 +1,35 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+#4 resolve docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:3a650b92dab5f4973fc1b0aaef1e6c2b9e78604581c29512520a2b45c89a0376 done
+#7 exporting config sha256:43329352e69cedcb48e22710c3363d418f86aeca0b279fcc14b16138b941f346 done
+#7 exporting attestation manifest sha256:6fb2b0e8e43905878280603f56eb3a30219f8756aaa037c25a60754c6cab7301 done
+#7 exporting manifest list sha256:8f3d739eb6c7c4335efd18399674a87c84096afcf86fb4d22d37bb4fb2cca085
+#7 exporting manifest list sha256:8f3d739eb6c7c4335efd18399674a87c84096afcf86fb4d22d37bb4fb2cca085 done
+#7 naming to docker.io/library/purelibc-dev:linux-amd64 done
+#7 DONE 0.1s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/8d2qz0niz828yv9fnfq7qxqfl
+   Compiling purelibc v0.1.0 (/work/crates/purelibc)

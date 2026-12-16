@@ -634,8 +634,14 @@ mod arch {
             Fp128::signal_snan_f128(nb);
             let xf = Fp128::from_binary128(xb);
             let nf = Fp128::from_binary128(nb);
-            if xf.kind == Kind::Nan || nf.kind == Kind::Nan {
-                return from_u128(mathl::add(xf, nf).to_binary128(arch_round_mode()));
+            // Preserve qNaN payload; quiet sNaN with FE_INVALID.
+            if xf.kind == Kind::Nan {
+                Fp128::signal_snan_f128(xb);
+                return from_u128(Fp128::from_binary128(xb).to_binary128(arch_round_mode()));
+            }
+            if nf.kind == Kind::Nan {
+                Fp128::signal_snan_f128(nb);
+                return from_u128(Fp128::from_binary128(nb).to_binary128(arch_round_mode()));
             }
             if nf.kind == Kind::Inf {
                 let r = if !nf.neg {
@@ -2352,8 +2358,8 @@ mod arch {
                 let (y, s) = mathl::lgamma_r(Fp128::from_ldbl(v));
                 // POSIX `lgammal` stores the sign in the global `signgam`.
                 signgam = s;
-                // `out` is writable for 10 bytes.
-                write_x87(out, y.to_ldbl());
+                // Directed overflow must saturate to ±max (not always Inf).
+                write_x87(out, y.to_ldbl_mode(arch_round_mode(), false));
             });
         }
     }
@@ -3447,33 +3453,101 @@ mod arch {
         });
     }
 
+    /// x87 `nextUp` / `nextDown` without FE_UNDERFLOW / FE_OVERFLOW / errno
+    /// (TS 18661-1 recommended ops; unlike `nextafter` toward ±∞).
+    #[cfg(feature = "export-symbols")]
+    fn x87_next_toward_inf(bytes: [u8; 10], toward_pos_inf: bool) -> [u8; 10] {
+        let sig0 = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let hi = u16::from_le_bytes([bytes[8], bytes[9]]);
+        let sign = hi & 0x8000;
+        let exp0 = hi & 0x7fff;
+        // NaN / Inf: quiet sNaN with INVALID; otherwise return unchanged.
+        if exp0 == 0x7fff {
+            if sig0 != (1u64 << 63) {
+                // NaN
+                if (sig0 & (1u64 << 62)) == 0 && (sig0 & ((1u64 << 62) - 1)) != 0 {
+                    let _ = purelibc_core::math::fp_invalid_f64(1.0);
+                }
+                let quiet = sig0 | (1u64 << 63) | (1u64 << 62);
+                let mut out = [0u8; 10];
+                out[..8].copy_from_slice(&quiet.to_le_bytes());
+                out[8..10].copy_from_slice(&hi.to_le_bytes());
+                return out;
+            }
+            // ±Inf: nextup(+Inf)=+Inf, nextdown(-Inf)=-Inf; else step to max finite.
+            let is_pos = sign == 0;
+            if toward_pos_inf == is_pos {
+                return bytes;
+            }
+            let mut out = [0u8; 10];
+            out[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+            out[8..10].copy_from_slice(&(sign | 0x7ffe).to_le_bytes());
+            return out;
+        }
+        if exp0 == 0 && sig0 == 0 {
+            // ±0 → min_subnormal toward the chosen infinity.
+            let mut out = [0u8; 10];
+            out[0] = 1;
+            let s: u16 = if toward_pos_inf { 0 } else { 0x8000 };
+            out[8..10].copy_from_slice(&s.to_le_bytes());
+            return out;
+        }
+        let away = (sign != 0 && !toward_pos_inf) || (sign == 0 && toward_pos_inf);
+        let mut sig = sig0;
+        let mut exp = exp0;
+        if away {
+            if sig == u64::MAX {
+                exp = exp.wrapping_add(1);
+                sig = 1u64 << 63;
+            } else {
+                sig = sig.wrapping_add(1);
+                if exp == 0 && (sig & (1u64 << 63)) != 0 {
+                    exp = 1;
+                }
+            }
+        } else if exp == 0 {
+            sig = sig.wrapping_sub(1);
+        } else if sig == (1u64 << 63) {
+            if exp == 1 {
+                exp = 0;
+                sig = (1u64 << 63) - 1;
+            } else {
+                exp = exp.wrapping_sub(1);
+                sig = u64::MAX;
+            }
+        } else {
+            sig = sig.wrapping_sub(1);
+        }
+        if exp >= 0x7fff {
+            // Overflow to ±Inf — still no FE_OVERFLOW for nextup/nextdown.
+            let mut out = [0u8; 10];
+            out[..8].copy_from_slice(&(1u64 << 63).to_le_bytes());
+            out[8..10].copy_from_slice(&(sign | 0x7fff).to_le_bytes());
+            return out;
+        }
+        let mut out = [0u8; 10];
+        out[..8].copy_from_slice(&sig.to_le_bytes());
+        out[8..10].copy_from_slice(&(sign | exp).to_le_bytes());
+        out
+    }
+
     #[cfg(feature = "export-symbols")]
     unsafe extern "C" fn purelibc_nextupl_bytes(x: *const [u8; 10], out: *mut [u8; 10]) {
-        // SAFETY: `x` points to a 10-byte x87 buffer. Signaling is sampled
-        // before `read_x87` quiets the image. `out` is writable.
         with_math_errno(|| {
-            // SAFETY: `x` is a live 10-byte x87 image for this entry.
-            let x_snan = unsafe { x87_is_snan(x) };
-            // SAFETY: `x` is still a live 10-byte x87 image.
-            let xv = unsafe { read_x87(x) };
-            let v = mathl::ldbl_nextafter_signaled(xv, LongDouble::infinity(false), x_snan, false);
-            // SAFETY: `out` is writable for 10 bytes.
-            unsafe { write_x87(out, v) };
+            // SAFETY: `x` is a live 10-byte x87 image; `out` is writable.
+            let bytes = unsafe { *x };
+            unsafe { *out = x87_next_toward_inf(bytes, true) };
         });
     }
 
     #[cfg(feature = "export-symbols")]
     unsafe extern "C" fn purelibc_nextdownl_bytes(x: *const [u8; 10], out: *mut [u8; 10]) {
-        // SAFETY: `x` points to a 10-byte x87 buffer. Signaling is sampled
-        // before `read_x87` quiets the image. `out` is writable.
         with_math_errno(|| {
-            // SAFETY: `x` is a live 10-byte x87 image for this entry.
-            let x_snan = unsafe { x87_is_snan(x) };
-            // SAFETY: `x` is still a live 10-byte x87 image.
-            let xv = unsafe { read_x87(x) };
-            let v = mathl::ldbl_nextafter_signaled(xv, LongDouble::infinity(true), x_snan, false);
-            // SAFETY: `out` is writable for 10 bytes.
-            unsafe { write_x87(out, v) };
+            // SAFETY: `x` is a live 10-byte x87 image; `out` is writable.
+            let bytes = unsafe { *x };
+            unsafe { *out = x87_next_toward_inf(bytes, false) };
         });
     }
 
@@ -3538,6 +3612,23 @@ mod arch {
     }
 
     #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_scalbnl_bytes(
+        x: *const [u8; 10],
+        n: c_int,
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: `x` is readable and `out` is writable.
+        unsafe {
+            load_x87(x, |v| {
+                let y = mathl::scalbn(Fp128::from_ldbl(v), n)
+                    .to_ldbl_mode(arch_round_mode(), false);
+                // `out` is writable for 10 bytes.
+                write_x87(out, y);
+            });
+        }
+    }
+
+    #[cfg(feature = "export-symbols")]
     unsafe extern "C" fn purelibc_scalblnl_bytes(
         x: *const [u8; 10],
         n: c_long,
@@ -3546,13 +3637,154 @@ mod arch {
         let clamped = n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         // SAFETY: `x` is readable and `out` is writable.
         unsafe {
+            purelibc_scalbnl_bytes(x, clamped, out);
+        }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_significandl_bytes(x: *const [u8; 10], out: *mut [u8; 10]) {
+        // SAFETY: `x` is readable and `out` is writable.
+        unsafe {
             load_x87(x, |v| {
-                let y = mathl::scalbn(Fp128::from_ldbl(v), clamped)
+                if v.is_nan {
+                    write_x87(out, v);
+                    return;
+                }
+                if v.is_zero || v.is_inf {
+                    write_x87(out, v);
+                    return;
+                }
+                let e = mathl::ldbl_ilogb(v);
+                let y = mathl::scalbn(Fp128::from_ldbl(v), -e)
                     .to_ldbl_mode(arch_round_mode(), false);
-                // `out` is writable for 10 bytes.
                 write_x87(out, y);
             });
         }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_scalbl_bytes(
+        x: *const [u8; 10],
+        n: *const [u8; 10],
+        out: *mut [u8; 10],
+    ) {
+        with_math_errno(|| {
+            // SAFETY: `x`/`n` readable, `out` writable for this entry.
+            let xb = unsafe { *x };
+            let nb = unsafe { *n };
+            let x_hi = u16::from_le_bytes([xb[8], xb[9]]) & 0x7fff;
+            let n_hi = u16::from_le_bytes([nb[8], nb[9]]) & 0x7fff;
+            let x_sig = u64::from_le_bytes([
+                xb[0], xb[1], xb[2], xb[3], xb[4], xb[5], xb[6], xb[7],
+            ]);
+            let n_sig = u64::from_le_bytes([
+                nb[0], nb[1], nb[2], nb[3], nb[4], nb[5], nb[6], nb[7],
+            ]);
+            let x_nan = x_hi == 0x7fff && x_sig != (1u64 << 63);
+            let n_nan = n_hi == 0x7fff && n_sig != (1u64 << 63);
+            let x_snan = x_nan && (x_sig & (1u64 << 62)) == 0;
+            let n_snan = n_nan && (n_sig & (1u64 << 62)) == 0;
+            if x_nan || n_nan {
+                if x_snan || n_snan {
+                    let _ = purelibc_core::math::fp_invalid_f64(1.0);
+                }
+                // Prefer `x`'s NaN image when present; quiet any sNaN payload.
+                let (mut outb, sig) = if x_nan {
+                    (xb, x_sig)
+                } else {
+                    (nb, n_sig)
+                };
+                if (sig & (1u64 << 62)) == 0 {
+                    let quiet = sig | (1u64 << 63) | (1u64 << 62);
+                    outb[..8].copy_from_slice(&quiet.to_le_bytes());
+                }
+                // SAFETY: `out` is writable.
+                unsafe { *out = outb };
+                return;
+            }
+            // SAFETY: non-NaN images; decode without a nested errno lock.
+            let xv = unsafe { read_x87(x) };
+            let nv = unsafe { read_x87(n) };
+            let mode = arch_round_mode();
+            let xf = Fp128::from_ldbl(xv);
+            let nf = Fp128::from_ldbl(nv);
+            if nf.kind == mathl::Kind::Inf {
+                let r = if !nf.neg {
+                    if xf.kind == mathl::Kind::Zero {
+                        mathl::domain_error()
+                    } else {
+                        Fp128::inf(xf.neg)
+                    }
+                } else if xf.kind == mathl::Kind::Inf {
+                    mathl::domain_error()
+                } else {
+                    Fp128::zero(xf.neg)
+                };
+                // SAFETY: `out` is writable.
+                unsafe { write_x87(out, r.to_ldbl_mode(mode, false)) };
+                return;
+            }
+            // Huge finite |n|: OF/UF without FE_INVALID (glibc `scalb`).
+            if nf.kind == mathl::Kind::Normal && nf.exp >= 16 {
+                let r = if !nf.neg {
+                    if xf.kind == mathl::Kind::Zero || xf.kind == mathl::Kind::Inf {
+                        xf
+                    } else {
+                        purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
+                        let _ = purelibc_core::math::fp_overflow_f64(xf.neg);
+                        let to_inf = match mode {
+                            RoundMode::ToNearest => true,
+                            RoundMode::Upward => !xf.neg,
+                            RoundMode::Downward => xf.neg,
+                            RoundMode::TowardZero => false,
+                        };
+                        if to_inf {
+                            Fp128::inf(xf.neg)
+                        } else {
+                            Fp128::from_ldbl(LongDouble {
+                                neg: xf.neg,
+                                is_zero: false,
+                                is_inf: false,
+                                is_nan: false,
+                                sig: u128::MAX,
+                                exp2: 16383 - 63,
+                            })
+                        }
+                    }
+                } else if xf.kind == mathl::Kind::Zero || xf.kind == mathl::Kind::Inf {
+                    xf
+                } else {
+                    purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
+                    let _ = purelibc_core::math::fp_underflow_f64(xf.neg);
+                    let to_zero = match mode {
+                        RoundMode::ToNearest => true,
+                        RoundMode::Upward => xf.neg,
+                        RoundMode::Downward => !xf.neg,
+                        RoundMode::TowardZero => true,
+                    };
+                    if to_zero {
+                        Fp128::zero(xf.neg)
+                    } else {
+                        Fp128::from_parts(xf.neg, 1 - 16383 - 63, 1u128 << 126)
+                    }
+                };
+                // SAFETY: `out` is writable.
+                unsafe { write_x87(out, r.to_ldbl_mode(mode, false)) };
+                return;
+            }
+            let ni = mathl::trunc(nf);
+            if mathl::cmp(ni, nf) != Some(core::cmp::Ordering::Equal) {
+                let _ = mathl::domain_error();
+                // SAFETY: `out` is writable.
+                unsafe { write_x87(out, Fp128::nan(false).to_ldbl_mode(mode, false)) };
+                return;
+            }
+            let n_i32 = ni.to_f64() as i32;
+            // SAFETY: `out` is writable.
+            unsafe {
+                write_x87(out, mathl::scalbn(xf, n_i32).to_ldbl_mode(mode, false));
+            }
+        });
     }
 
     #[cfg(feature = "export-symbols")]
@@ -3609,8 +3841,8 @@ mod arch {
                     // `signp` is non-null and writable.
                     *signp = s;
                 }
-                // `out` is writable for 10 bytes.
-                write_x87(out, y.to_ldbl());
+                // Directed overflow must saturate to ±max (not always Inf).
+                write_x87(out, y.to_ldbl_mode(arch_round_mode(), false));
             });
         }
     }
@@ -3685,18 +3917,16 @@ mod arch {
 
     #[cfg(feature = "export-symbols")]
     unsafe extern "C" fn purelibc_creall_bytes(z: *const X87ComplexSlot, out: *mut [u8; 10]) {
-        // SAFETY: `z` is valid `X87ComplexSlot` and `out` is writable.
-        let (re, _) = unsafe { read_c128_slot(z) };
-        // SAFETY: `out` is writable.
-        unsafe { write_x87(out, re) };
+        // Bit-level extract: preserve sNaN payload (decode/re-encode would quiet).
+        // SAFETY: `z` / `out` are live slots from the asm stub.
+        unsafe { *out = (*z).re };
     }
 
     #[cfg(feature = "export-symbols")]
     unsafe extern "C" fn purelibc_cimagl_bytes(z: *const X87ComplexSlot, out: *mut [u8; 10]) {
-        // SAFETY: `z` is valid `X87ComplexSlot` and `out` is writable.
-        let (_, im) = unsafe { read_c128_slot(z) };
-        // SAFETY: `out` is writable.
-        unsafe { write_x87(out, im) };
+        // Bit-level extract: preserve sNaN payload (decode/re-encode would quiet).
+        // SAFETY: `z` / `out` are live slots from the asm stub.
+        unsafe { *out = (*z).im };
     }
 
     #[cfg(feature = "export-symbols")]
@@ -4036,6 +4266,7 @@ mod arch {
         cargl => purelibc_cargl_bytes,
         creall => purelibc_creall_bytes,
         cimagl => purelibc_cimagl_bytes,
+        significandl => purelibc_significandl_bytes,
     );
 
     x86_ldbl_binary_rust!(
@@ -4052,6 +4283,7 @@ mod arch {
     );
 
     x86_ldbl_binary_custom!(
+        scalbl => purelibc_scalbl_bytes,
         fdiml => purelibc_fdiml_bytes,
         fmaxl => purelibc_fmaxl_bytes,
         fminl => purelibc_fminl_bytes,
@@ -4142,13 +4374,17 @@ mod arch {
                 } else {
                     fp128_narrow_f64_mode(r, false, rm)
                 };
-                // x86: after-rounding tininess — flag only if the delivered
-                // binary64 value is subnormal or zero.
-                if out == 0.0 || (out != 0.0 && out.abs() < f64::MIN_POSITIVE) {
+                // After-rounding: UF for subnormal/zero. Before-rounding
+                // (AArch64): also UF when opposite sticky kept min_normal.
+                if out == 0.0 || out.is_subnormal() {
                     let _ = purelibc_core::math::fp_underflow_f64(out.is_sign_negative());
                     if out == 0.0 {
                         purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
                     }
+                } else if !cfg!(target_arch = "x86_64") && out.abs() == f64::MIN_POSITIVE {
+                    purelibc_core::math::raise_underflow_inexact_f64_no_errno(
+                        out.is_sign_negative(),
+                    );
                 }
                 return out;
             }
@@ -4200,11 +4436,15 @@ mod arch {
                 } else {
                     fp128_narrow_f32_mode(r, false, rm)
                 };
-                if out == 0.0 || (out != 0.0 && out.abs() < f32::MIN_POSITIVE) {
+                if out == 0.0 || out.is_subnormal() {
                     let _ = purelibc_core::math::fp_underflow_f32(out.is_sign_negative());
                     if out == 0.0 {
                         purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
                     }
+                } else if !cfg!(target_arch = "x86_64") && out.abs() == f32::MIN_POSITIVE {
+                    purelibc_core::math::raise_underflow_inexact_f32_no_errno(
+                        out.is_sign_negative(),
+                    );
                 }
                 return out;
             }
@@ -4875,18 +5115,19 @@ mod arch {
         "fld tbyte ptr [rsp + 8]",
         "fabs",
         "ret",
+        // Software `scalbnl`/`ldexpl`: hardware `fscale` omits ERANGE on OF/UF.
         ".globl purelibc_scalbnl",
         ".type purelibc_scalbnl,@function",
         "purelibc_scalbnl:",
-        "sub rsp, 16",
-        "cvtsi2sd xmm0, edi",
-        "movsd qword ptr [rsp], xmm0",
-        "fld qword ptr [rsp]",
-        "fld tbyte ptr [rsp + 24]",
-        "fscale",
-        "fstp st(1)",
-        "add rsp, 16",
+        "sub rsp, 24",
+        "mov esi, edi",
+        "lea rdi, [rsp + 32]",
+        "lea rdx, [rsp]",
+        "call {scalbn_helper}",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 24",
         "ret",
+        scalbn_helper = sym purelibc_scalbnl_bytes,
     );
 
     /// `strfroml` body on `x86_64`. `fp` is the address of the caller's 16-byte
@@ -5259,6 +5500,8 @@ mod arch {
         fn purelibc_scalbnl();
         fn ldexpl();
         fn scalblnl();
+        fn scalbl();
+        fn significandl();
         fn strtold();
         fn __strtold_internal();
         fn wcstold();
@@ -5389,7 +5632,7 @@ mod arch {
 
     #[cfg(feature = "export-symbols")]
     #[used]
-    static KEEP_X87_LDBL: [crate::KeepSym; 133] = [
+    static KEEP_X87_LDBL: [crate::KeepSym; 135] = [
         crate::KeepSym(purelibc_strfroml as *const ()),
         crate::KeepSym(strfromf128 as *const ()),
         crate::KeepSym(purelibc_copysignl as *const ()),
@@ -5397,6 +5640,8 @@ mod arch {
         crate::KeepSym(purelibc_scalbnl as *const ()),
         crate::KeepSym(ldexpl as *const ()),
         crate::KeepSym(scalblnl as *const ()),
+        crate::KeepSym(scalbl as *const ()),
+        crate::KeepSym(significandl as *const ()),
         crate::KeepSym(strtold as *const ()),
         crate::KeepSym(__strtold_internal as *const ()),
         crate::KeepSym(wcstold as *const ()),

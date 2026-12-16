@@ -103,36 +103,37 @@ mod arch {
     #[inline]
     fn get_mxcsr() -> u32 {
         let mut mxcsr: u32 = 0;
-        // SAFETY: `stmxcsr` stores the SSE control/status register into `mxcsr`.
-        unsafe { asm!("stmxcsr [{}]", in(reg) &raw mut mxcsr, options(nostack)) };
+        // SAFETY: `stmxcsr` stores MXCSR into the stack slot. No `nostack`:
+        // that option would let LLVM discard the store destination.
+        unsafe { asm!("stmxcsr [{}]", in(reg) &raw mut mxcsr) };
         mxcsr
     }
 
     #[inline]
     fn set_mxcsr(mxcsr: u32) {
-        // SAFETY: `ldmxcsr` loads the SSE control/status register from `mxcsr`.
-        unsafe { asm!("ldmxcsr [{}]", in(reg) &raw const mxcsr, options(nostack)) };
+        // SAFETY: `ldmxcsr` reads the stack slot. No `nostack` (see `get_mxcsr`).
+        unsafe { asm!("ldmxcsr [{}]", in(reg) &raw const mxcsr) };
     }
 
     #[inline]
     fn get_cw() -> u16 {
         let mut cw: u16 = 0;
-        // SAFETY: `fnstcw` stores the x87 control word into `cw`.
-        unsafe { asm!("fnstcw [{}]", in(reg) &raw mut cw, options(nostack)) };
+        // SAFETY: `fnstcw` stores the x87 control word into the stack slot.
+        unsafe { asm!("fnstcw [{}]", in(reg) &raw mut cw) };
         cw
     }
 
     #[inline]
     fn set_cw(cw: u16) {
-        // SAFETY: `fldcw` loads the x87 control word from `cw`.
-        unsafe { asm!("fldcw [{}]", in(reg) &raw const cw, options(nostack)) };
+        // SAFETY: `fldcw` loads the x87 control word from the stack slot.
+        unsafe { asm!("fldcw [{}]", in(reg) &raw const cw) };
     }
 
     #[inline]
     fn get_sw() -> u16 {
         let mut sw: u16 = 0;
-        // SAFETY: `fnstsw` stores the x87 status word into `sw`.
-        unsafe { asm!("fnstsw [{}]", in(reg) &raw mut sw, options(nostack)) };
+        // SAFETY: `fnstsw` stores the x87 status word into the stack slot.
+        unsafe { asm!("fnstsw [{}]", in(reg) &raw mut sw) };
         sw
     }
 
@@ -142,7 +143,7 @@ mod arch {
     fn fnstenv() -> fenv_t {
         let mut env = fenv_t::default();
         // SAFETY: `fnstenv` writes 28 bytes, within the 32-byte `env`.
-        unsafe { asm!("fnstenv [{}]", in(reg) &raw mut env, options(nostack)) };
+        unsafe { asm!("fnstenv [{}]", in(reg) &raw mut env) };
         env
     }
 
@@ -150,7 +151,7 @@ mod arch {
     #[inline]
     fn fldenv(env: &fenv_t) {
         // SAFETY: `fldenv` reads 28 bytes from the 32-byte `env`.
-        unsafe { asm!("fldenv [{}]", in(reg) env as *const fenv_t, options(nostack)) };
+        unsafe { asm!("fldenv [{}]", in(reg) env as *const fenv_t) };
     }
 
     /// Performs `x / y` with `divss`, raising whatever SSE exceptions the
@@ -172,6 +173,34 @@ mod arch {
         fldenv(&env);
         // SAFETY: `fwait` synchronizes the x87 unit and delivers pending exceptions.
         unsafe { asm!("fwait", options(nomem, nostack)) };
+    }
+
+    /// Delivers `SIGFPE` when `excepts` is unmasked in the x87 control word.
+    ///
+    /// Needed on hosts where `ldmxcsr` mask writes are ignored (x86_64 under
+    /// Apple Silicon emulation): SSE arithmetic then never traps, but glibc
+    /// tests still expect `SIGFPE` after `feenableexcept` + `feraiseexcept` /
+    /// invalid ops. On native hardware an unmasked SSE op already killed the
+    /// process before this runs; when we reach here, software delivery matches
+    /// the observable test contract. The x87 CW *does* track enables.
+    #[inline]
+    pub(super) fn trap_if_unmasked(excepts: c_int) {
+        let enabled = c_int::from(!get_cw()) & FE_ALL_EXCEPT;
+        if (enabled & excepts & FE_ALL_EXCEPT) == 0 {
+            return;
+        }
+        // SAFETY: `getpid` / `gettid` / `tgkill` take no pointers and cannot fail
+        // for the calling thread.
+        unsafe {
+            let pid = pure_syscall::syscall0(pure_syscall::nr::GETPID) as usize;
+            let tid = pure_syscall::syscall0(pure_syscall::nr::GETTID) as usize;
+            let _ = pure_syscall::syscall3(
+                pure_syscall::nr::TGKILL,
+                pid,
+                tid,
+                purelibc_core::signal::SIGFPE as usize,
+            );
+        }
     }
 
     pub(super) fn getround() -> c_int {
@@ -201,20 +230,26 @@ mod arch {
     }
 
     pub(super) fn raiseexcept(excepts: c_int) -> c_int {
+        // One signal at a time, overflow/underflow before inexact (glibc order).
         if excepts & FE_INVALID != 0 {
             divss(0.0, 0.0);
+            trap_if_unmasked(FE_INVALID);
         }
         if excepts & FE_DIVBYZERO != 0 {
             divss(1.0, 0.0);
+            trap_if_unmasked(FE_DIVBYZERO);
         }
         if excepts & FE_OVERFLOW != 0 {
             raise_x87(FE_OVERFLOW);
+            trap_if_unmasked(FE_OVERFLOW);
         }
         if excepts & FE_UNDERFLOW != 0 {
             raise_x87(FE_UNDERFLOW);
+            trap_if_unmasked(FE_UNDERFLOW);
         }
         if excepts & FE_INEXACT != 0 {
             raise_x87(FE_INEXACT);
+            trap_if_unmasked(FE_INEXACT);
         }
         0
     }
@@ -815,6 +850,19 @@ pub extern "C" fn feclearexcept(excepts: c_int) -> c_int {
 pub extern "C" fn feraiseexcept(excepts: c_int) -> c_int {
     arch::raiseexcept(excepts)
 }
+
+/// After a soft-fp invalid/pole op, deliver `SIGFPE` when that exception is
+/// trap-enabled (see x86_64 `arch::trap_if_unmasked`).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn trap_if_unmasked(excepts: c_int) {
+    arch::trap_if_unmasked(excepts);
+}
+
+/// No-op on architectures where the hardware trap path is reliable.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub fn trap_if_unmasked(_excepts: c_int) {}
 
 /// Sets the specified exception flags without taking enabled traps (`fesetexcept`).
 #[cfg_attr(feature = "export-symbols", unsafe(no_mangle))]

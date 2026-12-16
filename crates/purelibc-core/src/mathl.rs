@@ -1278,191 +1278,11 @@ pub fn ldbl_fma(a: LongDouble, b: LongDouble, c: LongDouble) -> LongDouble {
 }
 
 /// Exact fused multiply-add `(a * b + c)` in `LongDouble` precision under `mode`.
+///
+/// Delegates to [`fma_to_ldbl`] so aarch64 `fmal` / `fmaf128` / `fmaf64x` (one
+/// symbol) and x87 `fmal` share opposite-sticky tip and before-rounding UF.
 pub fn ldbl_fma_mode(a: LongDouble, b: LongDouble, c: LongDouble, mode: RoundMode) -> LongDouble {
-    if a.is_nan || b.is_nan || c.is_nan {
-        if (a.is_inf && b.is_zero) || (b.is_inf && a.is_zero) {
-            let _ = fp_invalid_f64(1.0);
-        }
-        return LongDouble::nan(false);
-    }
-    if a.is_inf || b.is_inf {
-        if (a.is_inf && b.is_zero) || (b.is_inf && a.is_zero) {
-            let _ = fp_invalid_f64(1.0);
-            return LongDouble::nan(false);
-        }
-        let sp = a.neg ^ b.neg;
-        if c.is_inf && c.neg != sp {
-            let _ = fp_invalid_f64(1.0);
-            return LongDouble::nan(false);
-        }
-        return LongDouble::infinity(sp);
-    }
-    if c.is_inf {
-        return c;
-    }
-    if a.is_zero || b.is_zero {
-        let sp = a.neg ^ b.neg;
-        if c.is_zero {
-            let zneg = if sp == c.neg {
-                sp
-            } else {
-                mode == RoundMode::Downward
-            };
-            return LongDouble::zero(zneg);
-        }
-        return c;
-    }
-
-    let fa = Fp128::from_ldbl(a);
-    let fb = Fp128::from_ldbl(b);
-    let (mut p_hi, mut p_lo) = mul_u128(fa.mant, fb.mant);
-    let mut p_exp = fa.exp + fb.exp;
-    let p_neg = fa.neg ^ fb.neg;
-    // Normalize `(p_hi, p_lo)` so bit 126 of `p_hi` is MSB (representing value * 2^(p_exp - 252)).
-    if (p_hi >> 125) != 0 {
-        p_exp += 1;
-        p_hi = (p_hi << 1) | (p_lo >> 127);
-        p_lo <<= 1;
-    } else {
-        p_hi = (p_hi << 2) | (p_lo >> 126);
-        p_lo <<= 2;
-    }
-
-    let finish = |neg: bool, hi: u128, exp2: i32, sticky: bool| -> LongDouble {
-        let (val, range_err, inexact) = pack_ldbl_mode(neg, hi, exp2, sticky, mode);
-        if range_err {
-            if val.is_inf || (!val.is_zero && exp2 > 0) {
-                overflow_error(neg);
-            } else {
-                let _ = fp_underflow_f64(neg);
-            }
-        } else if inexact {
-            raise_inexact_f64();
-        }
-        val
-    };
-
-    if c.is_zero {
-        return finish(p_neg, p_hi, p_exp - 126, p_lo != 0);
-    }
-
-    let fc = Fp128::from_ldbl(c);
-    // Align both into a 256-bit window. A completely shifted-out limb is
-    // sticky-only — never a 1-ULP borrow (that spuriously underflows min-normals).
-    let top_exp = if p_exp >= fc.exp { p_exp } else { fc.exp };
-    let sh_p = (top_exp - p_exp) as u32;
-    let sh_c = (top_exp - fc.exp) as u32;
-
-    // Sticky-only tiny addend: never borrow 1 ULP from the 256-bit window.
-    if sh_p >= 256 || sh_c >= 256 {
-        let (hi_neg, hi_exp, hi_mant, hi_sticky, tiny_neg) = if sh_p >= 256 {
-            (fc.neg, fc.exp, fc.mant, false, p_neg)
-        } else {
-            (p_neg, p_exp, p_hi, p_lo != 0, fc.neg)
-        };
-        if hi_neg == tiny_neg || hi_sticky {
-            return finish(hi_neg, hi_mant, hi_exp - 126, true);
-        }
-        let toward_zero = matches!(mode, RoundMode::TowardZero)
-            || (mode == RoundMode::Downward && !hi_neg)
-            || (mode == RoundMode::Upward && hi_neg);
-        let hi = Fp128::from_parts(hi_neg, hi_exp, hi_mant);
-        if toward_zero {
-            let r = nudge_toward_zero(hi);
-            // Sticky under TowardZero does not round-up; raises IX and UF if
-            // the delivered x87/binary value is subnormal.
-            return finish(r.neg, r.mant, r.exp - 126, true);
-        }
-        let away = matches!(mode, RoundMode::Upward | RoundMode::Downward);
-        if away {
-            raise_inexact_f64();
-            if hi_exp < -16_382 {
-                crate::errno::set_errno(crate::errno::ERANGE);
-                let _ = fp_underflow_f64(hi_neg);
-            }
-            return finish(hi_neg, hi_mant, hi_exp - 126, false);
-        }
-        // ToNearest: sticky on exact `hi` keeps the value, raises IX/UF.
-        return finish(hi_neg, hi_mant, hi_exp - 126, true);
-    }
-
-    let shr_256 = |hi: u128, lo: u128, sh: u32| -> (u128, u128, bool) {
-        if sh == 0 {
-            (hi, lo, false)
-        } else if sh < 128 {
-            let stk = (lo & ((1u128 << sh) - 1)) != 0;
-            (hi >> sh, (lo >> sh) | (hi << (128 - sh)), stk)
-        } else if sh < 256 {
-            let s = sh - 128;
-            let stk = lo != 0 || (s > 0 && (hi & ((1u128 << s) - 1)) != 0);
-            (0, hi >> s, stk)
-        } else {
-            (0, 0, hi != 0 || lo != 0)
-        }
-    };
-
-    let (ap_hi, ap_lo, ap_stk) = shr_256(p_hi, p_lo, sh_p);
-    let (ac_hi, ac_lo, ac_stk) = shr_256(fc.mant, 0, sh_c);
-
-    let cmp_256 = |h1: u128, l1: u128, s1: bool, h2: u128, l2: u128, s2: bool| {
-        h1.cmp(&h2)
-            .then_with(|| l1.cmp(&l2))
-            .then_with(|| s1.cmp(&s2))
-    };
-
-    let (r_neg, mut r_hi, mut r_lo, mut r_stk) = if p_neg == fc.neg {
-        let (sl, carry) = ap_lo.overflowing_add(ac_lo);
-        let sh = ap_hi + ac_hi + u128::from(carry);
-        (p_neg, sh, sl, ap_stk || ac_stk)
-    } else {
-        match cmp_256(ap_hi, ap_lo, ap_stk, ac_hi, ac_lo, ac_stk) {
-            core::cmp::Ordering::Equal => {
-                return LongDouble::zero(mode == RoundMode::Downward);
-            }
-            core::cmp::Ordering::Greater => {
-                let (dl, b1) = ap_lo.overflowing_sub(ac_lo);
-                let (dl2, b2) = dl.overflowing_sub(u128::from(ac_stk && !ap_stk));
-                let dh = ap_hi - ac_hi - u128::from(b1 || b2);
-                (p_neg, dh, dl2, ap_stk || ac_stk)
-            }
-            core::cmp::Ordering::Less => {
-                let (dl, b1) = ac_lo.overflowing_sub(ap_lo);
-                let (dl2, b2) = dl.overflowing_sub(u128::from(ap_stk && !ac_stk));
-                let dh = ac_hi - ap_hi - u128::from(b1 || b2);
-                (fc.neg, dh, dl2, ap_stk || ac_stk)
-            }
-        }
-    };
-
-    let mut r_exp = top_exp;
-    if r_hi == 0 && r_lo == 0 {
-        if r_stk {
-            // Cancelled down below bit 0 of `r_lo`: infinitesimal non-zero tail.
-            return finish(r_neg, 1u128 << 126, r_exp - 384, true);
-        }
-        return LongDouble::zero(mode == RoundMode::Downward);
-    }
-    if r_hi == 0 {
-        r_hi = r_lo;
-        r_lo = 0;
-        r_exp -= 128;
-    }
-    let lz = r_hi.leading_zeros() as i32;
-    if lz == 0 {
-        if (r_lo & 1) != 0 {
-            r_stk = true;
-        }
-        r_lo = (r_lo >> 1) | (r_hi << 127);
-        r_hi >>= 1;
-        r_exp += 1;
-    } else if lz > 1 {
-        let sh = (lz - 1) as u32;
-        r_hi = (r_hi << sh) | (r_lo >> (128 - sh));
-        r_lo <<= sh;
-        r_exp -= sh as i32;
-    }
-    let sticky = r_stk || r_lo != 0;
-    finish(r_neg, r_hi, r_exp - 126, sticky)
+    fma_to_ldbl(Fp128::from_ldbl(a), Fp128::from_ldbl(b), Fp128::from_ldbl(c), mode)
 }
 
 /// Evaluates `exp(x)` on `Fp128`.
@@ -1549,7 +1369,19 @@ pub fn expm1(x: Fp128) -> Fp128 {
                 }
                 sum
             } else {
-                sub(exp(x), ONE)
+                let e = exp(x);
+                // Once `|e| ≥ 2^126`, subtracting 1 is below a 127-bit ulp.
+                // `sub(e, 1)` then leaves a pure power of two (`2^E`), which
+                // directed-packs with a spurious `FE_OVERFLOW`. Recover
+                // `2^E − 1` so intel96 `exp2m1(0x4p+12)` saturates to max
+                // with inexact only (unbounded rounded result equals max).
+                if e.kind == Kind::Normal && e.exp >= 126 && e.mant == (1u128 << 126) {
+                    return Fp128::from_parts(e.neg, e.exp - 1, (1u128 << 127) - 1);
+                }
+                if e.kind == Kind::Normal && e.exp >= 126 {
+                    return e;
+                }
+                sub(e, ONE)
             }
         }
     }
@@ -4405,6 +4237,35 @@ mod tests {
         let j2 = bessel_jn(2, 1e20);
         assert!(j2.is_finite(), "J2(1e20) finite, got {j2}");
         assert!(j2.abs() < 1e-9, "J2(1e20) should be O(x^-1/2), got {j2}");
+    }
+
+    #[test]
+    fn ldbl_sqrt_exact_perfect_square_no_inexact_bits() {
+        // glibc math/test-float64x-sqrt: sqrt(0x1.9f24p+12) == 81.5 exact.
+        // (x87 `fsqrt` spuriously sets PE on this input; soft path must not.)
+        let sig = (0x19f24u128) << 47;
+        let exp2 = 12 - 63;
+        let x = LongDouble {
+            neg: false,
+            is_zero: false,
+            is_inf: false,
+            is_nan: false,
+            sig,
+            exp2,
+        };
+        let fp = Fp128::from_ldbl(x);
+        let (q, out_exp, rem_nz) = sqrt_raw(fp);
+        let (val, range_err, inexact) =
+            pack_ldbl_mode(false, q, out_exp - 127, rem_nz, RoundMode::ToNearest);
+        assert!(!range_err, "range");
+        assert!(!rem_nz, "rem_nz q={q:#x} out_exp={out_exp}");
+        assert!(!inexact, "inexact q={q:#x} out_exp={out_exp} rem_nz={rem_nz}");
+        // 81.5 = 0x1.46p+6 → sig MSB at bit 63 is 0xa3… (not 0x146<<56).
+        assert_eq!(val.sig, (0xa3u128) << 56, "sig");
+        assert_eq!(val.exp2, 6 - 63, "exp2");
+        let y = ldbl_sqrt_mode(x, RoundMode::ToNearest);
+        assert_eq!(y.sig, val.sig);
+        assert_eq!(y.exp2, val.exp2);
     }
 
     #[test]

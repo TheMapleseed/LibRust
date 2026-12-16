@@ -4,10 +4,11 @@
 //! the IEEE binary128 `*l` functions, and on `x86_64` they pack XMM `_Float128`
 //! through the `Fp128` engine (including complex and Bessel `*f128`).
 
-// On aarch64, `long double` is binary128: `__*l_finite` must `.set` to real `*l`
-// in `purelibc-arch` (same ABI as the non-finite entry points). Binary64
-// trampolines here would win the link and break `-ffinite-math-only`.
-#[cfg(not(target_arch = "aarch64"))]
+// On aarch64 and x86_64, `__*l_finite` must `.set` to real `*l` in
+// `purelibc-arch` (same ABI as the non-finite entry points). Binary64
+// trampolines here would win the link and break `-ffinite-math-only`
+// / x87 `long double` (e.g. `__sqrtl_finite` → `sqrt` mis-ABI).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 c_function_alias! {
     "__acoshl_finite" => crate::math::acosh,
     "__acosl_finite" => crate::math::acos,
@@ -71,17 +72,23 @@ c_function_alias! {
     // bodies in `purelibc-arch` (not binary64 trampolines).
 }
 
-// aarch64: `__gammal_r_finite` / `__lgammal_r_finite` / `significandl` are real
-// binary128 aliases in `purelibc-arch` (must not trampoline to binary64).
-#[cfg(not(target_arch = "aarch64"))]
+// aarch64 / x86_64: real `long double` bodies in `purelibc-arch` (must not
+// trampoline `significandl` / `scalbl` to binary64).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 c_function_alias! {
     "__gammal_r_finite" => crate::math::lgamma_r,
     "__lgammal_r_finite" => crate::math::lgamma_r,
     "significandl" => crate::math_c23::significand,
 }
 
-// `scalbl`: real binary128 body in `purelibc-arch` on aarch64.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 c_function_alias! {
     "scalbl" => crate::math::scalb,
+}
+
+// x86_64: keep the finite-entry aliases that aarch64 maps in-arch.
+#[cfg(target_arch = "x86_64")]
+c_function_alias! {
+    "__gammal_r_finite" => crate::math::lgamma_r,
+    "__lgammal_r_finite" => crate::math::lgamma_r,
 }
