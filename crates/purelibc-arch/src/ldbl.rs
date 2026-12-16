@@ -4,6 +4,8 @@
 use core::ffi::{CStr, VaList, c_char, c_int};
 #[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
 use core::ffi::{c_double, c_float, c_long, c_longlong};
+#[cfg(all(target_arch = "x86_64", feature = "export-symbols"))]
+use core::ffi::c_uint;
 
 #[cfg(any(target_arch = "aarch64", feature = "export-symbols"))]
 use purelibc_core::complex::{
@@ -2450,6 +2452,17 @@ mod arch {
         purelibc_core::classify::isnan_x87(unsafe { x87_words(x) })
     }
 
+    /// Intel ldbl-96 `__iscanonicall` (integer-bit ↔ exponent rule).
+    ///
+    /// # Safety
+    ///
+    /// `x` must point to 10 readable x87 bytes.
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_iscanonicall_val(x: *const [u8; 10]) -> c_int {
+        // SAFETY: `x` points to the caller's `long double` argument.
+        purelibc_core::classify::iscanonical_x87(unsafe { x87_words(x) })
+    }
+
     #[cfg(feature = "export-symbols")]
     unsafe extern "C" fn purelibc_finitel_val(x: *const [u8; 10]) -> c_int {
         // SAFETY: `x` points to the caller's `long double` argument.
@@ -2785,7 +2798,11 @@ mod arch {
         (purelibc_fminimum_mag_numl_bytes, mathl::fminimum_mag_num_bits),
     }
 
-    /// x87 `canonicalizel`: copy `*x` into `*cx`, quieting a signaling NaN.
+    /// x87 `canonicalizel` (`sysdeps/ieee754/ldbl-96` / `s_canonicalize_template.c`).
+    ///
+    /// Non-canonical encodings (Intel integer-bit rule) are not rewritten:
+    /// return `1` and leave `*cx` untouched. Canonical values are copied;
+    /// a signaling NaN is quieted and raises `FE_INVALID`.
     ///
     /// # Safety
     ///
@@ -2800,10 +2817,12 @@ mod arch {
         with_math_errno(|| {
             // SAFETY: both pointers are non-null; caller covers the 10-byte image.
             let mut bytes = unsafe { x.read_unaligned() };
-            if purelibc_core::classify::issignaling_x87(
-                purelibc_core::classify::X87Words::from_bytes(bytes),
-            ) != 0
-            {
+            let words = purelibc_core::classify::X87Words::from_bytes(bytes);
+            // Match glibc: invalid / non-canonical representations fail closed.
+            if purelibc_core::classify::iscanonical_x87(words) == 0 {
+                return 1;
+            }
+            if purelibc_core::classify::issignaling_x87(words) != 0 {
                 let _ = purelibc_core::math::fp_invalid_f64(1.0);
                 // Quiet bit = significand bit 62 (byte 7, bit 6) on little-endian x87.
                 bytes[7] |= 0x40;
@@ -2863,6 +2882,519 @@ mod arch {
         "ret",
         helper = sym purelibc_getpayloadl_bytes,
     );
+
+    /// Lift an x87 image to binary128 bits for kernels that share the f128 path.
+    #[cfg(feature = "export-symbols")]
+    fn x87_to_f128_bits(v: LongDouble) -> u128 {
+        Fp128::from_ldbl(v).to_binary128(arch_round_mode())
+    }
+
+    /// Pack [`X87Words`] into the little-endian 10-byte image.
+    #[cfg(feature = "export-symbols")]
+    #[inline]
+    fn x87_words_to_bytes(w: purelibc_core::classify::X87Words) -> [u8; 10] {
+        let mut b = [0u8; 10];
+        b[0..4].copy_from_slice(&w.lx.to_le_bytes());
+        b[4..8].copy_from_slice(&w.hx.to_le_bytes());
+        b[8..10].copy_from_slice(&w.se.to_le_bytes());
+        b
+    }
+
+    /// IEEE 754 totalOrder on native ldbl-96 words (glibc `s_totalorderl.c`).
+    ///
+    /// Must not lift through binary128: the 62-bit NaN payload space and the
+    /// explicit integer bit would reorder encodings relative to Intel x87.
+    #[cfg(feature = "export-symbols")]
+    fn totalorder_x87(
+        a: purelibc_core::classify::X87Words,
+        b: purelibc_core::classify::X87Words,
+    ) -> bool {
+        let mut expx = a.se as i16;
+        let mut expy = b.se as i16;
+        let mut hx = a.hx;
+        let mut hy = b.hx;
+        let mut lx = a.lx;
+        let mut ly = b.lx;
+        // Arithmetic `>> 15` on a negative `i16` yields `-1` → `0xffff_ffff`.
+        let x_sign = (expx >> 15) as u32;
+        let y_sign = (expy >> 15) as u32;
+        expx ^= (x_sign >> 17) as i16;
+        hx ^= x_sign;
+        lx ^= x_sign;
+        expy ^= (y_sign >> 17) as i16;
+        hy ^= y_sign;
+        ly ^= y_sign;
+        expx < expy || (expx == expy && (hx < hy || (hx == hy && lx <= ly)))
+    }
+
+    /// Magnitude totalOrder on ldbl-96 (glibc `s_totalordermagl.c`).
+    #[cfg(feature = "export-symbols")]
+    fn totalordermag_x87(
+        a: purelibc_core::classify::X87Words,
+        b: purelibc_core::classify::X87Words,
+    ) -> bool {
+        let expx = a.se & 0x7fff;
+        let expy = b.se & 0x7fff;
+        let hx = a.hx;
+        let hy = b.hx;
+        let lx = a.lx;
+        let ly = b.lx;
+        expx < expy || (expx == expy && (hx < hy || (hx == hy && lx <= ly)))
+    }
+
+    /// x87 `totalorderl` / `totalordermagl` (pointer ABI).
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_totalorderl_val(
+        x: *const [u8; 10],
+        y: *const [u8; 10],
+    ) -> c_int {
+        if x.is_null() || y.is_null() {
+            return 0;
+        }
+        // SAFETY: both non-null 10-byte x87 images.
+        let (a, b) = unsafe { (x87_words(x), x87_words(y)) };
+        i32::from(totalorder_x87(a, b))
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_totalordermagl_val(
+        x: *const [u8; 10],
+        y: *const [u8; 10],
+    ) -> c_int {
+        if x.is_null() || y.is_null() {
+            return 0;
+        }
+        // SAFETY: both non-null 10-byte x87 images.
+        let (a, b) = unsafe { (x87_words(x), x87_words(y)) };
+        i32::from(totalordermag_x87(a, b))
+    }
+
+    #[cfg(feature = "export-symbols")]
+    core::arch::global_asm!(
+        ".text",
+        ".globl totalorderl",
+        ".type totalorderl,@function",
+        "totalorderl:",
+        "jmp {helper}",
+        ".globl totalordermagl",
+        ".type totalordermagl,@function",
+        "totalordermagl:",
+        "jmp {helper_mag}",
+        helper = sym purelibc_totalorderl_val,
+        helper_mag = sym purelibc_totalordermagl_val,
+    );
+
+    /// x87 `setpayloadl` / `setpayloadsigl` (glibc ldbl-96, 62-bit payload).
+    ///
+    /// `HIGH_ORDER_BIT_IS_SET_FOR_SNAN` is 0 on Intel: quiet NaNs set bit 62 of
+    /// the significand; signaling NaNs leave it clear. Payload range is
+    /// `[0, 2^62)` for quiet and `(0, 2^62)` for signaling.
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_setpayloadl_bytes(
+        x: *mut [u8; 10],
+        payload: *const [u8; 10],
+        signaling: bool,
+    ) -> c_int {
+        if x.is_null() || payload.is_null() {
+            return 1;
+        }
+        const BIAS: u16 = 0x3fff;
+        const PAYLOAD_DIG: u16 = 62;
+        const EXPLICIT_MANT_DIG: u16 = 63;
+        // SAFETY: non-null 10-byte payload image.
+        let w = unsafe { x87_words(payload) };
+        let exponent = w.se & 0x7fff;
+        let mut hx = w.hx;
+        let mut lx = w.lx;
+        // Quiet: high-order payload bit set; signaling: clear (`!SIG`).
+        let set_high_bit = !signaling;
+        let too_large = exponent >= BIAS + PAYLOAD_DIG;
+        let too_small = exponent < BIAS
+            && !(set_high_bit && exponent == 0 && hx == 0 && lx == 0);
+        let neg = (w.se & 0x8000) != 0;
+        if neg || too_large || too_small {
+            // SAFETY: `x` is writable for 10 bytes.
+            unsafe {
+                x.write(x87_words_to_bytes(purelibc_core::classify::X87Words {
+                    se: 0,
+                    hx: 0,
+                    lx: 0,
+                }));
+            }
+            return 1;
+        }
+        // `exponent == 0` is only reachable for quiet `+0` (already validated).
+        // Skip the fractional-bit probe: `BIAS+63-0` would overflow a `u32` shift
+        // (glibc relies on `hx|lx == 0` making the masked result zero anyway).
+        if exponent != 0 {
+            let shift = (BIAS + EXPLICIT_MANT_DIG - exponent) as i32;
+            let not_integer = if shift < 32 {
+                (lx & ((1u32 << shift) - 1)) != 0
+            } else {
+                lx != 0 || (hx & ((1u32 << (shift - 32)) - 1)) != 0
+            };
+            if not_integer {
+                // SAFETY: `x` is writable for 10 bytes.
+                unsafe {
+                    x.write(x87_words_to_bytes(purelibc_core::classify::X87Words {
+                        se: 0,
+                        hx: 0,
+                        lx: 0,
+                    }));
+                }
+                return 1;
+            }
+            if shift >= 32 {
+                lx = hx >> (shift - 32);
+                hx = 0;
+            } else if shift != 0 {
+                lx = (lx >> shift) | (hx << (32 - shift));
+                hx >>= shift;
+            }
+        }
+        hx |= 0x8000_0000 | if set_high_bit { 0x4000_0000 } else { 0 };
+        // SAFETY: `x` is writable for 10 bytes.
+        unsafe {
+            x.write(x87_words_to_bytes(purelibc_core::classify::X87Words {
+                se: 0x7fff,
+                hx,
+                lx,
+            }));
+        }
+        0
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_setpayloadl_val(
+        x: *mut [u8; 10],
+        payload: *const [u8; 10],
+    ) -> c_int {
+        // SAFETY: forwarded to the shared helper.
+        unsafe { purelibc_setpayloadl_bytes(x, payload, false) }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_setpayloadsigl_val(
+        x: *mut [u8; 10],
+        payload: *const [u8; 10],
+    ) -> c_int {
+        // SAFETY: forwarded to the shared helper.
+        unsafe { purelibc_setpayloadl_bytes(x, payload, true) }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    core::arch::global_asm!(
+        ".text",
+        ".globl setpayloadl",
+        ".type setpayloadl,@function",
+        "setpayloadl:",
+        // `rdi` = `long double *x`; payload on the stack.
+        "lea rsi, [rsp + 8]",
+        "jmp {helper}",
+        ".globl setpayloadsigl",
+        ".type setpayloadsigl,@function",
+        "setpayloadsigl:",
+        "lea rsi, [rsp + 8]",
+        "jmp {helper_sig}",
+        helper = sym purelibc_setpayloadl_val,
+        helper_sig = sym purelibc_setpayloadsigl_val,
+    );
+
+    /// x87 `fromfpl` / `fromfpxl` / `ufromfpl` / `ufromfpxl`.
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_fromfpl_bytes(
+        x: *const [u8; 10],
+        round: c_int,
+        width: c_uint,
+        raise_inexact: bool,
+        unsigned: bool,
+        out: *mut [u8; 10],
+    ) {
+        with_math_errno(|| {
+            // SAFETY: `x` is a live 10-byte image; `out` is writable.
+            let xv = unsafe { read_x87(x) };
+            let bits = x87_to_f128_bits(xv);
+            let round = mathl::FromFpRound::from_c_int(round);
+            let rb = if unsigned {
+                mathl::ufromfp_bits(bits, round, width, raise_inexact)
+            } else {
+                mathl::fromfp_bits(bits, round, width, raise_inexact)
+            };
+            unsafe { write_x87(out, Fp128::from_binary128(rb).to_ldbl()) };
+        });
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_fromfpl_entry(
+        x: *const [u8; 10],
+        round: c_int,
+        width: c_uint,
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: forwarded.
+        unsafe { purelibc_fromfpl_bytes(x, round, width, false, false, out) }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_fromfpxl_entry(
+        x: *const [u8; 10],
+        round: c_int,
+        width: c_uint,
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: forwarded.
+        unsafe { purelibc_fromfpl_bytes(x, round, width, true, false, out) }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_ufromfpl_entry(
+        x: *const [u8; 10],
+        round: c_int,
+        width: c_uint,
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: forwarded.
+        unsafe { purelibc_fromfpl_bytes(x, round, width, false, true, out) }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_ufromfpxl_entry(
+        x: *const [u8; 10],
+        round: c_int,
+        width: c_uint,
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: forwarded.
+        unsafe { purelibc_fromfpl_bytes(x, round, width, true, true, out) }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    core::arch::global_asm!(
+        ".text",
+        // `fromfpl(x, round, width)`: `x` on stack; `round` in edi, `width` in esi.
+        ".globl fromfpl",
+        ".type fromfpl,@function",
+        "fromfpl:",
+        "mov edx, esi",
+        "mov esi, edi",
+        "sub rsp, 24",
+        "lea rdi, [rsp + 32]",
+        "lea rcx, [rsp]",
+        "call {fromfpl_h}",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 24",
+        "ret",
+        ".globl fromfpxl",
+        ".type fromfpxl,@function",
+        "fromfpxl:",
+        "mov edx, esi",
+        "mov esi, edi",
+        "sub rsp, 24",
+        "lea rdi, [rsp + 32]",
+        "lea rcx, [rsp]",
+        "call {fromfpxl_h}",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 24",
+        "ret",
+        ".globl ufromfpl",
+        ".type ufromfpl,@function",
+        "ufromfpl:",
+        "mov edx, esi",
+        "mov esi, edi",
+        "sub rsp, 24",
+        "lea rdi, [rsp + 32]",
+        "lea rcx, [rsp]",
+        "call {ufromfpl_h}",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 24",
+        "ret",
+        ".globl ufromfpxl",
+        ".type ufromfpxl,@function",
+        "ufromfpxl:",
+        "mov edx, esi",
+        "mov esi, edi",
+        "sub rsp, 24",
+        "lea rdi, [rsp + 32]",
+        "lea rcx, [rsp]",
+        "call {ufromfpxl_h}",
+        "fld tbyte ptr [rsp]",
+        "add rsp, 24",
+        "ret",
+        fromfpl_h = sym purelibc_fromfpl_entry,
+        fromfpxl_h = sym purelibc_fromfpxl_entry,
+        ufromfpl_h = sym purelibc_ufromfpl_entry,
+        ufromfpxl_h = sym purelibc_ufromfpxl_entry,
+    );
+
+    /// Pre-C23 `compat_fromfpl` → `intmax_t`.
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_compat_fromfpl_val(
+        x: *const [u8; 10],
+        round: c_int,
+        width: c_uint,
+        raise_inexact: bool,
+        unsigned: bool,
+    ) -> i64 {
+        with_math_errno(|| {
+            // SAFETY: `x` is a live 10-byte image.
+            let xv = unsafe { read_x87(x) };
+            let bits = x87_to_f128_bits(xv);
+            let round = mathl::FromFpRound::from_c_int(round);
+            if unsigned {
+                mathl::compat_ufromfp_bits(bits, round, width, raise_inexact) as i64
+            } else {
+                mathl::compat_fromfp_bits(bits, round, width, raise_inexact)
+            }
+        })
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_compat_fromfpl_entry(
+        x: *const [u8; 10],
+        round: c_int,
+        width: c_uint,
+    ) -> i64 {
+        // SAFETY: forwarded.
+        unsafe { purelibc_compat_fromfpl_val(x, round, width, false, false) }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_compat_fromfpxl_entry(
+        x: *const [u8; 10],
+        round: c_int,
+        width: c_uint,
+    ) -> i64 {
+        // SAFETY: forwarded.
+        unsafe { purelibc_compat_fromfpl_val(x, round, width, true, false) }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_compat_ufromfpl_entry(
+        x: *const [u8; 10],
+        round: c_int,
+        width: c_uint,
+    ) -> u64 {
+        // SAFETY: forwarded.
+        unsafe { purelibc_compat_fromfpl_val(x, round, width, false, true) as u64 }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_compat_ufromfpxl_entry(
+        x: *const [u8; 10],
+        round: c_int,
+        width: c_uint,
+    ) -> u64 {
+        // SAFETY: forwarded.
+        unsafe { purelibc_compat_fromfpl_val(x, round, width, true, true) as u64 }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    core::arch::global_asm!(
+        ".text",
+        ".globl compat_fromfpl",
+        ".type compat_fromfpl,@function",
+        "compat_fromfpl:",
+        "mov edx, esi",
+        "mov esi, edi",
+        "lea rdi, [rsp + 8]",
+        "jmp {cf}",
+        ".globl compat_fromfpxl",
+        ".type compat_fromfpxl,@function",
+        "compat_fromfpxl:",
+        "mov edx, esi",
+        "mov esi, edi",
+        "lea rdi, [rsp + 8]",
+        "jmp {cfx}",
+        ".globl compat_ufromfpl",
+        ".type compat_ufromfpl,@function",
+        "compat_ufromfpl:",
+        "mov edx, esi",
+        "mov esi, edi",
+        "lea rdi, [rsp + 8]",
+        "jmp {cuf}",
+        ".globl compat_ufromfpxl",
+        ".type compat_ufromfpxl,@function",
+        "compat_ufromfpxl:",
+        "mov edx, esi",
+        "mov esi, edi",
+        "lea rdi, [rsp + 8]",
+        "jmp {cufx}",
+        cf = sym purelibc_compat_fromfpl_entry,
+        cfx = sym purelibc_compat_fromfpxl_entry,
+        cuf = sym purelibc_compat_ufromfpl_entry,
+        cufx = sym purelibc_compat_ufromfpxl_entry,
+    );
+
+    /// By-value pre-GLIBC_2_31 `compat_totalorderl`.
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_compat_totalorderl_val(
+        x: *const [u8; 10],
+        y: *const [u8; 10],
+    ) -> c_int {
+        // SAFETY: stack images from the asm trampoline.
+        unsafe { purelibc_totalorderl_val(x, y) }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_compat_totalordermagl_val(
+        x: *const [u8; 10],
+        y: *const [u8; 10],
+    ) -> c_int {
+        // SAFETY: stack images from the asm trampoline.
+        unsafe { purelibc_totalordermagl_val(x, y) }
+    }
+
+    #[cfg(feature = "export-symbols")]
+    core::arch::global_asm!(
+        ".text",
+        ".globl compat_totalorderl",
+        ".type compat_totalorderl,@function",
+        "compat_totalorderl:",
+        "lea rdi, [rsp + 8]",
+        "lea rsi, [rsp + 24]",
+        "jmp {helper}",
+        ".globl compat_totalordermagl",
+        ".type compat_totalordermagl,@function",
+        "compat_totalordermagl:",
+        "lea rdi, [rsp + 8]",
+        "lea rsi, [rsp + 24]",
+        "jmp {helper_mag}",
+        helper = sym purelibc_compat_totalorderl_val,
+        helper_mag = sym purelibc_compat_totalordermagl_val,
+    );
+
+    #[cfg(feature = "export-symbols")]
+    unsafe extern "C" fn purelibc_compoundnl_bytes(
+        x: *const [u8; 10],
+        n: i64,
+        out: *mut [u8; 10],
+    ) {
+        // SAFETY: `x` / `out` are 10-byte x87 buffers. Signaling must be
+        // sampled before `decode_x87` quiets the image: `compoundn(sNaN, 0)`
+        // returns a quiet NaN (raises `FE_INVALID`), not `1`.
+        unsafe {
+            if x87_is_snan(x) {
+                let _ = purelibc_core::math::fp_invalid_f64(1.0);
+                let w = x87_words(x);
+                out.write(x87_words_to_bytes(purelibc_core::classify::X87Words {
+                    se: w.se,
+                    // Quiet bit (Intel: high-order bit set for qNaN).
+                    hx: w.hx | 0x4000_0000,
+                    lx: w.lx,
+                }));
+                return;
+            }
+            load_x87(x, |v| {
+                let y = mathl::Fp128::from_binary128(mathl::compoundn_bits_mode(
+                    x87_to_f128_bits(v),
+                    n,
+                    arch_round_mode(),
+                ))
+                .to_ldbl_mode(arch_round_mode(), false);
+                write_x87(out, y);
+            });
+        }
+    }
 
     #[cfg(feature = "export-symbols")]
     unsafe extern "C" fn purelibc_remainderl_bytes(
@@ -4017,11 +4549,14 @@ mod arch {
         __signbitl => purelibc_signbitl_val,
         __fpclassifyl => purelibc_fpclassifyl_val,
         __issignalingl => purelibc_issignalingl_val,
+        __iscanonicall => purelibc_iscanonicall_val,
+        iscanonicall => purelibc_iscanonicall_val,
     );
 
     x86_ldbl_ld_int!(
         pownl => purelibc_pownl_bytes,
         rootnl => purelibc_rootnl_bytes,
+        compoundnl => purelibc_compoundnl_bytes,
         // `jnl`/`ynl` take `int` then `long double`; the integer still arrives in
         // `rdi`/`edi` with the x87 image on the stack, same trampoline as `pownl`.
         jnl => purelibc_jnl_bytes,
@@ -4053,11 +4588,13 @@ mod arch {
         fn __fpclassifyl();
         fn __issignalingl();
         fn __iseqsigl();
+        fn __iscanonicall();
+        fn iscanonicall();
     }
 
     #[cfg(feature = "export-symbols")]
     #[used]
-    static KEEP_X87_CLASSIFY: [crate::KeepSym; 21] = [
+    static KEEP_X87_CLASSIFY: [crate::KeepSym; 23] = [
         crate::KeepSym(isinfl as *const ()),
         crate::KeepSym(__isinfl as *const ()),
         crate::KeepSym(isnanl as *const ()),
@@ -4068,6 +4605,8 @@ mod arch {
         crate::KeepSym(__fpclassifyl as *const ()),
         crate::KeepSym(__issignalingl as *const ()),
         crate::KeepSym(__iseqsigl as *const ()),
+        crate::KeepSym(__iscanonicall as *const ()),
+        crate::KeepSym(iscanonicall as *const ()),
         crate::KeepSym(__fpclassifyf128 as *const ()),
         crate::KeepSym(__issignalingf128 as *const ()),
         crate::KeepSym(__iseqsigf128 as *const ()),
@@ -4121,9 +4660,19 @@ mod arch {
     x86_complex_unary!(false;
         cprojl => purelibc_cprojl_bytes => c128_proj,
     );
+    /// Complex log base 10 for the x87 complex ABI.
+    fn c128_log10(z: C128) -> C128 {
+        let ln = c128_log(z);
+        C128::new(
+            mathl::mul(ln.re, mathl::C_LOG10E),
+            mathl::mul(ln.im, mathl::C_LOG10E),
+        )
+    }
+
     x86_complex_unary!(true;
         cexpl => purelibc_cexpl_bytes => c128_exp,
         clogl => purelibc_clogl_bytes => c128_log,
+        clog10l => purelibc_clog10l_bytes => c128_log10,
         csqrtl => purelibc_csqrtl_bytes => c128_sqrt,
         csinl => purelibc_csinl_bytes => c128_sin,
         ccosl => purelibc_ccosl_bytes => c128_cos,
@@ -4185,15 +4734,14 @@ mod arch {
         ".set strtof64x, strtold",
         ".globl wcstof64x",
         ".set wcstof64x, wcstold",
-        // `_Float128` returns in xmm0/xmm1 (System V).
+        // `_Float128` returns in XMM0 as a full 128-bit IEEE value (SysV).
         ".globl strtof128",
         ".type strtof128,@function",
         "strtof128:",
         "sub rsp, 24",
         "lea rdx, [rsp]",
         "call {strtof128_bytes}",
-        "movsd xmm0, qword ptr [rsp]",
-        "movsd xmm1, qword ptr [rsp + 8]",
+        "movdqu xmm0, xmmword ptr [rsp]",
         "add rsp, 24",
         "ret",
         ".globl __strtof128_internal",
@@ -4202,8 +4750,7 @@ mod arch {
         "sub rsp, 24",
         "lea rcx, [rsp]",
         "call {strtof128_group_bytes}",
-        "movsd xmm0, qword ptr [rsp]",
-        "movsd xmm1, qword ptr [rsp + 8]",
+        "movdqu xmm0, xmmword ptr [rsp]",
         "add rsp, 24",
         "ret",
         ".globl wcstof128",
@@ -4212,8 +4759,7 @@ mod arch {
         "sub rsp, 24",
         "lea rdx, [rsp]",
         "call {wcstof128_bytes}",
-        "movsd xmm0, qword ptr [rsp]",
-        "movsd xmm1, qword ptr [rsp + 8]",
+        "movdqu xmm0, xmmword ptr [rsp]",
         "add rsp, 24",
         "ret",
         ".globl __wcstof128_internal",
@@ -4222,8 +4768,7 @@ mod arch {
         "sub rsp, 24",
         "lea rcx, [rsp]",
         "call {wcstof128_group_bytes}",
-        "movsd xmm0, qword ptr [rsp]",
-        "movsd xmm1, qword ptr [rsp + 8]",
+        "movdqu xmm0, xmmword ptr [rsp]",
         "add rsp, 24",
         "ret",
         ".globl nanl",
@@ -4468,6 +5013,8 @@ mod arch {
         ".set fmaf64x, fmal",
         ".globl getpayloadf64x",
         ".set getpayloadf64x, getpayloadl",
+        ".globl nanf64x",
+        ".set nanf64x, nanl",
         ".globl ilogbf64x",
         ".set ilogbf64x, ilogbl",
         ".globl fmaxmagf64x",
@@ -4530,12 +5077,46 @@ mod arch {
         ".set log10f64x, log10l",
         ".globl log1pf64x",
         ".set log1pf64x, log1pl",
+        ".globl logp1f64x",
+        ".set logp1f64x, logp1l",
         ".globl log2p1f64x",
         ".set log2p1f64x, log2p1l",
         ".globl log10p1f64x",
         ".set log10p1f64x, log10p1l",
         ".globl logbf64x",
         ".set logbf64x, logbl",
+        ".globl compoundnf64x",
+        ".set compoundnf64x, compoundnl",
+        ".globl fromfpf64x",
+        ".set fromfpf64x, fromfpl",
+        ".globl fromfpxf64x",
+        ".set fromfpxf64x, fromfpxl",
+        ".globl ufromfpf64x",
+        ".set ufromfpf64x, ufromfpl",
+        ".globl ufromfpxf64x",
+        ".set ufromfpxf64x, ufromfpxl",
+        ".globl compat_fromfpf64x",
+        ".set compat_fromfpf64x, compat_fromfpl",
+        ".globl compat_fromfpxf64x",
+        ".set compat_fromfpxf64x, compat_fromfpxl",
+        ".globl compat_ufromfpf64x",
+        ".set compat_ufromfpf64x, compat_ufromfpl",
+        ".globl compat_ufromfpxf64x",
+        ".set compat_ufromfpxf64x, compat_ufromfpxl",
+        ".globl totalorderf64x",
+        ".set totalorderf64x, totalorderl",
+        ".globl totalordermagf64x",
+        ".set totalordermagf64x, totalordermagl",
+        ".globl compat_totalorderf64x",
+        ".set compat_totalorderf64x, compat_totalorderl",
+        ".globl compat_totalordermagf64x",
+        ".set compat_totalordermagf64x, compat_totalordermagl",
+        ".globl setpayloadf64x",
+        ".set setpayloadf64x, setpayloadl",
+        ".globl setpayloadsigf64x",
+        ".set setpayloadsigf64x, setpayloadsigl",
+        ".globl clog10f64x",
+        ".set clog10f64x, clog10l",
         ".globl cbrtf64x",
         ".set cbrtf64x, cbrtl",
         ".globl erff64x",
@@ -4754,8 +5335,24 @@ mod arch {
         fn cprojl();
         fn cexpl();
         fn clogl();
+        fn clog10l();
         fn cpowl();
         fn csqrtl();
+        fn compoundnl();
+        fn fromfpl();
+        fn fromfpxl();
+        fn ufromfpl();
+        fn ufromfpxl();
+        fn compat_fromfpl();
+        fn compat_fromfpxl();
+        fn compat_ufromfpl();
+        fn compat_ufromfpxl();
+        fn totalorderl();
+        fn totalordermagl();
+        fn compat_totalorderl();
+        fn compat_totalordermagl();
+        fn setpayloadl();
+        fn setpayloadsigl();
         fn csinl();
         fn ccosl();
         fn ctanl();
@@ -4792,7 +5389,7 @@ mod arch {
 
     #[cfg(feature = "export-symbols")]
     #[used]
-    static KEEP_X87_LDBL: [crate::KeepSym; 117] = [
+    static KEEP_X87_LDBL: [crate::KeepSym; 133] = [
         crate::KeepSym(purelibc_strfroml as *const ()),
         crate::KeepSym(strfromf128 as *const ()),
         crate::KeepSym(purelibc_copysignl as *const ()),
@@ -4876,8 +5473,24 @@ mod arch {
         crate::KeepSym(cprojl as *const ()),
         crate::KeepSym(cexpl as *const ()),
         crate::KeepSym(clogl as *const ()),
+        crate::KeepSym(clog10l as *const ()),
         crate::KeepSym(cpowl as *const ()),
         crate::KeepSym(csqrtl as *const ()),
+        crate::KeepSym(compoundnl as *const ()),
+        crate::KeepSym(fromfpl as *const ()),
+        crate::KeepSym(fromfpxl as *const ()),
+        crate::KeepSym(ufromfpl as *const ()),
+        crate::KeepSym(ufromfpxl as *const ()),
+        crate::KeepSym(compat_fromfpl as *const ()),
+        crate::KeepSym(compat_fromfpxl as *const ()),
+        crate::KeepSym(compat_ufromfpl as *const ()),
+        crate::KeepSym(compat_ufromfpxl as *const ()),
+        crate::KeepSym(totalorderl as *const ()),
+        crate::KeepSym(totalordermagl as *const ()),
+        crate::KeepSym(compat_totalorderl as *const ()),
+        crate::KeepSym(compat_totalordermagl as *const ()),
+        crate::KeepSym(setpayloadl as *const ()),
+        crate::KeepSym(setpayloadsigl as *const ()),
         crate::KeepSym(csinl as *const ()),
         crate::KeepSym(ccosl as *const ()),
         crate::KeepSym(ctanl as *const ()),

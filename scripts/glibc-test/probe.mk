@@ -91,7 +91,10 @@ endif
 # Do not blanket every `test-*` — that forces soft `fma` and exposes separate
 # tininess/UF gaps still covered by hardware FMA on aarch64.
 ifeq ($(subdir),math)
-purelibc-nobuiltin-tests := $(sort $(foreach t,$(tests) $(tests-static),$(foreach s,ceil floor trunc round roundeven rint nearbyint fma,$(filter %-$(s) $(s) %-$(s)f,$(t)))))
+# Integer-valued ops: GCC ROUNDSD/ROUNDSS set FE_INEXACT; call our libm.
+# Classification: `__builtin_isnan`/`isinf`/`fpclassify` on x87 load pseudo
+# encodings into the FPU and raise FE_INVALID; our bit-exact `*l` must run.
+purelibc-nobuiltin-tests := $(sort $(foreach t,$(tests) $(tests-static),$(foreach s,ceil floor trunc round roundeven rint nearbyint fma isnan isinf fpclassify finite isfinite issignaling isnormal signbit iscanonical canonicalize,$(filter %-$(s) $(s) %-$(s)f %-$(s)l,$(t)))) test-canonical-ldbl-96)
 $(foreach t,$(purelibc-nobuiltin-tests),$(eval $(purelibc-probe-dir)/obj/$(t).o: CFLAGS += -fno-builtin))
 endif
 

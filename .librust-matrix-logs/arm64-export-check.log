@@ -1,0 +1,14 @@
+    Checking purelibc-core v0.1.0 (/work/crates/purelibc-core)
+    Checking purelibc-alloc v0.1.0 (/work/crates/purelibc-alloc)
+    Checking purelibc-arch v0.1.0 (/work/crates/purelibc-arch)
+warning: unused import: `c_uint`
+ --> crates/purelibc-arch/src/ldbl.rs:6:56
+  |
+6 | use core::ffi::{c_double, c_float, c_long, c_longlong, c_uint};
+  |                                                        ^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `purelibc-arch` (lib) generated 1 warning (run `cargo fix --lib -p purelibc-arch` to apply 1 suggestion)
+    Checking purelibc v0.1.0 (/work/crates/purelibc)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.47s

@@ -1091,10 +1091,24 @@ enum
    so disable builtins if this is enabled.  When fixed in a newer GCC,
    the __SUPPORT_SNAN__ check may be skipped for those versions.  */
 
+/* Intel ldbl-96: GCC's __builtin_isnan/isinf/fpclassify/isfinite expand to
+   fldt+fucomip (even under -fno-builtin). Loading a pseudo-number raises
+   FE_INVALID; IEEE classification must not. Force the library path, same as
+   __SUPPORT_SNAN__. Mantissa digs == 64 ⇒ 80-bit x87 long double.  */
+# if (defined __i386__ || (defined __x86_64__ && !defined __ILP32__)) \
+     && defined __LDBL_MANT_DIG__ && __LDBL_MANT_DIG__ == 64
+#  define __PURELIBC_X87_CLASSIFY_NO_BUILTIN 1
+# endif
+# ifndef __PURELIBC_X87_CLASSIFY_NO_BUILTIN
+#  define __PURELIBC_X87_CLASSIFY_NO_BUILTIN 0
+# endif
+
 /* Return number of classification appropriate for X.  */
-# if ((__GNUC_PREREQ (4,4) && !defined __SUPPORT_SNAN__)		      \
+# if ((__GNUC_PREREQ (4,4) && !defined __SUPPORT_SNAN__		      \
+       && !__PURELIBC_X87_CLASSIFY_NO_BUILTIN)			      \
       || __glibc_clang_prereq (2,8))					      \
-     && (!defined __OPTIMIZE_SIZE__ || defined __cplusplus)
+     && (!defined __OPTIMIZE_SIZE__ || defined __cplusplus)		      \
+     && !__PURELIBC_X87_CLASSIFY_NO_BUILTIN
      /* The check for __cplusplus allows the use of the builtin, even
 	when optimization for size is on.  This is provided for
 	libstdc++, only to let its configure test work when it is built
@@ -1126,16 +1140,18 @@ enum
 # endif
 
 /* Return nonzero value if X is not +-Inf or NaN.  */
-# if (__GNUC_PREREQ (4,4) && !defined __SUPPORT_SNAN__) \
-     || __glibc_clang_prereq (2,8)
+# if (__GNUC_PREREQ (4,4) && !defined __SUPPORT_SNAN__ \
+      && !__PURELIBC_X87_CLASSIFY_NO_BUILTIN) \
+     || (__glibc_clang_prereq (2,8) && !__PURELIBC_X87_CLASSIFY_NO_BUILTIN)
 #  define isfinite(x) __builtin_isfinite (x)
 # else
 #  define isfinite(x) __MATH_TG ((x), __finite, (x))
 # endif
 
 /* Return nonzero value if X is neither zero, subnormal, Inf, nor NaN.  */
-# if (__GNUC_PREREQ (4,4) && !defined __SUPPORT_SNAN__) \
-     || __glibc_clang_prereq (2,8)
+# if (__GNUC_PREREQ (4,4) && !defined __SUPPORT_SNAN__ \
+      && !__PURELIBC_X87_CLASSIFY_NO_BUILTIN) \
+     || (__glibc_clang_prereq (2,8) && !__PURELIBC_X87_CLASSIFY_NO_BUILTIN)
 #  define isnormal(x) __builtin_isnormal (x)
 # else
 #  define isnormal(x) (fpclassify (x) == FP_NORMAL)
@@ -1143,8 +1159,9 @@ enum
 
 /* Return nonzero value if X is a NaN.  We could use `fpclassify' but
    we already have this functions `__isnan' and it is faster.  */
-# if (__GNUC_PREREQ (4,4) && !defined __SUPPORT_SNAN__) \
-     || __glibc_clang_prereq (2,8)
+# if (__GNUC_PREREQ (4,4) && !defined __SUPPORT_SNAN__ \
+      && !__PURELIBC_X87_CLASSIFY_NO_BUILTIN) \
+     || (__glibc_clang_prereq (2,8) && !__PURELIBC_X87_CLASSIFY_NO_BUILTIN)
 #  define isnan(x) __builtin_isnan (x)
 # else
 #  define isnan(x) __MATH_TG ((x), __isnan, (x))
@@ -1153,7 +1170,7 @@ enum
 /* Return nonzero value if X is positive or negative infinity.  */
 # if __HAVE_DISTINCT_FLOAT128 && !__GNUC_PREREQ (7,0) \
      && !defined __SUPPORT_SNAN__ && !defined __cplusplus \
-     && !defined __clang__
+     && !defined __clang__ && !__PURELIBC_X87_CLASSIFY_NO_BUILTIN
    /* Since __builtin_isinf_sign is broken for float128 before GCC 7.0,
       use the helper function, __isinff128, with older compilers.  This is
       only provided for C mode, because in C++ mode, GCC has no support
@@ -1162,8 +1179,9 @@ enum
 #  define isinf(x) \
     (__builtin_types_compatible_p (__typeof (x), _Float128) \
      ? __isinff128 (x) : __builtin_isinf_sign (x))
-# elif (__GNUC_PREREQ (4,4) && !defined __SUPPORT_SNAN__) \
-       || __glibc_clang_prereq (3,7)
+# elif (__GNUC_PREREQ (4,4) && !defined __SUPPORT_SNAN__ \
+	&& !__PURELIBC_X87_CLASSIFY_NO_BUILTIN) \
+       || (__glibc_clang_prereq (3,7) && !__PURELIBC_X87_CLASSIFY_NO_BUILTIN)
 #  define isinf(x) __builtin_isinf_sign (x)
 # else
 #  define isinf(x) __MATH_TG ((x), __isinf, (x))

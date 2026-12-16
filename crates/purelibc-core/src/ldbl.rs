@@ -204,9 +204,10 @@ fn pack_mant_bits<const MB: u32>(
     let mut unbiased = exp2 + 126;
     let mut shift = 126 - (MB as i32 - 1);
     let min_exp = -16382i32;
-    // IEEE tininess before rounding (binary128 / glibc `underflow:before-rounding`):
-    // the unbounded-exponent magnitude is below `min_normal` even if rounding
-    // later graduates the delivered result to a normal.
+    // Tininess detection matches glibc `tininess.h`: before rounding on
+    // AArch64, after rounding on x86. Before-rounding records tininess from the
+    // unbounded magnitude; after-rounding only raises when the delivered value
+    // remains subnormal (rounding may graduate a tiny value to `min_normal`).
     let tiny_before_rounding = unbiased < min_exp;
 
     if unbiased < min_exp {
@@ -286,7 +287,18 @@ fn pack_mant_bits<const MB: u32>(
     } else {
         unbiased - (MB as i32 - 1)
     };
-    let range_err = inexact && tiny_before_rounding;
+    let delivered_subnormal = unbiased < min_exp;
+    // AArch64: before-rounding tininess. x86_64: after-rounding — UF only when
+    // the delivered value is still subnormal (glibc `tininess.h` /
+    // `underflow:before-rounding` test vectors must not raise on x86 when
+    // rounding lifts a tiny value to `min_normal`, e.g. `f64xmulf128` of
+    // `0x3.fffffffffffffffep-16384 × 1` → `0x4p-16384`).
+    let range_err = inexact
+        && if cfg!(target_arch = "x86_64") {
+            delivered_subnormal
+        } else {
+            tiny_before_rounding
+        };
     (
         LongDouble {
             neg,
@@ -777,7 +789,23 @@ pub fn from_x87_bytes(bytes: [u8; 10]) -> LongDouble {
         return if sig == (1u64 << 63) {
             LongDouble::infinity(neg)
         } else {
-            LongDouble::nan(neg)
+            // Preserve quiet vs signaling: x87 quiet bit is significand bit 62,
+            // mapped to binary128-style quiet @ bit 111 so `is_signaling_nan`
+            // still works after `from_ldbl` (needed for `hypot(Inf, sNaN)`).
+            let payload = u128::from(sig & ((1u64 << 62) - 1));
+            let quiet = (sig & (1u64 << 62)) != 0;
+            LongDouble {
+                neg,
+                is_zero: false,
+                is_inf: false,
+                is_nan: true,
+                sig: if quiet {
+                    (1u128 << 111) | payload
+                } else {
+                    payload
+                },
+                exp2: 0,
+            }
         };
     }
     if exp == 0 {
@@ -810,7 +838,11 @@ pub fn from_x87_bytes(bytes: [u8; 10]) -> LongDouble {
 pub fn to_x87_bytes(v: LongDouble) -> [u8; 10] {
     let sign: u16 = if v.neg { 0x8000 } else { 0 };
     let (sig, hi): (u64, u16) = if v.is_nan {
-        (0xc000_0000_0000_0000, sign | 0x7fff)
+        // x87 quiet NaN: integer bit (63) + quiet bit (62) + 62-bit payload.
+        // `v.sig` uses the binary128 quiet@111 layout shared with `strtold` /
+        // `ldbl_nan_from_bytes`; map the low 62 payload bits into the x87 image.
+        let payload = (v.sig & ((1u128 << 111) - 1)) as u64 & ((1u64 << 62) - 1);
+        (0xc000_0000_0000_0000 | payload, sign | 0x7fff)
     } else if v.is_inf {
         (0x8000_0000_0000_0000, sign | 0x7fff)
     } else if v.is_zero || v.sig == 0 {

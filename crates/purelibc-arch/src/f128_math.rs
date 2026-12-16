@@ -84,8 +84,6 @@ mod symbols {
 
     const PINF: u128 = 0x7fff << 112;
     const NINF: u128 = (1 << 127) | PINF;
-    #[cfg(target_arch = "x86_64")]
-    const QNAN: u128 = PINF | (1 << 111);
 
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     mod common {
@@ -467,9 +465,9 @@ mod symbols {
                         } else {
                             purelibc_core::math::fp128_narrow_f64_mode(r, false, rm)
                         };
-                        let tiny =
-                            r.kind == Kind::Zero || (r.kind == Kind::Normal && r.exp <= -1022);
-                        if tiny {
+                        // After-rounding: UF only for a delivered subnormal/zero
+                        // (not Inf/NaN from overflow of a huge opposite cancel).
+                        if out == 0.0 || out.is_subnormal() {
                             let _ = purelibc_core::math::fp_underflow_f64(out.is_sign_negative());
                             if out == 0.0 {
                                 purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
@@ -561,9 +559,9 @@ mod symbols {
                         } else {
                             purelibc_core::math::fp128_narrow_f32_mode(r, false, rm)
                         };
-                        let tiny =
-                            r.kind == Kind::Zero || (r.kind == Kind::Normal && r.exp <= -126);
-                        if tiny {
+                        // After-rounding: UF only for delivered subnormal/zero
+                        // (not Inf/NaN from overflow of a huge opposite cancel).
+                        if out == 0.0 || out.is_subnormal() {
                             let _ = purelibc_core::math::fp_underflow_f32(out.is_sign_negative());
                             if out == 0.0 {
                                 purelibc_core::errno::set_errno(purelibc_core::errno::ERANGE);
@@ -647,10 +645,8 @@ mod symbols {
             })
         }
 
-        /// IEC 60559 `f64x*f128`: on `aarch64`, `_Float64x` ≡ binary128, so the
-        /// result stays in the `_Float128` register ABI. On `x86_64`, `_Float64x`
-        /// is 80-bit x87; these entry points still return binary128 bits for the
-        /// `_Float128`-typed harness until a dedicated x87 narrowing path lands.
+        /// IEC 60559 `f64x*f128` on aarch64: `_Float64x` ≡ binary128, same ABI.
+        #[cfg(target_arch = "aarch64")]
         #[allow(improper_ctypes_definitions)]
         #[unsafe(no_mangle)]
         pub extern "C" fn f64xaddf128(x: abi::Reg, y: abi::Reg) -> abi::Reg {
@@ -663,6 +659,7 @@ mod symbols {
             })
         }
 
+        #[cfg(target_arch = "aarch64")]
         #[allow(improper_ctypes_definitions)]
         #[unsafe(no_mangle)]
         pub extern "C" fn f64xsubf128(x: abi::Reg, y: abi::Reg) -> abi::Reg {
@@ -675,6 +672,7 @@ mod symbols {
             })
         }
 
+        #[cfg(target_arch = "aarch64")]
         #[allow(improper_ctypes_definitions)]
         #[unsafe(no_mangle)]
         pub extern "C" fn f64xmulf128(x: abi::Reg, y: abi::Reg) -> abi::Reg {
@@ -687,6 +685,7 @@ mod symbols {
             })
         }
 
+        #[cfg(target_arch = "aarch64")]
         #[allow(improper_ctypes_definitions)]
         #[unsafe(no_mangle)]
         pub extern "C" fn f64xdivf128(x: abi::Reg, y: abi::Reg) -> abi::Reg {
@@ -699,6 +698,7 @@ mod symbols {
             })
         }
 
+        #[cfg(target_arch = "aarch64")]
         #[allow(improper_ctypes_definitions)]
         #[unsafe(no_mangle)]
         pub extern "C" fn f64xfmaf128(x: abi::Reg, y: abi::Reg, z: abi::Reg) -> abi::Reg {
@@ -713,6 +713,7 @@ mod symbols {
             })
         }
 
+        #[cfg(target_arch = "aarch64")]
         #[allow(improper_ctypes_definitions)]
         #[unsafe(no_mangle)]
         pub extern "C" fn f64xsqrtf128(x: abi::Reg) -> abi::Reg {
@@ -721,6 +722,133 @@ mod symbols {
                     purelibc_core::mathl::sqrt_binary128(decode_f128(abi::to_bits(x)), mode());
                 abi::from_bits(bits)
             })
+        }
+
+        // x86_64: `_Float64x` is 80-bit x87 (`st(0)`). Helpers write a 10-byte
+        // image; asm trampolines below load it with `fldt`. Args stay in XMM.
+        //
+        // Round **once** into x87 — never via binary128 then a second narrow
+        // (double rounding breaks halfway cases such as `1 + 0x1.0000000000001p-64`).
+        #[cfg(all(feature = "export-symbols", target_arch = "x86_64"))]
+        #[inline]
+        fn f128_ops_to_x87(v: Fp128) -> purelibc_core::ldbl::LongDouble {
+            v.to_ldbl_mode(mode(), true)
+        }
+
+        // Helpers are called only from the asm trampolines below; `__m128i`
+        // args match the SysV XMM ABI used by those trampolines.
+        #[cfg(all(feature = "export-symbols", target_arch = "x86_64"))]
+        #[allow(improper_ctypes_definitions)]
+        unsafe extern "C" fn purelibc_f64xaddf128_x87(
+            out: *mut [u8; 10],
+            x: abi::Reg,
+            y: abi::Reg,
+        ) {
+            crate::ldbl::with_math_errno(|| {
+                let r = purelibc_core::mathl::add_to_ldbl(
+                    decode_f128(abi::to_bits(x)),
+                    decode_f128(abi::to_bits(y)),
+                    mode(),
+                );
+                // SAFETY: trampoline passes a writable 10-byte slot.
+                unsafe {
+                    out.write(purelibc_core::ldbl::to_x87_bytes(r));
+                }
+            });
+        }
+
+        #[cfg(all(feature = "export-symbols", target_arch = "x86_64"))]
+        #[allow(improper_ctypes_definitions)]
+        unsafe extern "C" fn purelibc_f64xsubf128_x87(
+            out: *mut [u8; 10],
+            x: abi::Reg,
+            y: abi::Reg,
+        ) {
+            crate::ldbl::with_math_errno(|| {
+                let r = purelibc_core::mathl::sub_to_ldbl(
+                    decode_f128(abi::to_bits(x)),
+                    decode_f128(abi::to_bits(y)),
+                    mode(),
+                );
+                // SAFETY: trampoline passes a writable 10-byte slot.
+                unsafe {
+                    out.write(purelibc_core::ldbl::to_x87_bytes(r));
+                }
+            });
+        }
+
+        #[cfg(all(feature = "export-symbols", target_arch = "x86_64"))]
+        #[allow(improper_ctypes_definitions)]
+        unsafe extern "C" fn purelibc_f64xmulf128_x87(
+            out: *mut [u8; 10],
+            x: abi::Reg,
+            y: abi::Reg,
+        ) {
+            crate::ldbl::with_math_errno(|| {
+                let r = purelibc_core::mathl::mul_to_ldbl(
+                    decode_f128(abi::to_bits(x)),
+                    decode_f128(abi::to_bits(y)),
+                    mode(),
+                );
+                // SAFETY: trampoline passes a writable 10-byte slot.
+                unsafe {
+                    out.write(purelibc_core::ldbl::to_x87_bytes(r));
+                }
+            });
+        }
+
+        #[cfg(all(feature = "export-symbols", target_arch = "x86_64"))]
+        #[allow(improper_ctypes_definitions)]
+        unsafe extern "C" fn purelibc_f64xdivf128_x87(
+            out: *mut [u8; 10],
+            x: abi::Reg,
+            y: abi::Reg,
+        ) {
+            crate::ldbl::with_math_errno(|| {
+                let r = purelibc_core::mathl::div_to_ldbl(
+                    decode_f128(abi::to_bits(x)),
+                    decode_f128(abi::to_bits(y)),
+                    mode(),
+                );
+                // SAFETY: trampoline passes a writable 10-byte slot.
+                unsafe {
+                    out.write(purelibc_core::ldbl::to_x87_bytes(r));
+                }
+            });
+        }
+
+        #[cfg(all(feature = "export-symbols", target_arch = "x86_64"))]
+        #[allow(improper_ctypes_definitions)]
+        unsafe extern "C" fn purelibc_f64xfmaf128_x87(
+            out: *mut [u8; 10],
+            x: abi::Reg,
+            y: abi::Reg,
+            z: abi::Reg,
+        ) {
+            crate::ldbl::with_math_errno(|| {
+                let r = purelibc_core::mathl::fma_to_ldbl(
+                    decode_f128(abi::to_bits(x)),
+                    decode_f128(abi::to_bits(y)),
+                    decode_f128(abi::to_bits(z)),
+                    mode(),
+                );
+                // SAFETY: trampoline passes a writable 10-byte slot.
+                unsafe {
+                    out.write(purelibc_core::ldbl::to_x87_bytes(r));
+                }
+            });
+        }
+
+        #[cfg(all(feature = "export-symbols", target_arch = "x86_64"))]
+        #[allow(improper_ctypes_definitions)]
+        unsafe extern "C" fn purelibc_f64xsqrtf128_x87(out: *mut [u8; 10], x: abi::Reg) {
+            crate::ldbl::with_math_errno(|| {
+                let r = purelibc_core::mathl::sqrt(decode_f128(abi::to_bits(x)));
+                // SAFETY: trampoline passes a writable 10-byte slot.
+                unsafe {
+                    out.write(purelibc_core::ldbl::to_x87_bytes(f128_ops_to_x87(r)));
+                }
+            });
         }
 
         #[allow(improper_ctypes_definitions)]
@@ -975,6 +1103,68 @@ mod symbols {
             ".type f32xsqrtf128,@function",
             "f32xsqrtf128:",
             "jmp f64sqrtf128",
+            // `_Float64x` result in `st(0)`; `_Float128` args in `xmm0`/`xmm1`/`xmm2`.
+            // Frame is 32 bytes so `rsp % 16 == 8` before the nested `call` (SysV).
+            ".globl f64xaddf128",
+            ".type f64xaddf128,@function",
+            "f64xaddf128:",
+            "sub rsp, 32",
+            "lea rdi, [rsp]",
+            "call {f64xadd}",
+            "fld tbyte ptr [rsp]",
+            "add rsp, 32",
+            "ret",
+            ".globl f64xsubf128",
+            ".type f64xsubf128,@function",
+            "f64xsubf128:",
+            "sub rsp, 32",
+            "lea rdi, [rsp]",
+            "call {f64xsub}",
+            "fld tbyte ptr [rsp]",
+            "add rsp, 32",
+            "ret",
+            ".globl f64xmulf128",
+            ".type f64xmulf128,@function",
+            "f64xmulf128:",
+            "sub rsp, 32",
+            "lea rdi, [rsp]",
+            "call {f64xmul}",
+            "fld tbyte ptr [rsp]",
+            "add rsp, 32",
+            "ret",
+            ".globl f64xdivf128",
+            ".type f64xdivf128,@function",
+            "f64xdivf128:",
+            "sub rsp, 32",
+            "lea rdi, [rsp]",
+            "call {f64xdiv}",
+            "fld tbyte ptr [rsp]",
+            "add rsp, 32",
+            "ret",
+            ".globl f64xfmaf128",
+            ".type f64xfmaf128,@function",
+            "f64xfmaf128:",
+            "sub rsp, 32",
+            "lea rdi, [rsp]",
+            "call {f64xfma}",
+            "fld tbyte ptr [rsp]",
+            "add rsp, 32",
+            "ret",
+            ".globl f64xsqrtf128",
+            ".type f64xsqrtf128,@function",
+            "f64xsqrtf128:",
+            "sub rsp, 32",
+            "lea rdi, [rsp]",
+            "call {f64xsqrt}",
+            "fld tbyte ptr [rsp]",
+            "add rsp, 32",
+            "ret",
+            f64xadd = sym purelibc_f64xaddf128_x87,
+            f64xsub = sym purelibc_f64xsubf128_x87,
+            f64xmul = sym purelibc_f64xmulf128_x87,
+            f64xdiv = sym purelibc_f64xdivf128_x87,
+            f64xfma = sym purelibc_f64xfmaf128_x87,
+            f64xsqrt = sym purelibc_f64xsqrtf128_x87,
         );
     }
 
@@ -982,7 +1172,7 @@ mod symbols {
     mod xmm {
         use core::ffi::{c_char, c_int, c_long, c_longlong};
 
-        use super::{QNAN, abi, binary, decode_f128, load_f128, mode, unary};
+        use super::{abi, binary, decode_f128, load_f128, mode, unary};
 
         macro_rules! export_unary {
             ($($name:ident => $func:path),* $(,)?) => {$(
@@ -1034,6 +1224,10 @@ mod symbols {
             erff128 => purelibc_core::mathl::erf,
             erfcf128 => purelibc_core::mathl::erfc,
             tgammaf128 => purelibc_core::mathl::tgamma,
+            j0f128 => purelibc_core::mathl::j0,
+            j1f128 => purelibc_core::mathl::j1,
+            y0f128 => purelibc_core::mathl::y0,
+            y1f128 => purelibc_core::mathl::y1,
         }
 
         export_binary! {
@@ -1043,6 +1237,28 @@ mod symbols {
             fmodf128 => purelibc_core::mathl::fmod,
             fdimf128 => purelibc_core::mathl::fdim,
             remainderf128 => purelibc_core::mathl::remainder,
+        }
+
+        /// `_Float128` Bessel of the first kind, order `n`.
+        #[allow(improper_ctypes_definitions)]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn jnf128(n: c_int, x: abi::Reg) -> abi::Reg {
+            load_f128(abi::to_bits(x), |x| {
+                abi::from_bits(
+                    purelibc_core::mathl::jn(n, x).to_binary128_mode(mode(), true),
+                )
+            })
+        }
+
+        /// `_Float128` Bessel of the second kind, order `n`.
+        #[allow(improper_ctypes_definitions)]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn ynf128(n: c_int, x: abi::Reg) -> abi::Reg {
+            load_f128(abi::to_bits(x), |x| {
+                abi::from_bits(
+                    purelibc_core::mathl::yn(n, x).to_binary128_mode(mode(), true),
+                )
+            })
         }
 
         #[allow(improper_ctypes_definitions)]
@@ -1085,10 +1301,24 @@ mod symbols {
             })
         }
 
+        /// Quiet NaN for `_Float128` (`nanf128`), honoring the optional tag payload.
+        ///
+        /// # Safety
+        ///
+        /// `tagp` must be null or point to a NUL-terminated tag string.
         #[allow(improper_ctypes_definitions)]
         #[unsafe(no_mangle)]
-        pub extern "C" fn nanf128(_tagp: *const c_char) -> abi::Reg {
-            abi::from_bits(QNAN)
+        pub unsafe extern "C" fn nanf128(tagp: *const c_char) -> abi::Reg {
+            let tag = if tagp.is_null() {
+                None
+            } else {
+                // SAFETY: caller guarantees a NUL-terminated C string.
+                Some(unsafe { core::ffi::CStr::from_ptr(tagp) }.to_bytes())
+            };
+            let bits = purelibc_core::ldbl::to_raw_u128(
+                purelibc_core::mathl::ldbl_nan_from_bytes(tag),
+            );
+            abi::from_bits(bits)
         }
 
         #[allow(improper_ctypes_definitions)]
@@ -1216,6 +1446,38 @@ mod symbols {
             // SAFETY: `x` is writable for 16 bytes.
             unsafe { x.write_unaligned(out) };
             status
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        /// Total order of two binary128 `_Float128` values (`totalorderf128`).
+        ///
+        /// # Safety
+        ///
+        /// `x` and `y` must each be null or point to a readable 16-byte value.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn totalorderf128(x: *const u128, y: *const u128) -> c_int {
+            if x.is_null() || y.is_null() {
+                return 0;
+            }
+            // SAFETY: both non-null; caller covers the images.
+            let (a, b) = unsafe { (x.read_unaligned(), y.read_unaligned()) };
+            i32::from(purelibc_core::mathl::totalorder_bits(a, b))
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        /// Magnitude total order (`totalordermagf128`).
+        ///
+        /// # Safety
+        ///
+        /// `x` and `y` must each be null or point to a readable 16-byte value.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn totalordermagf128(x: *const u128, y: *const u128) -> c_int {
+            if x.is_null() || y.is_null() {
+                return 0;
+            }
+            // SAFETY: both non-null; caller covers the images.
+            let (a, b) = unsafe { (x.read_unaligned(), y.read_unaligned()) };
+            i32::from(purelibc_core::mathl::totalordermag_bits(a, b))
         }
 
         #[allow(improper_ctypes_definitions)]
@@ -1372,6 +1634,12 @@ mod symbols {
             "__sqrtf128_finite" => "sqrtf128",
             "__lgammaf128_r_finite" => "lgammaf128_r",
             "__gammaf128_r_finite" => "lgammaf128_r",
+            "__j0f128_finite" => "j0f128",
+            "__j1f128_finite" => "j1f128",
+            "__jnf128_finite" => "jnf128",
+            "__y0f128_finite" => "y0f128",
+            "__y1f128_finite" => "y1f128",
+            "__ynf128_finite" => "ynf128",
         }
 
         /// `_Complex _Float128` as two IEEE binary128 limbs (SysV: MEMORY / sret).
@@ -1402,6 +1670,164 @@ mod symbols {
         #[unsafe(no_mangle)]
         pub extern "C" fn cimagf128(z: ComplexF128) -> abi::Reg {
             abi::from_bits(z.im)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[inline]
+        fn load_c128(z: ComplexF128) -> purelibc_core::complex::C128 {
+            purelibc_core::complex::C128::new(decode_f128(z.re), decode_f128(z.im))
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[inline]
+        fn store_c128(z: purelibc_core::complex::C128) -> ComplexF128 {
+            ComplexF128 {
+                re: z.re.to_binary128_mode(mode(), true),
+                im: z.im.to_binary128_mode(mode(), true),
+            }
+        }
+
+        /// Complex → complex `_Float128` body (`cexpf128`, `clogf128`, …).
+        #[cfg(target_arch = "x86_64")]
+        #[inline]
+        fn c128_unary(
+            z: ComplexF128,
+            f: fn(purelibc_core::complex::C128) -> purelibc_core::complex::C128,
+        ) -> ComplexF128 {
+            crate::ldbl::with_math_errno(|| store_c128(f(load_c128(z))))
+        }
+
+        /// Complex → real `_Float128` body (`cabsf128`, `cargf128`).
+        #[cfg(target_arch = "x86_64")]
+        #[inline]
+        fn c128_to_real(
+            z: ComplexF128,
+            f: fn(purelibc_core::complex::C128) -> purelibc_core::mathl::Fp128,
+        ) -> abi::Reg {
+            crate::ldbl::with_math_errno(|| {
+                abi::from_bits(f(load_c128(z)).to_binary128_mode(mode(), true))
+            })
+        }
+
+        /// Complex log base 10 for `_Complex _Float128` (`clog10f128`).
+        ///
+        /// `log10(e) · clog(z)` — same scaling as `clog10l` / binary64 `clog10`.
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn clog10f128(z: ComplexF128) -> ComplexF128 {
+            crate::ldbl::with_math_errno(|| {
+                let ln = purelibc_core::complex::c128_log(load_c128(z));
+                let re = purelibc_core::mathl::mul(ln.re, purelibc_core::mathl::C_LOG10E);
+                let im = purelibc_core::mathl::mul(ln.im, purelibc_core::mathl::C_LOG10E);
+                ComplexF128 {
+                    re: re.to_binary128_mode(mode(), true),
+                    im: im.to_binary128_mode(mode(), true),
+                }
+            })
+        }
+
+        // Real binary128 complex libm — must not alias binary64 `complex::*`.
+        #[cfg(target_arch = "x86_64")]
+        #[allow(improper_ctypes_definitions)]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn cabsf128(z: ComplexF128) -> abi::Reg {
+            c128_to_real(z, purelibc_core::complex::c128_abs)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[allow(improper_ctypes_definitions)]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn cargf128(z: ComplexF128) -> abi::Reg {
+            c128_to_real(z, purelibc_core::complex::c128_arg)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn cprojf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_proj)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn cexpf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_exp)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn clogf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_log)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn csqrtf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_sqrt)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn csinf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_sin)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn ccosf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_cos)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn ctanf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_tan)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn csinhf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_sinh)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn ccoshf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_cosh)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn ctanhf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_tanh)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn casinf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_asin)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn cacosf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_acos)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn catanf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_atan)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn casinhf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_asinh)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn cacoshf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_acosh)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn catanhf128(z: ComplexF128) -> ComplexF128 {
+            c128_unary(z, purelibc_core::complex::c128_atanh)
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn cpowf128(x: ComplexF128, y: ComplexF128) -> ComplexF128 {
+            crate::ldbl::with_math_errno(|| {
+                store_c128(purelibc_core::complex::c128_pow(
+                    load_c128(x),
+                    load_c128(y),
+                ))
+            })
         }
     }
 }

@@ -339,11 +339,8 @@ impl Fp128 {
                         if val.is_inf {
                             overflow_error(self.neg);
                         } else {
-                            // Directed ±max: raise `FE_OVERFLOW` then restore
-                            // prior errno (glibc leaves errno alone).
-                            let saved = crate::errno::get_errno();
-                            let _ = fp_overflow_f64(self.neg);
-                            crate::errno::set_errno(saved);
+                            // Directed ±max: OF without errno.
+                            crate::math::raise_overflow_inexact_f64_no_errno(self.neg);
                         }
                     } else {
                         crate::errno::set_errno(crate::errno::ERANGE);
@@ -456,7 +453,16 @@ fn emit_binary128(
     let (bits, range_err, inexact) = crate::ldbl::pack_binary128_mode(neg, sig, exp2, sticky, mode);
     if range_err {
         if msb_exp > 0 {
-            overflow_error(neg);
+            // True ±∞: `ERANGE`. Directed saturation to ±max: raise `FE_OVERFLOW`
+            // but leave errno alone (glibc `tgamma_towardzero(0x1p-16384)`).
+            let exp_bits = (bits >> 112) & 0x7fff;
+            if exp_bits == 0x7fff && (bits & ((1u128 << 112) - 1)) == 0 {
+                overflow_error(neg);
+            } else {
+                // Directed ±max: OF without errno (do not call `fp_overflow_f64`,
+                // which always writes `ERANGE`).
+                crate::math::raise_overflow_inexact_f64_no_errno(neg);
+            }
         } else {
             // Match overflow: FE_UNDERFLOW plus `errno = ERANGE` (glibc libm).
             crate::errno::set_errno(crate::errno::ERANGE);
@@ -477,7 +483,8 @@ pub use f128_elem::{
     FromFpRound, acospi, add_binary128, asinpi, atan2pi, atanpi, canonicalize_bits,
     compat_fromfp_bits, compat_fromfp_f64, compat_ufromfp_bits, compat_ufromfp_f64,
     compoundn_bits, compoundn_bits_mode, cospi,
-    div_binary128, exp2m1, exp10m1, fdim, fma_binary128, fma_narrow_f32, fma_narrow_f64,
+    add_to_ldbl, div_binary128, div_to_ldbl, exp2m1, exp10m1, fdim, fma_binary128,
+    fma_narrow_f32, fma_narrow_f64, fma_to_ldbl, mul_to_ldbl, sub_to_ldbl,
     fmax_bits, fmaximum_bits,
     fmaximum_mag_bits, fmaximum_mag_num_bits, fmaximum_num_bits, fmaxmag_bits, fmin_bits,
     fminimum_bits, fminimum_mag_bits, fminimum_mag_num_bits, fminimum_num_bits, fminmag_bits,
@@ -696,7 +703,11 @@ pub fn add(a: Fp128, b: Fp128) -> Fp128 {
         return b;
     }
     if a.kind == Kind::Inf && b.kind == Kind::Inf {
-        return if a.neg == b.neg { a } else { Fp128::nan(false) };
+        return if a.neg == b.neg {
+            a
+        } else {
+            domain_error()
+        };
     }
     if a.kind == Kind::Inf {
         return a;
@@ -723,8 +734,13 @@ pub fn add(a: Fp128, b: Fp128) -> Fp128 {
     };
     let diff = hi.exp - lo.exp;
     if diff > 132 {
-        // `lo` cannot affect a binary128 significand, but the sum is still inexact.
+        // `lo` cannot change a 127-bit head, but the sum is still inexact.
+        // Same-sign: set a sticky low bit so a later pack to x87/binary64 sees
+        // the lost addend (halfway cases like `1+2^-64` + tiny must round up).
         raise_inexact_f64();
+        if hi.neg == lo.neg {
+            return Fp128::from_parts(hi.neg, hi.exp, hi.mant | 1);
+        }
         return hi;
     }
 
@@ -822,7 +838,7 @@ pub fn mul_mode(a: Fp128, b: Fp128, mode: RoundMode) -> Fp128 {
     if (a.kind == Kind::Inf && b.kind == Kind::Zero)
         || (b.kind == Kind::Inf && a.kind == Kind::Zero)
     {
-        return Fp128::nan(false);
+        return domain_error();
     }
     if a.kind == Kind::Inf || b.kind == Kind::Inf {
         return Fp128::inf(neg);
@@ -874,7 +890,7 @@ pub fn div(a: Fp128, b: Fp128) -> Fp128 {
     if (a.kind == Kind::Zero && b.kind == Kind::Zero)
         || (a.kind == Kind::Inf && b.kind == Kind::Inf)
     {
-        return Fp128::nan(false);
+        return domain_error();
     }
     if a.kind == Kind::Inf || b.kind == Kind::Zero {
         return Fp128::inf(neg);
@@ -1331,10 +1347,44 @@ pub fn ldbl_fma_mode(a: LongDouble, b: LongDouble, c: LongDouble, mode: RoundMod
     }
 
     let fc = Fp128::from_ldbl(c);
-    // Align both into 3-limb (384-bit) window shifted right by 4 bits so carry/borrow never overflows.
+    // Align both into a 256-bit window. A completely shifted-out limb is
+    // sticky-only — never a 1-ULP borrow (that spuriously underflows min-normals).
     let top_exp = if p_exp >= fc.exp { p_exp } else { fc.exp };
     let sh_p = (top_exp - p_exp) as u32;
     let sh_c = (top_exp - fc.exp) as u32;
+
+    // Sticky-only tiny addend: never borrow 1 ULP from the 256-bit window.
+    if sh_p >= 256 || sh_c >= 256 {
+        let (hi_neg, hi_exp, hi_mant, hi_sticky, tiny_neg) = if sh_p >= 256 {
+            (fc.neg, fc.exp, fc.mant, false, p_neg)
+        } else {
+            (p_neg, p_exp, p_hi, p_lo != 0, fc.neg)
+        };
+        if hi_neg == tiny_neg || hi_sticky {
+            return finish(hi_neg, hi_mant, hi_exp - 126, true);
+        }
+        let toward_zero = matches!(mode, RoundMode::TowardZero)
+            || (mode == RoundMode::Downward && !hi_neg)
+            || (mode == RoundMode::Upward && hi_neg);
+        let hi = Fp128::from_parts(hi_neg, hi_exp, hi_mant);
+        if toward_zero {
+            let r = nudge_toward_zero(hi);
+            // Sticky under TowardZero does not round-up; raises IX and UF if
+            // the delivered x87/binary value is subnormal.
+            return finish(r.neg, r.mant, r.exp - 126, true);
+        }
+        let away = matches!(mode, RoundMode::Upward | RoundMode::Downward);
+        if away {
+            raise_inexact_f64();
+            if hi_exp < -16_382 {
+                crate::errno::set_errno(crate::errno::ERANGE);
+                let _ = fp_underflow_f64(hi_neg);
+            }
+            return finish(hi_neg, hi_mant, hi_exp - 126, false);
+        }
+        // ToNearest: sticky on exact `hi` keeps the value, raises IX/UF.
+        return finish(hi_neg, hi_mant, hi_exp - 126, true);
+    }
 
     let shr_256 = |hi: u128, lo: u128, sh: u32| -> (u128, u128, bool) {
         if sh == 0 {

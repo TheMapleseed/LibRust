@@ -59,6 +59,264 @@ pub fn fma_binary128(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> u128 {
     }
 }
 
+/// Pack a wide 127-bit significand once into `long double` (x87 / binary128).
+fn emit_ldbl(
+    msb_exp: i32,
+    neg: bool,
+    mant: u128,
+    exp2: i32,
+    sticky: bool,
+    mode: RoundMode,
+) -> crate::ldbl::LongDouble {
+    let (val, range_err, inexact) = crate::ldbl::pack_ldbl_mode(neg, mant, exp2, sticky, mode);
+    if range_err {
+        if val.is_inf {
+            super::overflow_error(neg);
+        } else if !val.is_zero && msb_exp > 0 {
+            // Directed saturation to ±max: OF without errno.
+            crate::math::raise_overflow_inexact_f64_no_errno(neg);
+        } else {
+            crate::errno::set_errno(crate::errno::ERANGE);
+            let _ = crate::math::fp_underflow_f64(neg);
+        }
+    } else if inexact {
+        raise_inexact_f64();
+    }
+    val
+}
+
+/// Exact `a*b+c` with `_Float128` operands, rounded **once** to `long double`.
+///
+/// Used by x86_64 `f64xfmaf128` so the result is not double-rounded through
+/// binary128 before the x87 pack.
+pub fn fma_to_ldbl(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> crate::ldbl::LongDouble {
+    // Zero×finite + c: narrow `c` once to ldbl with inexact signaling (a binary128
+    // intermediate would hide bits that x87 must round away).
+    if a.kind != Kind::Nan
+        && b.kind != Kind::Nan
+        && c.kind != Kind::Nan
+        && (a.kind == Kind::Zero || b.kind == Kind::Zero)
+        && a.kind != Kind::Inf
+        && b.kind != Kind::Inf
+    {
+        if c.kind == Kind::Zero {
+            let sp = a.neg ^ b.neg;
+            let zneg = if sp == c.neg {
+                sp
+            } else {
+                mode == RoundMode::Downward
+            };
+            return crate::ldbl::LongDouble::zero(zneg);
+        }
+        return c.to_ldbl_mode(mode, true);
+    }
+    if let Some(bits) = fma_special(a, b, c, mode) {
+        return Fp128::from_binary128(bits).to_ldbl_mode(mode, false);
+    }
+    match fma_wide(a, b, c, mode) {
+        FmaWide::Zero { neg } => crate::ldbl::LongDouble::zero(neg),
+        FmaWide::Finite {
+            neg,
+            exp,
+            mant,
+            sticky,
+        } => emit_ldbl(exp, neg, mant, exp - 126, sticky, mode),
+    }
+}
+
+/// Exact `a+b` with `_Float128` operands, rounded once to `long double`.
+pub fn add_to_ldbl(a: Fp128, b: Fp128, mode: RoundMode) -> crate::ldbl::LongDouble {
+    if a.kind == Kind::Nan {
+        return a.to_ldbl_mode(mode, false);
+    }
+    if b.kind == Kind::Nan {
+        return b.to_ldbl_mode(mode, false);
+    }
+    if a.kind == Kind::Inf && b.kind == Kind::Inf {
+        return if a.neg == b.neg {
+            a.to_ldbl_mode(mode, false)
+        } else {
+            domain_error().to_ldbl_mode(mode, false)
+        };
+    }
+    if a.kind == Kind::Inf {
+        return a.to_ldbl_mode(mode, false);
+    }
+    if b.kind == Kind::Inf {
+        return b.to_ldbl_mode(mode, false);
+    }
+    if a.kind == Kind::Zero && b.kind == Kind::Zero {
+        let neg = if a.neg == b.neg {
+            a.neg
+        } else {
+            mode == RoundMode::Downward
+        };
+        return crate::ldbl::LongDouble::zero(neg);
+    }
+    if a.kind == Kind::Zero {
+        return b.to_ldbl_mode(mode, false);
+    }
+    if b.kind == Kind::Zero {
+        return a.to_ldbl_mode(mode, false);
+    }
+
+    let (hi, lo) = if super::cmp_abs(a, b) != Ordering::Less {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let diff = hi.exp - lo.exp;
+    // Threshold vs x87 64-bit precision (not binary128's 113): keep sticky so
+    // halfway packs round correctly.
+    if diff > 70 {
+        if hi.neg == lo.neg {
+            return emit_ldbl(hi.exp, hi.neg, hi.mant, hi.exp - 126, true, mode);
+        }
+        let toward_zero = matches!(mode, RoundMode::TowardZero)
+            || (mode == RoundMode::Downward && !hi.neg)
+            || (mode == RoundMode::Upward && hi.neg);
+        let r = if toward_zero {
+            super::nudge_toward_zero(hi)
+        } else {
+            hi
+        };
+        raise_inexact_f64();
+        return r.to_ldbl_mode(mode, false);
+    }
+
+    let d = diff as u32;
+    let hi_hi = hi.mant;
+    let (lo_hi, lo_lo, extra_sticky) = if d == 0 {
+        (lo.mant, 0u128, false)
+    } else if d < 128 {
+        (lo.mant >> d, lo.mant << (128 - d), false)
+    } else {
+        let s = d - 128;
+        let stk = s > 0 && (lo.mant & ((1u128 << s) - 1)) != 0;
+        (0u128, lo.mant >> s, stk)
+    };
+
+    let (res_neg, mut r_hi, mut r_lo, mut sticky) = if hi.neg == lo.neg {
+        (hi.neg, hi_hi + lo_hi, lo_lo, extra_sticky)
+    } else {
+        if d == 0 && hi_hi == lo_hi && lo_lo == 0 && !extra_sticky {
+            return crate::ldbl::LongDouble::zero(mode == RoundMode::Downward);
+        }
+        let (dl, b1) = 0u128.overflowing_sub(lo_lo);
+        let (dl2, b2) = dl.overflowing_sub(u128::from(extra_sticky));
+        let dh = hi_hi - lo_hi - u128::from(b1 || b2);
+        (hi.neg, dh, dl2, extra_sticky)
+    };
+
+    let mut exp = hi.exp;
+    if r_hi == 0 && r_lo == 0 {
+        if sticky {
+            return emit_ldbl(exp - 384 + 126, res_neg, 1u128 << 126, exp - 384, true, mode);
+        }
+        return crate::ldbl::LongDouble::zero(mode == RoundMode::Downward);
+    }
+    if r_hi == 0 {
+        r_hi = r_lo;
+        r_lo = 0;
+        exp -= 128;
+    }
+    let lz = r_hi.leading_zeros() as i32;
+    if lz == 0 {
+        if (r_lo & 1) != 0 {
+            sticky = true;
+        }
+        r_lo = (r_lo >> 1) | (r_hi << 127);
+        r_hi >>= 1;
+        exp += 1;
+    } else if lz > 1 {
+        let sh = (lz - 1) as u32;
+        r_hi = (r_hi << sh) | (r_lo >> (128 - sh));
+        r_lo <<= sh;
+        exp -= sh as i32;
+    }
+    let sticky = sticky || r_lo != 0;
+    emit_ldbl(exp, res_neg, r_hi, exp - 126, sticky, mode)
+}
+
+/// Exact `a-b`, rounded once to `long double`.
+#[inline]
+pub fn sub_to_ldbl(a: Fp128, b: Fp128, mode: RoundMode) -> crate::ldbl::LongDouble {
+    add_to_ldbl(a, b.neg(), mode)
+}
+
+/// Exact `a*b`, rounded once to `long double`.
+pub fn mul_to_ldbl(a: Fp128, b: Fp128, mode: RoundMode) -> crate::ldbl::LongDouble {
+    if a.kind == Kind::Nan || b.kind == Kind::Nan {
+        return Fp128::nan(false).to_ldbl_mode(mode, false);
+    }
+    let neg = a.neg ^ b.neg;
+    if (a.kind == Kind::Inf && b.kind == Kind::Zero)
+        || (b.kind == Kind::Inf && a.kind == Kind::Zero)
+    {
+        return domain_error().to_ldbl_mode(mode, false);
+    }
+    if a.kind == Kind::Inf || b.kind == Kind::Inf {
+        return Fp128::inf(neg).to_ldbl_mode(mode, false);
+    }
+    if a.kind == Kind::Zero || b.kind == Kind::Zero {
+        return crate::ldbl::LongDouble::zero(neg);
+    }
+    // ±1 is an exact scale: preserve the other operand (avoid a 256-bit product
+    // sticky that would spuriously under/overflow). Signal inexact when the
+    // destination format cannot hold every source bit (f128 → x87).
+    let is_one = |x: Fp128| x.kind == Kind::Normal && x.exp == 0 && x.mant == (1u128 << 126);
+    if is_one(a) {
+        return Fp128::from_parts(neg, b.exp, b.mant).to_ldbl_mode(mode, true);
+    }
+    if is_one(b) {
+        return Fp128::from_parts(neg, a.exp, a.mant).to_ldbl_mode(mode, true);
+    }
+    let (hi, lo) = super::mul_u128(a.mant, b.mant);
+    let mut exp = a.exp + b.exp;
+    let (mant, sticky) = if (hi >> 125) != 0 {
+        exp += 1;
+        let m = (hi << 1) | (lo >> 127);
+        let s = (lo & ((1u128 << 127) - 1)) != 0;
+        (m, s)
+    } else {
+        let m = (hi << 2) | (lo >> 126);
+        let s = (lo & ((1u128 << 126) - 1)) != 0;
+        (m, s)
+    };
+    emit_ldbl(exp, neg, mant, exp - 126, sticky, mode)
+}
+
+/// Exact `a/b`, rounded once to `long double`.
+pub fn div_to_ldbl(a: Fp128, b: Fp128, mode: RoundMode) -> crate::ldbl::LongDouble {
+    if a.kind == Kind::Nan || b.kind == Kind::Nan {
+        return Fp128::nan(false).to_ldbl_mode(mode, false);
+    }
+    let neg = a.neg ^ b.neg;
+    if (a.kind == Kind::Zero && b.kind == Kind::Zero)
+        || (a.kind == Kind::Inf && b.kind == Kind::Inf)
+    {
+        return domain_error().to_ldbl_mode(mode, false);
+    }
+    if b.kind == Kind::Zero {
+        // 0/0 already handled above. ±Inf/±0 is ±Inf with no exception.
+        // Finite/±0 raises DIVBYZERO + ERANGE.
+        if a.kind == Kind::Inf {
+            return Fp128::inf(neg).to_ldbl_mode(mode, false);
+        }
+        return super::pole_error(neg).to_ldbl_mode(mode, false);
+    }
+    if a.kind == Kind::Inf {
+        return Fp128::inf(neg).to_ldbl_mode(mode, false);
+    }
+    if a.kind == Kind::Zero || b.kind == Kind::Inf {
+        return crate::ldbl::LongDouble::zero(neg);
+    }
+    // Reuse Fp128 div then pack once — quotient already carries sticky via
+    // inexact from the soft div; pack with signal_inexact from the residual.
+    let q = super::div(a, b);
+    q.to_ldbl_mode(mode, true)
+}
+
 /// IEC 60559 narrowing FMA: exact `a*b+c`, rounded once to binary64.
 pub fn fma_narrow_f64(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> f64 {
     if let Some(bits) = fma_special(a, b, c, mode) {
@@ -388,6 +646,15 @@ fn fma_wide(a: Fp128, b: Fp128, c: Fp128, mode: RoundMode) -> FmaWide {
     let top_exp = if p_exp >= c.exp { p_exp } else { c.exp };
     let sh_p = (top_exp - p_exp) as u32;
     let sh_c = (top_exp - c.exp) as u32;
+    // Completely shifted-out addend is sticky-only. Folding that sticky as a
+    // 1-ULP borrow at the bottom of the 256-bit window would incorrectly pull
+    // a min-normal result into the subnormal range (spurious FE_UNDERFLOW).
+    if sh_p >= 256 {
+        return fma_dominant_with_tiny_sticky(c.neg, c.exp, c.mant, false, p_neg, mode);
+    }
+    if sh_c >= 256 {
+        return fma_dominant_with_tiny_sticky(p_neg, p_exp, p_hi, p_lo != 0, c.neg, mode);
+    }
     let (ap_hi, ap_lo, ap_stk) = shr_256(p_hi, p_lo, sh_p);
     let (ac_hi, ac_lo, ac_stk) = shr_256(c.mant, 0, sh_c);
 
@@ -471,6 +738,106 @@ fn shr_256(hi: u128, lo: u128, sh: u32) -> (u128, u128, bool) {
         (0, hi >> s, stk)
     } else {
         (0, 0, hi != 0 || lo != 0)
+    }
+}
+
+/// Dominant FMA operand plus a tinier addend that sits entirely below the
+/// 256-bit alignment window (sticky contribution only).
+fn fma_dominant_with_tiny_sticky(
+    hi_neg: bool,
+    hi_exp: i32,
+    hi_mant: u128,
+    hi_sticky: bool,
+    tiny_neg: bool,
+    mode: RoundMode,
+) -> FmaWide {
+    // Same-sign tiny: keep `hi` and set sticky.
+    if hi_neg == tiny_neg {
+        return FmaWide::Finite {
+            neg: hi_neg,
+            exp: hi_exp,
+            mant: hi_mant,
+            sticky: true,
+        };
+    }
+    // Opposite tiny: exact sum is strictly toward zero from the product-only
+    // value. Tip a binary128 ToNearest midpoint (or a `hi` whose low 14 bits
+    // are clear with residue only in `p_lo`) down — glibc
+    // `fmaf128(0x1.ffffffffffffffp+0, 0x1.000000000000008p+0, -0x1p-1000)`.
+    if matches!(mode, RoundMode::ToNearest) {
+        const HALF_ULP: u128 = 1u128 << 13;
+        const BELOW_HALF: u128 = HALF_ULP - 1;
+        const ROUND_ZONE: u128 = (1u128 << 14) - 1;
+        let at_midpoint = (hi_mant & HALF_ULP) != 0 && (hi_mant & BELOW_HALF) == 0;
+        let sticky_below_round_zone = hi_sticky && (hi_mant & ROUND_ZONE) == 0;
+        if at_midpoint || sticky_below_round_zone {
+            let hi = Fp128::from_parts(hi_neg, hi_exp, hi_mant);
+            let r = super::nudge_toward_zero(hi);
+            return FmaWide::Finite {
+                neg: r.neg,
+                exp: r.exp,
+                mant: r.mant,
+                sticky: true,
+            };
+        }
+        return FmaWide::Finite {
+            neg: hi_neg,
+            exp: hi_exp,
+            mant: hi_mant,
+            sticky: true,
+        };
+    }
+    if hi_sticky {
+        return FmaWide::Finite {
+            neg: hi_neg,
+            exp: hi_exp,
+            mant: hi_mant,
+            sticky: true,
+        };
+    }
+    // Opposite signs: exact sum lies strictly between `hi` and `nexttoward(hi, 0)`.
+    // Toward-zero directed modes nudge; otherwise keep `hi`. Always mark sticky
+    // so packing raises `FE_INEXACT` and, when the delivered value is subnormal,
+    // `FE_UNDERFLOW` (after-rounding tininess) — a bare `raise_inexact` would
+    // miss underflow for subnormal `hi`.
+    let toward_zero = matches!(mode, RoundMode::TowardZero)
+        || (mode == RoundMode::Downward && !hi_neg)
+        || (mode == RoundMode::Upward && hi_neg);
+    let hi = Fp128::from_parts(hi_neg, hi_exp, hi_mant);
+    if toward_zero {
+        let r = super::nudge_toward_zero(hi);
+        // Nudged value is exact at the new significand; force inexact+range via
+        // a sticky bit that cannot change a already-rounded 113-bit packing
+        // under toward-zero (round-up is false for TowardZero).
+        return FmaWide::Finite {
+            neg: r.neg,
+            exp: r.exp,
+            mant: r.mant,
+            sticky: true,
+        };
+    }
+    // ToNearest / away-from-zero directed: sticky on exact `hi` does not change
+    // the ToNearest value (round bit clear ⇒ no round-up) but does raise IX/UF.
+    // Away-from-zero directed modes must NOT sticky-pack (would overshoot) —
+    // raise IX here and let emit see a subnormal via a synthetic range path.
+    let away = matches!(mode, RoundMode::Upward | RoundMode::Downward);
+    if away {
+        // Inexact only here; underflow is left to the packer's after-rounding
+        // rule (delivered subnormal), so a tiny opposite residue must not mark
+        // UF when the dominant value is already a normal.
+        raise_inexact_f64();
+        return FmaWide::Finite {
+            neg: hi_neg,
+            exp: hi_exp,
+            mant: hi_mant,
+            sticky: false,
+        };
+    }
+    FmaWide::Finite {
+        neg: hi_neg,
+        exp: hi_exp,
+        mant: hi_mant,
+        sticky: true,
     }
 }
 

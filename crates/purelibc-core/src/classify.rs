@@ -218,6 +218,19 @@ pub const fn fpclassify_x87(w: X87Words) -> c_int {
 ///
 /// Canonical NaNs signal when the exponent is all ones, the fraction (ignoring
 /// the integer bit) is nonzero, and bit 62 of the significand is clear.
+/// Intel ldbl-96 `__iscanonicall`: the explicit integer bit is clear iff the
+/// biased exponent is zero (and set for every nonzero exponent, including NaN
+/// / Inf). The m68k variant is not implemented here.
+pub const fn iscanonical_x87(w: X87Words) -> c_int {
+    let exp = w.se & 0x7fff;
+    let high = (w.hx & 0x8000_0000) != 0;
+    if (exp == 0 && !high) || (exp != 0 && high) {
+        1
+    } else {
+        0
+    }
+}
+
 /// On x86 every pseudo-number (nonzero exponent, integer bit clear) also signals.
 pub const fn issignaling_x87(w: X87Words) -> c_int {
     let exi = w.se as u32;
@@ -545,6 +558,14 @@ mod tests {
         assert_eq!(fpclassify_x87(x87(0x3fff, INT_BIT)), FP_NORMAL);
         assert_eq!(fpclassify_x87(x87(0x7fff, INT_BIT)), FP_INFINITE);
         assert_eq!(fpclassify_x87(x87(0xffff, INT_BIT)), FP_INFINITE);
+        // Intel: integer bit clear iff exponent is zero.
+        assert_eq!(iscanonical_x87(x87(0, 0)), 1);
+        assert_eq!(iscanonical_x87(x87(0, INT_BIT)), 0);
+        assert_eq!(iscanonical_x87(x87(1, INT_BIT)), 1);
+        assert_eq!(iscanonical_x87(x87(1, 0)), 0);
+        assert_eq!(iscanonical_x87(x87(0x7fff, INT_BIT)), 1);
+        assert_eq!(iscanonical_x87(x87(0x7fff, 0)), 0);
+        assert_eq!(iscanonical_x87(x87(0x7ffe, 1)), 0);
         assert_eq!(fpclassify_x87(qnan), FP_NAN);
         assert_eq!(fpclassify_x87(snan), FP_NAN);
         assert_eq!(fpclassify_x87(x87(0x7fff, 0)), FP_NAN);

@@ -1,0 +1,22 @@
+    Checking purelibc-core v0.1.0 (/work/crates/purelibc-core)
+    Checking purelibc-alloc v0.1.0 (/work/crates/purelibc-alloc)
+    Checking purelibc-arch v0.1.0 (/work/crates/purelibc-arch)
+warning: unused import: `QNAN`
+   --> crates/purelibc-arch/src/f128_math.rs:985:21
+    |
+985 |         use super::{QNAN, abi, binary, decode_f128, load_f128, mode, unary};
+    |                     ^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `QNAN` is never used
+  --> crates/purelibc-arch/src/f128_math.rs:88:11
+   |
+88 |     const QNAN: u128 = PINF | (1 << 111);
+   |           ^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `purelibc-arch` (lib) generated 2 warnings (run `cargo fix --lib -p purelibc-arch` to apply 1 suggestion)
+    Checking purelibc v0.1.0 (/work/crates/purelibc)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.79s

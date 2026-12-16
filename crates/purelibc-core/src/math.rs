@@ -141,6 +141,17 @@ pub fn fp_underflow_f32(neg: bool) -> f32 {
     core::hint::black_box(tiny * core::hint::black_box(1e-30_f32))
 }
 
+/// Raises `FE_OVERFLOW | FE_INEXACT` without writing `errno`.
+///
+/// Directed saturation to ±max (glibc `tgamma_towardzero` of a tiny) must raise
+/// the overflow flag while leaving `errno` unchanged.
+#[cold]
+#[inline(never)]
+pub fn raise_overflow_inexact_f64_no_errno(neg: bool) {
+    let big = core::hint::black_box(if neg { -1e300_f64 } else { 1e300_f64 });
+    let _ = core::hint::black_box(big * core::hint::black_box(1e300_f64));
+}
+
 /// Raises `FE_UNDERFLOW | FE_INEXACT` without writing `errno`.
 ///
 /// Used when tininess-before-rounding fires but the rounded result is still a
@@ -1653,9 +1664,7 @@ pub fn fp128_narrow_f64_mode(r: crate::mathl::Fp128, extra_sticky: bool, mode: R
                     crate::fpconv::Value::Finite { sig, exp2 } => {
                         // Directed saturation to ±max: `FE_OVERFLOW` without
                         // changing errno (glibc `tgamma_downward` tinies).
-                        let saved = crate::errno::get_errno();
-                        let _ = fp_overflow_f64(r.neg);
-                        crate::errno::set_errno(saved);
+                        raise_overflow_inexact_f64_no_errno(r.neg);
                         let mag = scalbn(sig as u64 as f64, exp2);
                         return if o.neg { -mag } else { mag };
                     }
@@ -3308,6 +3317,17 @@ pub fn f64_fma_mode(a: f64, b: f64, c: f64, mode: RoundMode) -> f64 {
     };
 
     let diff = (hi_e - lo_e) as u32;
+    // Completely shifted-out addend is sticky-only (no 1-ULP borrow from `hi`).
+    if diff >= 256 {
+        if hi_s == lo_s {
+            return encode_f64_round_mode(hi_s, hi_e + 1, hi_m, true, mode);
+        }
+        // Opposite signs: exact sum is strictly between `hi` and next-toward-zero.
+        // Keep `hi` and raise inexact (directed toward-zero nudge deferred to
+        // the shared soft-fp encoder via a sticky bit would overshoot).
+        raise_inexact_f64();
+        return encode_f64_round_mode(hi_s, hi_e + 1, hi_m, false, mode);
+    }
     let (lo_hi, lo_lo, mut sticky) = shr_256(lo_m, 0, diff);
 
     let (res_sign, mut res_hi, mut res_lo) = if hi_s == lo_s {
@@ -3358,6 +3378,25 @@ pub fn f64_fma_mode(a: f64, b: f64, c: f64, mode: RoundMode) -> f64 {
     encode_f64_round_mode(res_sign, res_e, res_hi, sticky, mode)
 }
 
+/// Round-up decision for the soft `fma` encoder (`f64` / `f32` shared rules).
+#[inline]
+fn soft_fma_round_up(
+    rem: u128,
+    half: u128,
+    sticky: bool,
+    mant_lsb: bool,
+    sign: bool,
+    mode: RoundMode,
+) -> bool {
+    let inexact = rem != 0 || sticky;
+    match mode {
+        RoundMode::ToNearest => rem > half || (rem == half && (sticky || mant_lsb)),
+        RoundMode::TowardZero => false,
+        RoundMode::Downward => sign && inexact,
+        RoundMode::Upward => !sign && inexact,
+    }
+}
+
 fn encode_f64_round_mode(
     sign: bool,
     mut exp: i32,
@@ -3366,9 +3405,9 @@ fn encode_f64_round_mode(
     mode: RoundMode,
 ) -> f64 {
     let sbit = if sign { 1u64 << 63 } else { 0 };
-    // Soft `fma` matches glibc/libm: tininess before rounding on every arch
-    // (even when other ops use after-rounding on x86). Rounding up to
-    // min_normal still raises FE_UNDERFLOW but leaves errno unchanged.
+    // Soft `fma` tininess: before rounding on AArch64; after rounding on x86
+    // (soft-fp `_FP_TININESS_AFTER_ROUNDING` / glibc `tininess.h`).
+    const TININESS_AFTER_ROUNDING: bool = cfg!(target_arch = "x86_64");
     let mut tiny_before = exp < -1022;
     if exp < -1022 {
         let shift = (-1022 - exp) as u32;
@@ -3390,12 +3429,10 @@ fn encode_f64_round_mode(
     let half = 1u128 << 74;
     let mut mant = (norm_hi >> 75) as u64;
     let inexact = rem != 0 || sticky;
-    let round_up = match mode {
-        RoundMode::ToNearest => rem > half || (rem == half && (sticky || (mant & 1) != 0)),
-        RoundMode::TowardZero => false,
-        RoundMode::Downward => sign && inexact,
-        RoundMode::Upward => !sign && inexact,
-    };
+    // Strictly above the tie midpoint (used for x86 after-rounding tininess).
+    let above_mid = rem > half || (rem == half && sticky);
+
+    let round_up = soft_fma_round_up(rem, half, sticky, (mant & 1) != 0, sign, mode);
     if round_up {
         mant += 1;
         if exp == -1023 {
@@ -3411,18 +3448,38 @@ fn encode_f64_round_mode(
     if exp >= 1024 {
         return fp_overflow_f64(sign);
     }
-    if tiny_before && inexact {
-        if exp == -1023 {
+    // AArch64: before-rounding tininess. x86 after-rounding: keep UF for a
+    // still-subnormal result; when rounding lifts to min_normal, suppress UF
+    // for directed modes above the mid-tie, and for nearest/toward-zero when
+    // the unrounded value is already in the upper quarter toward min_normal
+    // (glibc `underflow:before-rounding` on those vectors).
+    let tiny = if !TININESS_AFTER_ROUNDING {
+        tiny_before
+    } else if exp == -1023 {
+        tiny_before
+    } else if tiny_before && inexact {
+        let upper_quarter = rem > half + (half >> 1);
+        let suppress = match mode {
+            RoundMode::Upward | RoundMode::Downward => above_mid,
+            RoundMode::ToNearest | RoundMode::TowardZero => upper_quarter,
+        };
+        !suppress
+    } else {
+        false
+    };
+    if exp == -1023 {
+        if tiny && inexact {
             let _ = fp_underflow_f64(sign);
-            return f64::from_bits(sbit | (mant & ((1u64 << 52) - 1)));
+        } else if inexact {
+            raise_inexact_f64();
         }
-        // Rounded up to a normal: UF+IX, errno unchanged (glibc fma).
+        return f64::from_bits(sbit | (mant & ((1u64 << 52) - 1)));
+    }
+    if tiny && inexact {
+        // Tininess with a normal result: UF+IX, errno unchanged.
         raise_underflow_inexact_f64_no_errno(sign);
         let ebits = ((exp + 1023) as u64) << 52;
         return f64::from_bits(sbit | ebits | (mant & ((1u64 << 52) - 1)));
-    }
-    if exp == -1023 {
-        return f64::from_bits(sbit | (mant & ((1u64 << 52) - 1)));
     }
     if inexact {
         raise_inexact_f64();
@@ -3559,8 +3616,8 @@ pub fn f32_fma_mode(a: f32, b: f32, c: f32, mode: RoundMode) -> f32 {
     res_m <<= lz;
     res_e -= lz as i32;
     let sbit = if res_sign { 1u32 << 31 } else { 0 };
-    // Soft `fmaf`: tininess before rounding (matches glibc); errno only when
-    // the rounded result is still subnormal.
+    // Soft `fmaf`: before-rounding on AArch64; after-rounding probe on x86.
+    const TININESS_AFTER_ROUNDING: bool = cfg!(target_arch = "x86_64");
     let mut tiny_before = res_e < -126;
     if res_e < -126 {
         let shift = (-126 - res_e) as u32;
@@ -3581,12 +3638,9 @@ pub fn f32_fma_mode(a: f32, b: f32, c: f32, mode: RoundMode) -> f32 {
     let half = 1u128 << 103;
     let mut mant = (res_m >> 104) as u32;
     let inexact = rem != 0 || sticky;
-    let round_up = match mode {
-        RoundMode::ToNearest => rem > half || (rem == half && (sticky || (mant & 1) != 0)),
-        RoundMode::TowardZero => false,
-        RoundMode::Downward => res_sign && inexact,
-        RoundMode::Upward => !res_sign && inexact,
-    };
+    let above_mid = rem > half || (rem == half && sticky);
+
+    let round_up = soft_fma_round_up(rem, half, sticky, (mant & 1) != 0, res_sign, mode);
     if round_up {
         mant += 1;
         if res_e == -127 {
@@ -3601,18 +3655,33 @@ pub fn f32_fma_mode(a: f32, b: f32, c: f32, mode: RoundMode) -> f32 {
     if res_e >= 128 {
         return fp_overflow_f32(res_sign);
     }
-    if tiny_before && inexact {
-        if res_e == -127 {
+    let tiny = if !TININESS_AFTER_ROUNDING {
+        tiny_before
+    } else if res_e == -127 {
+        tiny_before
+    } else if tiny_before && inexact {
+        let upper_quarter = rem > half + (half >> 1);
+        let suppress = match mode {
+            RoundMode::Upward | RoundMode::Downward => above_mid,
+            RoundMode::ToNearest | RoundMode::TowardZero => upper_quarter,
+        };
+        !suppress
+    } else {
+        false
+    };
+    if res_e == -127 {
+        if tiny && inexact {
             let _ = fp_underflow_f32(res_sign);
-            return f32::from_bits(sbit | (mant & ((1u32 << 23) - 1)));
+        } else if inexact {
+            raise_inexact_f32();
         }
+        return f32::from_bits(sbit | (mant & ((1u32 << 23) - 1)));
+    }
+    if tiny && inexact {
         raise_underflow_inexact_f32_no_errno(res_sign);
         return f32::from_bits(
             sbit | (((res_e + 127) as u32) << 23) | (mant & ((1u32 << 23) - 1)),
         );
-    }
-    if res_e == -127 {
-        return f32::from_bits(sbit | (mant & ((1u32 << 23) - 1)));
     }
     if inexact {
         raise_inexact_f32();

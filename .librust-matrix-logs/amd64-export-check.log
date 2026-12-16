@@ -1,0 +1,235 @@
+    Checking purelibc-core v0.1.0 (/work/crates/purelibc-core)
+    Checking purelibc-alloc v0.1.0 (/work/crates/purelibc-alloc)
+    Checking purelibc-arch v0.1.0 (/work/crates/purelibc-arch)
+error[E0425]: cannot find type `c_uint` in this scope
+    --> crates/purelibc-arch/src/ldbl.rs:2985:16
+     |
+2985 |         width: c_uint,
+     |                ^^^^^^ not found in this scope
+     |
+note: similarly named type alias `c_int` defined here
+    --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:14:8
+    ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:28:0
+     |
+     = note: in this macro invocation
+     = note: type alias `crate::fenv::arch::c_uint` exists but is inaccessible
+     = note: this error originates in the macro `type_alias` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: a type alias with a similar name exists
+     |
+2985 -         width: c_uint,
+2985 +         width: c_int,
+     |
+help: consider importing this type alias
+     |
+1927 +     use core::ffi::c_uint;
+     |
+
+error[E0425]: cannot find type `c_uint` in this scope
+    --> crates/purelibc-arch/src/ldbl.rs:3008:16
+     |
+3008 |         width: c_uint,
+     |                ^^^^^^ not found in this scope
+     |
+note: similarly named type alias `c_int` defined here
+    --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:14:8
+    ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:28:0
+     |
+     = note: in this macro invocation
+     = note: type alias `crate::fenv::arch::c_uint` exists but is inaccessible
+     = note: this error originates in the macro `type_alias` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: a type alias with a similar name exists
+     |
+3008 -         width: c_uint,
+3008 +         width: c_int,
+     |
+help: consider importing this type alias
+     |
+1927 +     use core::ffi::c_uint;
+     |
+
+error[E0425]: cannot find type `c_uint` in this scope
+    --> crates/purelibc-arch/src/ldbl.rs:3019:16
+     |
+3019 |         width: c_uint,
+     |                ^^^^^^ not found in this scope
+     |
+note: similarly named type alias `c_int` defined here
+    --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:14:8
+    ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:28:0
+     |
+     = note: in this macro invocation
+     = note: type alias `crate::fenv::arch::c_uint` exists but is inaccessible
+     = note: this error originates in the macro `type_alias` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: a type alias with a similar name exists
+     |
+3019 -         width: c_uint,
+3019 +         width: c_int,
+     |
+help: consider importing this type alias
+     |
+1927 +     use core::ffi::c_uint;
+     |
+
+error[E0425]: cannot find type `c_uint` in this scope
+    --> crates/purelibc-arch/src/ldbl.rs:3030:16
+     |
+3030 |         width: c_uint,
+     |                ^^^^^^ not found in this scope
+     |
+note: similarly named type alias `c_int` defined here
+    --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:14:8
+    ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:28:0
+     |
+     = note: in this macro invocation
+     = note: type alias `crate::fenv::arch::c_uint` exists but is inaccessible
+     = note: this error originates in the macro `type_alias` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: a type alias with a similar name exists
+     |
+3030 -         width: c_uint,
+3030 +         width: c_int,
+     |
+help: consider importing this type alias
+     |
+1927 +     use core::ffi::c_uint;
+     |
+
+error[E0425]: cannot find type `c_uint` in this scope
+    --> crates/purelibc-arch/src/ldbl.rs:3041:16
+     |
+3041 |         width: c_uint,
+     |                ^^^^^^ not found in this scope
+     |
+note: similarly named type alias `c_int` defined here
+    --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:14:8
+    ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:28:0
+     |
+     = note: in this macro invocation
+     = note: type alias `crate::fenv::arch::c_uint` exists but is inaccessible
+     = note: this error originates in the macro `type_alias` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: a type alias with a similar name exists
+     |
+3041 -         width: c_uint,
+3041 +         width: c_int,
+     |
+help: consider importing this type alias
+     |
+1927 +     use core::ffi::c_uint;
+     |
+
+error[E0425]: cannot find type `c_uint` in this scope
+    --> crates/purelibc-arch/src/ldbl.rs:3111:16
+     |
+3111 |         width: c_uint,
+     |                ^^^^^^ not found in this scope
+     |
+note: similarly named type alias `c_int` defined here
+    --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:14:8
+    ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:28:0
+     |
+     = note: in this macro invocation
+     = note: type alias `crate::fenv::arch::c_uint` exists but is inaccessible
+     = note: this error originates in the macro `type_alias` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: a type alias with a similar name exists
+     |
+3111 -         width: c_uint,
+3111 +         width: c_int,
+     |
+help: consider importing this type alias
+     |
+1927 +     use core::ffi::c_uint;
+     |
+
+error[E0425]: cannot find type `c_uint` in this scope
+    --> crates/purelibc-arch/src/ldbl.rs:3132:16
+     |
+3132 |         width: c_uint,
+     |                ^^^^^^ not found in this scope
+     |
+note: similarly named type alias `c_int` defined here
+    --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:14:8
+    ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:28:0
+     |
+     = note: in this macro invocation
+     = note: type alias `crate::fenv::arch::c_uint` exists but is inaccessible
+     = note: this error originates in the macro `type_alias` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: a type alias with a similar name exists
+     |
+3132 -         width: c_uint,
+3132 +         width: c_int,
+     |
+help: consider importing this type alias
+     |
+1927 +     use core::ffi::c_uint;
+     |
+
+error[E0425]: cannot find type `c_uint` in this scope
+    --> crates/purelibc-arch/src/ldbl.rs:3142:16
+     |
+3142 |         width: c_uint,
+     |                ^^^^^^ not found in this scope
+     |
+note: similarly named type alias `c_int` defined here
+    --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:14:8
+    ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:28:0
+     |
+     = note: in this macro invocation
+     = note: type alias `crate::fenv::arch::c_uint` exists but is inaccessible
+     = note: this error originates in the macro `type_alias` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: a type alias with a similar name exists
+     |
+3142 -         width: c_uint,
+3142 +         width: c_int,
+     |
+help: consider importing this type alias
+     |
+1927 +     use core::ffi::c_uint;
+     |
+
+error[E0425]: cannot find type `c_uint` in this scope
+    --> crates/purelibc-arch/src/ldbl.rs:3152:16
+     |
+3152 |         width: c_uint,
+     |                ^^^^^^ not found in this scope
+     |
+note: similarly named type alias `c_int` defined here
+    --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:14:8
+    ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:28:0
+     |
+     = note: in this macro invocation
+     = note: type alias `crate::fenv::arch::c_uint` exists but is inaccessible
+     = note: this error originates in the macro `type_alias` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: a type alias with a similar name exists
+     |
+3152 -         width: c_uint,
+3152 +         width: c_int,
+     |
+help: consider importing this type alias
+     |
+1927 +     use core::ffi::c_uint;
+     |
+
+error[E0425]: cannot find type `c_uint` in this scope
+    --> crates/purelibc-arch/src/ldbl.rs:3162:16
+     |
+3162 |         width: c_uint,
+     |                ^^^^^^ not found in this scope
+     |
+note: similarly named type alias `c_int` defined here
+    --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:14:8
+    ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ffi/primitives.rs:28:0
+     |
+     = note: in this macro invocation
+     = note: type alias `crate::fenv::arch::c_uint` exists but is inaccessible
+     = note: this error originates in the macro `type_alias` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: a type alias with a similar name exists
+     |
+3162 -         width: c_uint,
+3162 +         width: c_int,
+     |
+help: consider importing this type alias
+     |
+1927 +     use core::ffi::c_uint;
+     |
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `purelibc-arch` (lib) due to 10 previous errors

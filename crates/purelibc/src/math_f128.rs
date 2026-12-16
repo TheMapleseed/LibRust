@@ -2,53 +2,7 @@
 //!
 //! Real binary128 entry points live in `purelibc-arch`: on `aarch64` they alias
 //! the IEEE binary128 `*l` functions, and on `x86_64` they pack XMM `_Float128`
-//! through the `Fp128` engine. Complex `*f128` on `x86_64` stays here because
-//! that ABI is not the 80-bit x87 `*l` convention.
-
-// On aarch64, `purelibc-arch::ldbl` already `.set`s `j*f128`/`y*f128` (and the
-// `*l` finite aliases) onto real binary128 `*l`. Emitting binary64 trampolines
-// here races link order and can bind the wrong ABI. Keep trampolines only where
-// arch does not yet provide a true `_Float128` Bessel body (x86_64 today).
-#[cfg(not(target_arch = "aarch64"))]
-c_function_alias! {
-    "__j0f128_finite" => crate::math::j0,
-    "__j1f128_finite" => crate::math::j1,
-    "__jnf128_finite" => crate::math::jn,
-    "__y0f128_finite" => crate::math::y0,
-    "__y1f128_finite" => crate::math::y1,
-    "__ynf128_finite" => crate::math::yn,
-    "j0f128" => crate::math::j0,
-    "j1f128" => crate::math::j1,
-    "jnf128" => crate::math::jn,
-    "y0f128" => crate::math::y0,
-    "y1f128" => crate::math::y1,
-    "ynf128" => crate::math::yn,
-}
-
-#[cfg(target_arch = "x86_64")]
-c_function_alias! {
-    "cabsf128" => crate::complex::cabs,
-    "cacosf128" => crate::complex::cacos,
-    "cacoshf128" => crate::complex::cacosh,
-    "cargf128" => crate::complex::carg,
-    "casinf128" => crate::complex::casin,
-    "casinhf128" => crate::complex::casinh,
-    "catanf128" => crate::complex::catan,
-    "catanhf128" => crate::complex::catanh,
-    "ccosf128" => crate::complex::ccos,
-    "ccoshf128" => crate::complex::ccosh,
-    "cexpf128" => crate::complex::cexp,
-    // `cimagf128` / `conjf128` / `crealf128`: real `_Float128` complex ABI in
-    // `purelibc-arch::f128_math` (must not alias binary64 `complex`).
-    "clogf128" => crate::complex::clog,
-    "cpowf128" => crate::complex::cpow,
-    "cprojf128" => crate::complex::cproj,
-    "csinf128" => crate::complex::csin,
-    "csinhf128" => crate::complex::csinh,
-    "csqrtf128" => crate::complex::csqrt,
-    "ctanf128" => crate::complex::ctan,
-    "ctanhf128" => crate::complex::ctanh,
-}
+//! through the `Fp128` engine (including complex and Bessel `*f128`).
 
 // On aarch64, `long double` is binary128: `__*l_finite` must `.set` to real `*l`
 // in `purelibc-arch` (same ABI as the non-finite entry points). Binary64

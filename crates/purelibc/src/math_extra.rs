@@ -181,7 +181,7 @@ pub extern "C" fn __iscanonicalf(x: c_float) -> c_int {
 c_function_alias! {
     "iscanonical" => __iscanonical,
     "iscanonicalf" => __iscanonicalf,
-    "__iscanonicall" => __iscanonical,
+    // `__iscanonicall`: real ldbl-96 body in `purelibc-arch` (Intel integer-bit rule).
     // TS 18661-1 / glibc: public names without the `__` prefix.
     "issignaling" => __issignaling,
     "issignalingf" => __issignalingf,
