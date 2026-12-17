@@ -164,15 +164,28 @@ mod arch {
         };
     }
 
-    /// Sets `flag` in the x87 status word and executes `fwait`, so an
-    /// unmasked x87 exception is delivered immediately.
+    /// Sets `flag` in the x87 status word without `fwait` (no hardware trap).
+    ///
+    /// Callers that need a signal use [`trap_if_unmasked`] once so a returning
+    /// `SIGFPE` handler cannot observe a second delivery from `fwait`+`tgkill`.
     #[inline]
-    fn raise_x87(flag: c_int) {
+    fn raise_x87_flag(flag: c_int) {
         let mut env = fnstenv();
         env.__status_word |= flag as u16;
         fldenv(&env);
-        // SAFETY: `fwait` synchronizes the x87 unit and delivers pending exceptions.
-        unsafe { asm!("fwait", options(nomem, nostack)) };
+    }
+
+    /// True when clearing MXCSR DM (bit 8) via `ldmxcsr` is visible to `stmxcsr`.
+    ///
+    /// Some x86_64 hypervisors (OrbStack on Apple Silicon) ignore exception-mask
+    /// writes, so SSE ops never trap after `feenableexcept`.
+    #[inline]
+    fn mxcsr_masks_writable() -> bool {
+        let old = get_mxcsr();
+        set_mxcsr(old & !0x100);
+        let ok = (get_mxcsr() & 0x100) == 0;
+        set_mxcsr(old);
+        ok
     }
 
     /// Delivers `SIGFPE` when `excepts` is unmasked in the x87 control word.
@@ -180,9 +193,7 @@ mod arch {
     /// Needed on hosts where `ldmxcsr` mask writes are ignored (x86_64 under
     /// Apple Silicon emulation): SSE arithmetic then never traps, but glibc
     /// tests still expect `SIGFPE` after `feenableexcept` + `feraiseexcept` /
-    /// invalid ops. On native hardware an unmasked SSE op already killed the
-    /// process before this runs; when we reach here, software delivery matches
-    /// the observable test contract. The x87 CW *does* track enables.
+    /// invalid ops. The x87 CW *does* track enables and is the authority here.
     #[inline]
     pub(super) fn trap_if_unmasked(excepts: c_int) {
         let enabled = c_int::from(!get_cw()) & FE_ALL_EXCEPT;
@@ -231,24 +242,33 @@ mod arch {
 
     pub(super) fn raiseexcept(excepts: c_int) -> c_int {
         // One signal at a time, overflow/underflow before inexact (glibc order).
+        // Never pair a trapping instruction/`fwait` with `trap_if_unmasked`: a
+        // returning handler would observe two `SIGFPE`s. Soft-trap SSE only when
+        // MXCSR masks do not stick (OrbStack); x87 flags are set quietly then
+        // soft-trapped once.
+        let soft_sse = !mxcsr_masks_writable();
         if excepts & FE_INVALID != 0 {
             divss(0.0, 0.0);
-            trap_if_unmasked(FE_INVALID);
+            if soft_sse {
+                trap_if_unmasked(FE_INVALID);
+            }
         }
         if excepts & FE_DIVBYZERO != 0 {
             divss(1.0, 0.0);
-            trap_if_unmasked(FE_DIVBYZERO);
+            if soft_sse {
+                trap_if_unmasked(FE_DIVBYZERO);
+            }
         }
         if excepts & FE_OVERFLOW != 0 {
-            raise_x87(FE_OVERFLOW);
+            raise_x87_flag(FE_OVERFLOW);
             trap_if_unmasked(FE_OVERFLOW);
         }
         if excepts & FE_UNDERFLOW != 0 {
-            raise_x87(FE_UNDERFLOW);
+            raise_x87_flag(FE_UNDERFLOW);
             trap_if_unmasked(FE_UNDERFLOW);
         }
         if excepts & FE_INEXACT != 0 {
-            raise_x87(FE_INEXACT);
+            raise_x87_flag(FE_INEXACT);
             trap_if_unmasked(FE_INEXACT);
         }
         0

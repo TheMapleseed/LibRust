@@ -1,2 +1,8 @@
 /target
 /TEST_RESULTS.last-fail.log
+
+# GCC precompiled headers (never commit; opaque binary)
+*.gch
+
+# Local fenv probe scratch files
+trap_probe*.c

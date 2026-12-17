@@ -1,0 +1,48 @@
+#0 building with "orbstack" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 553B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/rust:1-bookworm
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/3] FROM docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+#4 resolve docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 0.0s done
+#4 DONE 0.0s
+
+#5 [2/3] RUN rustup component add clippy rustfmt     && apt-get update     && apt-get install -y --no-install-recommends binutils bison clang gawk gettext     && rm -rf /var/lib/apt/lists/*
+#5 CACHED
+
+#6 [3/3] WORKDIR /work
+#6 CACHED
+
+#7 exporting to image
+#7 exporting layers done
+#7 exporting manifest sha256:3a650b92dab5f4973fc1b0aaef1e6c2b9e78604581c29512520a2b45c89a0376 done
+#7 exporting config sha256:43329352e69cedcb48e22710c3363d418f86aeca0b279fcc14b16138b941f346 done
+#7 exporting attestation manifest sha256:ec07ad9c891622c8a0bbb68b27a7dfaa34c9d0cc5ba076ca78b0ad7f870cf587 0.0s done
+#7 exporting manifest list sha256:8a456e690380c4e39f485df5405a2f1886be44e219a9b75256b7dacd2e4a0ec0
+#7 exporting manifest list sha256:8a456e690380c4e39f485df5405a2f1886be44e219a9b75256b7dacd2e4a0ec0 0.0s done
+#7 naming to docker.io/library/purelibc-dev:linux-amd64 done
+#7 DONE 0.1s
+
+View build details: docker-desktop://dashboard/build/orbstack/orbstack/qgto01d4qy81vh32cyb9d2l95
+   Compiling purelibc v0.1.0 (/work/crates/purelibc)
+   Compiling purelibc-archive v0.1.0 (/work/crates/purelibc-archive)
+    Finished `release` profile [optimized] target(s) in 12.52s
+INVALID count=1
+OVERFLOW count=1
+INEXACT count=1
+EXIT:0
+PASS_DIRECT test-fenv
+PASS_DIRECT test-fenv-clear
+PASS_DIRECT test-fenv-return
+SKIP_NO_OBJ test-fenv-exceptions
+PASS_DIRECT test-fetestexceptflag
+SKIP_NO_OBJ test-feclearexcept
+SUMMARY ok=4 fail=0
