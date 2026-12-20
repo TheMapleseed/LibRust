@@ -1,3 +1,6 @@
+.. image:: LibRust.png
+   :alt: LibRust
+
 ==========
 LibRust
 ==========
